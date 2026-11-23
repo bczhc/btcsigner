@@ -1,0 +1,91 @@
+# btcsigner
+
+一个最小化的离线 Bitcoin 签名器（冷钱包核心），目前支持 **P2WPKH** 和 **P2PKH** 两种标准输入。
+
+设计目标：在联网机器上构造好一笔**未签名**交易，把 JSON 送到这台（可以永远不联网的）机器上，
+载入 WIF 私钥签名，再把签好的交易 hex 发回联网机器广播。
+
+## 构建
+
+```sh
+cargo build --release
+```
+
+## 用法
+
+```sh
+btcsigner <tx.json> --key <WIF> [--network <mainnet|testnet4>] [--sighash <int>] [--yes] [--out <file>]
+```
+
+- `<tx.json>`：未签名交易的 JSON 路径，`-` 表示从 stdin 读。
+- `--key <WIF>`：私钥（WIF 格式）。也可以用 `--key-file <path>` 从文件读，避免进 shell 历史。
+- `--network <mainnet|testnet4>`：网络，默认 `mainnet`。会校验 WIF 的主网/测试网类型是否一致。
+- `--sighash <int>`：sighash 类型（consensus 值），默认 `1` = `SIGHASH_ALL`。
+- `--yes`：跳过交互式确认（打印摘要后直接签）。
+- `--out <file>`：把最终交易 hex 写到文件，默认打印到 stdout。
+
+签名前会先打印一份**人工确认摘要**（网络、控制地址、每个输入/输出的地址与金额、fee），
+确认后才落笔——这是冷钱包和「盲签名器」的区别，别用 `--yes` 绕过它。
+
+## 输入 JSON
+
+和 `bitcoin-tx-builder` 的交易 JSON 同构，只是每个输入多了两个**可选**字段：
+
+```jsonc
+{
+  "version": 2,
+  "lockTime": 0,
+  "in": [
+    {
+      "outpointTxId": "<64位hex，显示序>",
+      "outpointIndex": 0,
+      "sequence": 4294967295,
+      "scriptSig": "",
+      "witness": [],
+      "prevScriptPubKey": "0014…",   // 有该字段 => 用密钥签这个输入
+      "prevAmount": 50000            // prevout 金额(sat)。P2WPKH 必需；也用于 fee 显示
+    },
+    {
+      "outpointTxId": "…",
+      "outpointIndex": 1,
+      "sequence": 4294967295,
+      "scriptSig": "",
+      "witness": ["<数据>", "<witnessScript>"]   // 已满足的输入：原样保留
+    }
+  ],
+  "out": [
+    { "amount": 49000, "scriptPubKey": "0014…" },
+    { "amount": 0,     "scriptPubKey": "6a026869" }
+  ]
+}
+```
+
+判定规则：
+
+- 输入带 `prevScriptPubKey` → 该输入需要签名。签名器自动匹配它是 `P2WPKH` 还是 `P2PKH`，
+  匹配不上会告警并跳过（不打乱其余输入）。
+- 输入不带 `prevScriptPubKey` → 视为**已满足**，`scriptSig`/`witness` 原样保留。
+  这正是刻链（OP_RETURN / 非标 P2WSH 数据）输入的用法：在热端填好 witness，这里只透传。
+
+## 支持的输入类型
+
+| 类型 | 说明 |
+|------|------|
+| P2WPKH | segwit，BIP143 sighash 承诺金额，签名器可核对 amount |
+| P2PKH  | legacy，sighash **不**承诺金额，金额只能信喂进来的 `prevAmount` |
+
+其余（P2SH、P2WSH、P2TR、多签、自定义脚本）**不处理**，当作已满足输入透传或告警跳过。
+
+## 安全说明
+
+- 离线只保护**私钥不被偷**，不保护「不签一笔坏交易」。请把热端发来的 JSON 当**不可信数据**：
+  真正挡住盗币的是**签名前的那份摘要 + 你的人工确认**（以及后续 Pico 上的小屏）。
+- `SIGHASH_ALL` 保证「签的东西 = 广播的东西」；冷→热方向被篡改只会得到一笔无效交易（可发现，
+  丢不了币）。但它**不**保证「签的东西 = 你想签的东西」——那要靠上面的确认。
+- legacy(P2PKH) 输入签名前无法自核金额，尽量用 segwit。
+
+## 结构
+
+- `src/lib.rs` + `model` / `key` / `sign` / `summary`：可复用核心库（签名、地址派生、摘要）。
+- `src/main.rs`：薄 CLI，只做参数解析、IO 和渲染。
+- `tests/roundtrip.rs`：JSON → 签名 → 序列化 → 反序列化 → 验签 的端到端回归测试。
