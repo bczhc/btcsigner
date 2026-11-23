@@ -4,7 +4,7 @@
 //! (typed on stdin), so the resulting mnemonic is unpredictable even if one
 //! entropy source is compromised or low-entropy.
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use sha2::{Digest, Sha256};
 
@@ -26,7 +26,7 @@ fn run() -> Result<()> {
     eprint!("type some random input, then press Enter: ");
     std::io::stderr().flush().ok();
     let mut line = String::new();
-    std::io::stdin().read_to_string(&mut line)?;
+    std::io::stdin().read_line(&mut line)?;
     let line = line.trim_end_matches(['\n', '\r']);
 
     if line.is_empty() {
