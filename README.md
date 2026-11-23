@@ -99,9 +99,20 @@ utxo2json utxos.txt --network testnet4 [--out unsigned.json]
 - 输出里 `out` 留空，输出到 tx-builder 里再加。
 - 这是**热端**工具（要联网），与冷端 `btcsigner` 分开用。
 
+## wif2addr（WIF → 地址）
+
+纯派生（不签名、不联网），从 WIF 打印 secret / 公钥 / P2WPKH·P2PKH 地址与 scriptPubKey，
+用来和另一套独立实现交叉验证 WIF↔地址 的对应关系。
+
+```sh
+wif2addr <WIF>                      # 或 --key <WIF>、--key-file <path>
+wif2addr --network testnet4 <WIF>
+```
+
 ## 结构
 
 - `src/lib.rs` + `model` / `key` / `sign` / `summary`：可复用核心库（签名、地址派生、摘要）。
 - `src/main.rs`：冷端 CLI，只做参数解析、IO 和渲染。
 - `src/bin/utxo2json.rs`：热端辅助，UTXO 清单 → 输入 JSON。
+- `src/bin/wif2addr.rs`：WIF → 地址 / scriptPubKey，交叉验证用。
 - `tests/roundtrip.rs`：JSON → 签名 → 序列化 → 反序列化 → 验签 的端到端回归测试。
