@@ -14,13 +14,14 @@ use crate::sign::{self, InputType};
 
 pub struct Summary {
     pub network: Network,
-    pub key: KeyInfo,
+    pub keys: Vec<KeyInfo>,
     pub inputs: Vec<InputLine>,
     pub outputs: Vec<OutputLine>,
     pub fee: FeeInfo,
 }
 
 pub struct KeyInfo {
+    pub index: usize,
     pub p2wpkh: Option<String>,
     pub p2pkh: String,
 }
@@ -31,6 +32,7 @@ pub struct InputLine {
     pub status: Status,
     pub address: Option<String>,
     pub amount: Option<u64>,
+    pub key_index: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -53,26 +55,29 @@ pub enum FeeInfo {
     Unknown,
 }
 
-pub fn build(tx_json: &TxJson, tx: &Transaction, key: &LoadedKey) -> Summary {
+pub fn build(tx_json: &TxJson, tx: &Transaction, keys: &[LoadedKey]) -> Summary {
+    let network = keys.first().map(|k| k.network).unwrap_or(Network::Bitcoin);
+
     let inputs = tx_json
         .input
         .iter()
         .enumerate()
         .map(|(i, x)| {
-            let status = match &x.prev_script_pub_key {
+            let (status, address, key_index) = match &x.prev_script_pub_key {
                 Some(hex) => {
                     let spk = ScriptBuf::from_bytes(crate::parse_hex(hex).unwrap_or_default());
-                    match sign::classify(&spk, key) {
-                        Some(t) => Status::Sign(t),
-                        None => Status::Unrecognized,
+                    match sign::classify_any(&spk, keys) {
+                        Some((ki, t)) => {
+                            let addr = match t {
+                                InputType::P2wpkh => keys[ki].p2wpkh_address().map(|a| a.to_string()),
+                                InputType::P2pkh => Some(keys[ki].p2pkh_address().to_string()),
+                            };
+                            (Status::Sign(t), addr, Some(ki))
+                        }
+                        None => (Status::Unrecognized, None, None),
                     }
                 }
-                None => Status::Kept,
-            };
-            let address = match status {
-                Status::Sign(InputType::P2wpkh) => key.p2wpkh_address().map(|a| a.to_string()),
-                Status::Sign(InputType::P2pkh) => Some(key.p2pkh_address().to_string()),
-                _ => None,
+                None => (Status::Kept, None, None),
             };
             InputLine {
                 index: i,
@@ -80,6 +85,7 @@ pub fn build(tx_json: &TxJson, tx: &Transaction, key: &LoadedKey) -> Summary {
                 status,
                 address,
                 amount: x.prev_amount,
+                key_index,
             }
         })
         .collect();
@@ -90,7 +96,7 @@ pub fn build(tx_json: &TxJson, tx: &Transaction, key: &LoadedKey) -> Summary {
         .enumerate()
         .map(|(i, o)| {
             let script = o.script_pubkey.as_script();
-            let address = Address::from_script(script, key.network)
+            let address = Address::from_script(script, network)
                 .ok()
                 .map(|a| a.to_string());
             let op_return = crate::extract_op_return(script)
@@ -117,12 +123,19 @@ pub fn build(tx_json: &TxJson, tx: &Transaction, key: &LoadedKey) -> Summary {
         FeeInfo::Unknown
     };
 
+    let key_infos = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| KeyInfo {
+            index: i,
+            p2wpkh: k.p2wpkh_address().map(|a| a.to_string()),
+            p2pkh: k.p2pkh_address().to_string(),
+        })
+        .collect();
+
     Summary {
-        network: key.network,
-        key: KeyInfo {
-            p2wpkh: key.p2wpkh_address().map(|a| a.to_string()),
-            p2pkh: key.p2pkh_address().to_string(),
-        },
+        network,
+        keys: key_infos,
         inputs,
         outputs,
         fee,
@@ -133,18 +146,28 @@ impl Summary {
     pub fn render(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "Network: {}", network_name(self.network));
-        if let Some(a) = &self.key.p2wpkh {
-            let _ = writeln!(s, "Signing key: {a} (P2WPKH)");
+        let _ = writeln!(s, "Signing keys ({}):", self.keys.len());
+        for k in &self.keys {
+            match &k.p2wpkh {
+                Some(w) => {
+                    let _ = writeln!(s, "  #{:<2} {} (P2WPKH) / {} (P2PKH)", k.index, w, k.p2pkh);
+                }
+                None => {
+                    let _ = writeln!(s, "  #{:<2} {} (P2PKH)", k.index, k.p2pkh);
+                }
+            }
         }
-        let _ = writeln!(s, "Signing key: {} (P2PKH)", self.key.p2pkh);
         let _ = writeln!(s);
 
         let _ = writeln!(s, "Inputs ({}):", self.inputs.len());
         for i in &self.inputs {
             let status = match i.status {
-                Status::Sign(t) => format!("SIGN {}", t.name()),
+                Status::Sign(t) => match i.key_index {
+                    Some(ki) => format!("SIGN {} (key #{ki})", t.name()),
+                    None => format!("SIGN {}", t.name()),
+                },
                 Status::Kept => "keep (already satisfied)".to_string(),
-                Status::Unrecognized => "!! NOT THIS KEY".to_string(),
+                Status::Unrecognized => "!! NO KEY MATCHES".to_string(),
             };
             let addr = i.address.clone().unwrap_or_else(|| "?".to_string());
             let amt = i.amount.map(crate::fmt_btc).unwrap_or_else(|| "?".to_string());

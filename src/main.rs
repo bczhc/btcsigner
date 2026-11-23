@@ -16,8 +16,8 @@ fn main() {
 
 struct Args {
     input: String,
-    wif: Option<String>,
-    wif_file: Option<String>,
+    wifs: Vec<String>,
+    key_files: Vec<String>,
     network: Option<Network>,
     sighash: u32,
     yes: bool,
@@ -28,8 +28,8 @@ fn parse_args() -> Result<Args> {
     let mut it = std::env::args().skip(1);
     let mut a = Args {
         input: String::new(),
-        wif: None,
-        wif_file: None,
+        wifs: Vec::new(),
+        key_files: Vec::new(),
         network: None,
         sighash: 1,
         yes: false,
@@ -37,10 +37,10 @@ fn parse_args() -> Result<Args> {
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--key" => a.wif = Some(it.next().ok_or_else(|| anyhow!("--key needs a value"))?),
-            "--key-file" => {
-                a.wif_file = Some(it.next().ok_or_else(|| anyhow!("--key-file needs a value"))?)
-            }
+            "--key" => a.wifs.push(it.next().ok_or_else(|| anyhow!("--key needs a value"))?),
+            "--key-file" => a
+                .key_files
+                .push(it.next().ok_or_else(|| anyhow!("--key-file needs a value"))?),
             "--network" => {
                 let v = it.next().ok_or_else(|| anyhow!("--network needs a value"))?;
                 a.network = Some(parse_network(&v)?);
@@ -71,13 +71,21 @@ fn parse_args() -> Result<Args> {
 fn run() -> Result<()> {
     let args = parse_args()?;
 
-    let wif = match (&args.wif, &args.wif_file) {
-        (Some(w), _) => w.clone(),
-        (None, Some(f)) => std::fs::read_to_string(f)?.trim().to_string(),
-        (None, None) => return Err(anyhow!("provide --key <WIF> or --key-file <path>")),
-    };
+    let mut wifs = args.wifs.clone();
+    for f in &args.key_files {
+        let content = std::fs::read_to_string(f)?;
+        for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            wifs.push(line.to_string());
+        }
+    }
+    if wifs.is_empty() {
+        return Err(anyhow!("provide at least one --key <WIF> or --key-file <path>"));
+    }
     let network = args.network.unwrap_or(Network::Bitcoin);
-    let key = LoadedKey::from_wif_network(&wif, network)?;
+    let keys: Vec<LoadedKey> = wifs
+        .iter()
+        .map(|w| LoadedKey::from_wif_network(w, network))
+        .collect::<Result<_>>()?;
 
     let input_text = read_input(&args.input)?;
     let tx_json: TxJson = serde_json::from_str(&input_text)?;
@@ -85,7 +93,7 @@ fn run() -> Result<()> {
 
     let sighash_type = EcdsaSighashType::from_consensus(args.sighash);
 
-    print!("{}", summary::build(&tx_json, &tx, &key).render());
+    print!("{}", summary::build(&tx_json, &tx, &keys).render());
 
     if !args.yes {
         print!("Sign this transaction? [y/N] ");
@@ -98,13 +106,13 @@ fn run() -> Result<()> {
         }
     }
 
-    let outcome = sign::sign_all(&tx_json, &mut tx, &key, sighash_type)?;
+    let outcome = sign::sign_all(&tx_json, &mut tx, &keys, sighash_type)?;
     for r in &outcome.signed {
-        println!("signed input #{} ({})", r.index, r.input_type.name());
+        println!("signed input #{} with key #{} ({})", r.index, r.key_index, r.input_type.name());
     }
     if !outcome.unrecognized.is_empty() {
         eprintln!(
-            "warning: inputs {:?} have a prevScriptPubKey that is NOT controlled by this key (left unsigned)",
+            "warning: inputs {:?} have a prevScriptPubKey that matches none of the keys (left unsigned)",
             outcome.unrecognized
         );
     }
@@ -153,8 +161,9 @@ Arguments:
   <tx.json>          Path to the unsigned transaction JSON, or \"-\" for stdin.
 
 Options:
-  --key <WIF>        Private key in WIF format (mainnet/testnet/regtest).
-  --key-file <path>  Read the WIF from a file (avoids shell history).
+  --key <WIF>        Private key in WIF format. May be repeated to sign inputs
+                     controlled by different keys.
+  --key-file <path>  Read WIF(s) from a file — one per line. May be repeated.
   --network <net>    Network: mainnet (default) or testnet4.
   --sighash <int>    Sighash type as consensus value. Default 1 = SIGHASH_ALL.
   --yes              Sign without the interactive confirmation prompt.
@@ -164,9 +173,11 @@ Options:
 Input JSON:
   Same shape as bitcoin-tx-builder's transaction JSON, plus two optional
   per-input fields:
-    prevScriptPubKey (hex)  — present => sign this input with the key
+    prevScriptPubKey (hex)  — present => sign this input
     prevAmount       (sats) — prevout amount (required for P2WPKH; also for fee)
-  Inputs without prevScriptPubKey are treated as already-satisfied and kept.
+  Each signable input is matched against the provided keys (in order); the
+  first key whose P2WPKH/P2PKH script matches signs it. Inputs without
+  prevScriptPubKey are treated as already-satisfied and kept.
 "
     );
 }

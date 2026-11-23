@@ -39,7 +39,7 @@ fn json_sign_serialize_verify_roundtrip() {
     };
 
     let mut tx = tx_json.to_transaction().unwrap();
-    let outcome = sign::sign_all(&tx_json, &mut tx, &key, EcdsaSighashType::All).unwrap();
+    let outcome = sign::sign_all(&tx_json, &mut tx, &[key], EcdsaSighashType::All).unwrap();
     assert_eq!(outcome.signed.len(), 1);
     assert_eq!(outcome.signed[0].index, 0);
 

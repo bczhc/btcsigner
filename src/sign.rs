@@ -30,6 +30,7 @@ impl InputType {
 #[derive(Debug)]
 pub struct SignResult {
     pub index: usize,
+    pub key_index: usize,
     pub input_type: InputType,
     pub address: String,
     pub amount: Option<u64>,
@@ -59,11 +60,22 @@ pub fn classify(prev_script: &Script, key: &LoadedKey) -> Option<InputType> {
     None
 }
 
-/// Sign every input that carries a `prevScriptPubKey`, in place.
+/// Find the first key in `keys` that controls `prev_script`, if any.
+pub fn classify_any(prev_script: &Script, keys: &[LoadedKey]) -> Option<(usize, InputType)> {
+    for (i, key) in keys.iter().enumerate() {
+        if let Some(t) = classify(prev_script, key) {
+            return Some((i, t));
+        }
+    }
+    None
+}
+
+/// Sign every input that carries a `prevScriptPubKey`, in place, using the
+/// first key in `keys` that matches each input.
 pub fn sign_all(
     tx_json: &TxJson,
     tx: &mut Transaction,
-    key: &LoadedKey,
+    keys: &[LoadedKey],
     sighash_type: EcdsaSighashType,
 ) -> Result<SignOutcome> {
     let mut outcome = SignOutcome::default();
@@ -71,16 +83,17 @@ pub fn sign_all(
         match &input.prev_script_pub_key {
             Some(hex_spk) => {
                 let prev_script = ScriptBuf::from_bytes(crate::parse_hex(hex_spk)?);
-                match classify(&prev_script, key) {
-                    Some(input_type) => {
+                match classify_any(&prev_script, keys) {
+                    Some((key_index, input_type)) => {
                         let r = sign_input(
                             tx,
                             index,
                             &prev_script,
                             input.prev_amount,
-                            key,
+                            &keys[key_index],
                             input_type,
                             sighash_type,
+                            key_index,
                         )?;
                         outcome.signed.push(r);
                     }
@@ -101,6 +114,7 @@ fn sign_input(
     key: &LoadedKey,
     input_type: InputType,
     sighash_type: EcdsaSighashType,
+    key_index: usize,
 ) -> Result<SignResult> {
     let sighash = compute_sighash(tx, index, prev_script, amount, input_type, sighash_type)?;
     let signature = sign_sighash(&sighash, &key.secret(), sighash_type);
@@ -128,6 +142,7 @@ fn sign_input(
 
     Ok(SignResult {
         index,
+        key_index,
         input_type,
         address,
         amount,
@@ -245,6 +260,7 @@ mod tests {
             &key,
             input_type,
             EcdsaSighashType::All,
+            0,
         )
         .unwrap();
 
@@ -270,6 +286,7 @@ mod tests {
             &key,
             input_type,
             EcdsaSighashType::All,
+            0,
         )
         .unwrap();
 

@@ -14,12 +14,13 @@ cargo build --release
 ## 用法
 
 ```sh
-btcsigner <tx.json> --key <WIF> [--network <mainnet|testnet4>] [--sighash <int>] [--yes] [--out <file>]
+btcsigner <tx.json> --key <WIF> [--key <WIF> ...] [--network <mainnet|testnet4>] [--sighash <int>] [--yes] [--out <file>]
 ```
 
 - `<tx.json>`：未签名交易的 JSON 路径，`-` 表示从 stdin 读。
-- `--key <WIF>`：私钥（WIF 格式）。也可以用 `--key-file <path>` 从文件读，避免进 shell 历史。
-- `--network <mainnet|testnet4>`：网络，默认 `mainnet`。会校验 WIF 的主网/测试网类型是否一致。
+- `--key <WIF>`：私钥（WIF 格式），**可重复**传入多个；签名时每个输入自动匹配列表里第一把能签的 key。
+- `--key-file <path>`：从文件读私钥，**每行一个 WIF**，可重复传入（避免进 shell 历史）。
+- `--network <mainnet|testnet4>`：网络，默认 `mainnet`。会校验每个 WIF 的主网/测试网类型是否一致。
 - `--sighash <int>`：sighash 类型（consensus 值），默认 `1` = `SIGHASH_ALL`。
 - `--yes`：跳过交互式确认（打印摘要后直接签）。
 - `--out <file>`：把最终交易 hex 写到文件，默认打印到 stdout。
