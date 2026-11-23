@@ -3,4 +3,5 @@
 # UTXO lists and unsigned/signed tx dumps are local scratch data, not source.
 /inputs.txt
 /utxos.txt
+/json
 /*.json

@@ -109,10 +109,25 @@ wif2addr <WIF>                      # 或 --key <WIF>、--key-file <path>
 wif2addr --network testnet4 <WIF>
 ```
 
+## bip39（助记词）
+
+BIP39 助记词的生成、校验、seed 派生（直接实现规范，内置英文词表）。
+
+```sh
+bip39 new  [--words 12|15|18|21|24] [--entropy <hex>]   # 生成助记词
+bip39 seed <助记词> [--passphrase <p>]                    # 派生 64 字节 seed
+bip39 check <助记词>                                       # 校验 + 打印 entropy
+```
+
+- 生成新私钥请用 `--entropy` 提供**自己掷骰子/硬币**得到的熵，别默认用 OS RNG。
+- `seed` 用了 BIP39 的 PBKDF2-HMAC-SHA512（2048 轮，NFKD 规范化，可选 passphrase）。
+- 已用官方测试向量验证（`abandon … about` + `TREZOR` → `c55257c3…`）。
+
 ## 结构
 
 - `src/lib.rs` + `model` / `key` / `sign` / `summary`：可复用核心库（签名、地址派生、摘要）。
 - `src/main.rs`：冷端 CLI，只做参数解析、IO 和渲染。
 - `src/bin/utxo2json.rs`：热端辅助，UTXO 清单 → 输入 JSON。
 - `src/bin/wif2addr.rs`：WIF → 地址 / scriptPubKey，交叉验证用。
+- `src/bin/bip39.rs`（+ `src/bin/english.txt`）：BIP39 助记词生成/校验/seed。
 - `tests/roundtrip.rs`：JSON → 签名 → 序列化 → 反序列化 → 验签 的端到端回归测试。
