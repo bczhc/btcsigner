@@ -84,8 +84,23 @@ btcsigner <tx.json> --key <WIF> [--network <mainnet|testnet4>] [--sighash <int>]
   丢不了币）。但它**不**保证「签的东西 = 你想签的东西」——那要靠上面的确认。
 - legacy(P2PKH) 输入签名前无法自核金额，尽量用 segwit。
 
+## utxo2json（热端辅助）
+
+从一份 UTXO 清单（`txid:vout` 每行一条）自动拉取每个 prevout 的 scriptPubKey 和金额，
+生成「输入已填好」的交易 JSON，直接喂给 tx-builder（省得逐个手填）。
+
+```sh
+utxo2json utxos.txt --network testnet4 [--out unsigned.json]
+```
+
+- 走 mempool.space 的 API（`--base-url` 可换成自建节点）。
+- `--network mainnet|testnet4`，默认 mainnet。
+- 输出里 `out` 留空，输出到 tx-builder 里再加。
+- 这是**热端**工具（要联网），与冷端 `btcsigner` 分开用。
+
 ## 结构
 
 - `src/lib.rs` + `model` / `key` / `sign` / `summary`：可复用核心库（签名、地址派生、摘要）。
-- `src/main.rs`：薄 CLI，只做参数解析、IO 和渲染。
+- `src/main.rs`：冷端 CLI，只做参数解析、IO 和渲染。
+- `src/bin/utxo2json.rs`：热端辅助，UTXO 清单 → 输入 JSON。
 - `tests/roundtrip.rs`：JSON → 签名 → 序列化 → 反序列化 → 验签 的端到端回归测试。
