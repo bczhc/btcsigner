@@ -1,12 +1,13 @@
-//! `hdaddr` — derive a single private key + addresses from a BIP39 mnemonic (+ salt).
+//! `hdaddr` — derive the standard P2WPKH address + WIF from a BIP39 mnemonic.
 //!
-//! BIP39 mnemonic -> seed -> BIP32 master key -> one private key (WIF), shown
-//! in both P2WPKH and P2PKH form. No HD derivation tree.
+//! BIP39 seed -> BIP32 master -> BIP84 m/84'/coin'/0'/0/0 (native segwit).
+//! This is the address format every modern wallet/exchange uses (OKX, etc.).
 
 use bitcoin::{Network, PrivateKey};
 
+use btcsigner::bip32::{self, HARDENED};
 use btcsigner::key::LoadedKey;
-use btcsigner::{anyhow, bip32, bip39, encode_hex, Result};
+use btcsigner::{anyhow, bip39, encode_hex, Result};
 
 fn main() {
     if let Err(e) = run() {
@@ -68,19 +69,23 @@ fn run() -> Result<()> {
     let args = parse_args()?;
 
     let seed = bip39::mnemonic_to_seed(&args.mnemonic, &args.salt);
-    let master = bip32::master_key_material(&seed);
-    let secret = bip32::master_key(&seed)?;
+    let master = bip32::master_extended(&seed)?;
 
-    let private = PrivateKey::new(secret, args.network);
+    // BIP44/84 coin type: 0' for mainnet, 1' for testnet.
+    let coin_type = if args.network == Network::Bitcoin { 0 } else { 1 };
+    let h = HARDENED;
+
+    let leaf = bip32::derive_path(&master, &[84 + h, coin_type + h, h, 0, 0])?;
+    let private = PrivateKey::new(leaf.secret, args.network);
     let wif = private.to_wif();
     let key = LoadedKey::from_wif_network(&wif, args.network)?;
 
     println!("network: {}", network_name(args.network));
     println!("seed:    {}", encode_hex(&seed));
-    println!("HMAC-SHA512(\"Bitcoin seed\", seed): {}", encode_hex(&master));
-    println!("WIF:     {wif}");
-    println!("P2WPKH:  {}", key.p2wpkh_address().expect("compressed key"));
-    println!("P2PKH:   {}", key.p2pkh_address());
+    println!();
+    println!("BIP84 m/84'/{}'/0'/0/0  (P2WPKH)", coin_type);
+    println!("  WIF:     {wif}");
+    println!("  address: {}", key.p2wpkh_address().expect("compressed key"));
     Ok(())
 }
 
@@ -96,13 +101,13 @@ fn network_name(n: Network) -> &'static str {
 
 fn print_help() {
     println!(
-        "hdaddr — derive a private key + addresses from a BIP39 mnemonic (+ salt)
+        "hdaddr — derive the standard P2WPKH address + WIF from a BIP39 mnemonic
 
 Usage:
   hdaddr <mnemonic words> [--salt <s>] [--network <mainnet|testnet4>]
 
-Derives the BIP39 seed, the BIP32 master key, and prints that single key's
-WIF plus its P2WPKH and P2PKH addresses.
+Derives BIP39 seed -> BIP32 master -> BIP84 m/84'/coin'/0'/0/0 (native segwit),
+the address format every modern wallet/exchange uses.
 
 Examples:
   hdaddr \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\"

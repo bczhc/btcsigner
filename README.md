@@ -131,8 +131,7 @@ hdaddr <助记词> [--salt <s>] [--network <mainnet|testnet4>]
 ```
 
 - `keygen`：把 OS RNG 的 128 位熵和你的输入（SHA256 后逐字节 XOR）混合，打印 12 个助记词。
-- `hdaddr`：BIP39 seed → BIP32 **master key** → 一个私钥的 WIF + P2WPKH/P2PKH 两种地址（WIF 可直接喂给 `btcsigner`）。
-- 只取 master key 这一步，不做 HD 子密钥派生树——BIP39 本身只到 seed；这里按「一个助记词 = 一个 key」的最小化处理。
+- `hdaddr`：BIP39 seed → BIP32 master → **BIP84 m/84'/coin'/0'/0/0** → P2WPKH 地址 + WIF（原生 segwit，现代钱包/交易所通用，WIF 可直接喂 `btcsigner`）。
 
 ## 结构
 
@@ -142,6 +141,6 @@ hdaddr <助记词> [--salt <s>] [--network <mainnet|testnet4>]
 - `src/bin/wif2addr.rs`：WIF → 地址 / scriptPubKey，交叉验证用。
 - `src/bin/bip39.rs`：BIP39 助记词生成/校验/seed。
 - `src/bin/keygen.rs`：私钥生成（OS RNG + 用户输入 → 12 词）。
-- `src/bin/hdaddr.rs`：助记词 + salt → 一个 key 的 WIF + P2WPKH/P2PKH 地址。
+- `src/bin/hdaddr.rs`：助记词 + salt → BIP84 P2WPKH 地址 + WIF。
 - `src/english.txt`：BIP39 英文词表（2048 词）。
 - `tests/roundtrip.rs`：JSON → 签名 → 序列化 → 反序列化 → 验签 的端到端回归测试。
