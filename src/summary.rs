@@ -17,6 +17,8 @@ pub struct Summary {
     pub keys: Vec<KeyInfo>,
     pub inputs: Vec<InputLine>,
     pub outputs: Vec<OutputLine>,
+    pub total_in: u64,
+    pub total_out: u64,
     pub fee: FeeInfo,
 }
 
@@ -138,6 +140,8 @@ pub fn build(tx_json: &TxJson, tx: &Transaction, keys: &[LoadedKey]) -> Summary 
         keys: key_infos,
         inputs,
         outputs,
+        total_in,
+        total_out,
         fee,
     }
 }
@@ -186,12 +190,20 @@ impl Summary {
         }
 
         let _ = writeln!(s);
+        let complete = matches!(self.fee, FeeInfo::Known(_));
+        let total_in = crate::fmt_btc(self.total_in);
+        if complete {
+            let _ = writeln!(s, "Total in:  {total_in}");
+        } else {
+            let _ = writeln!(s, "Total in:  {total_in} (some input amounts missing)");
+        }
+        let _ = writeln!(s, "Total out: {}", crate::fmt_btc(self.total_out));
         match self.fee {
             FeeInfo::Known(f) => {
-                let _ = writeln!(s, "Fee: {}", crate::fmt_btc(f));
+                let _ = writeln!(s, "Fee:       {}", crate::fmt_btc(f));
             }
             FeeInfo::Unknown => {
-                let _ = writeln!(s, "Fee: unknown (some input amounts missing)");
+                let _ = writeln!(s, "Fee:       unknown");
             }
         }
         s
