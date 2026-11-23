@@ -12,9 +12,16 @@ use crate::{anyhow, Result};
 
 type HmacSha512 = Hmac<Sha512>;
 
-/// Derive the BIP32 master private key from a BIP39 seed.
+/// Full BIP32 master-key material: `HMAC-SHA512("Bitcoin seed", seed)`.
+/// The first 32 bytes are the master private key, the last 32 the chain code.
+pub fn master_key_material(seed: &[u8]) -> [u8; 64] {
+    hmac_sha512(b"Bitcoin seed", seed)
+}
+
+/// Derive the BIP32 master private key from a BIP39 seed
+/// (the first 32 bytes of [`master_key_material`]).
 pub fn master_key(seed: &[u8]) -> Result<SecretKey> {
-    let i = hmac_sha512(b"Bitcoin seed", seed);
+    let i = master_key_material(seed);
     SecretKey::from_slice(&i[..32]).map_err(|_| anyhow!("invalid master key (IL out of range)"))
 }
 

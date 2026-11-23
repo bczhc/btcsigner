@@ -68,6 +68,7 @@ fn run() -> Result<()> {
     let args = parse_args()?;
 
     let seed = bip39::mnemonic_to_seed(&args.mnemonic, &args.salt);
+    let master = bip32::master_key_material(&seed);
     let secret = bip32::master_key(&seed)?;
 
     let private = PrivateKey::new(secret, args.network);
@@ -76,6 +77,7 @@ fn run() -> Result<()> {
 
     println!("network: {}", network_name(args.network));
     println!("seed:    {}", encode_hex(&seed));
+    println!("HMAC-SHA512(\"Bitcoin seed\", seed): {}", encode_hex(&master));
     println!("WIF:     {wif}");
     println!("P2WPKH:  {}", key.p2wpkh_address().expect("compressed key"));
     println!("P2PKH:   {}", key.p2pkh_address());
