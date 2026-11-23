@@ -123,11 +123,25 @@ bip39 check <助记词>                                       # 校验 + 打印 
 - `seed` 用了 BIP39 的 PBKDF2-HMAC-SHA512（2048 轮，NFKD 规范化，可选 passphrase）。
 - 已用官方测试向量验证（`abandon … about` + `TREZOR` → `c55257c3…`）。
 
+## keygen / hdaddr（私钥生成 + 派生地址）
+
+```sh
+keygen                    # OS RNG + stdin 输入的一行随机内容 -> 12 词助记词
+hdaddr <助记词> [--salt <s>] [--network mainnet|testnet4] [--count <n>]
+```
+
+- `keygen`：把 OS RNG 的 128 位熵和你的输入（SHA256 后逐字节 XOR）混合，打印 12 个助记词。
+- `hdaddr`：BIP39 seed → BIP32 master → BIP84(P2WPKH) / BIP44(P2PKH)，打印每个叶子 key 的地址 + WIF（WIF 可直接喂给 `btcsigner`）。
+- 已用「abandon … about」测试钱包验证（BIP84 → `bc1qcr8te…`、BIP44 → `1LqBGSK…`）。
+
 ## 结构
 
-- `src/lib.rs` + `model` / `key` / `sign` / `summary`：可复用核心库（签名、地址派生、摘要）。
+- `src/lib.rs` + `bip32` / `bip39` / `model` / `key` / `sign` / `summary`：可复用核心库。
 - `src/main.rs`：冷端 CLI，只做参数解析、IO 和渲染。
 - `src/bin/utxo2json.rs`：热端辅助，UTXO 清单 → 输入 JSON。
 - `src/bin/wif2addr.rs`：WIF → 地址 / scriptPubKey，交叉验证用。
-- `src/bin/bip39.rs`（+ `src/bin/english.txt`）：BIP39 助记词生成/校验/seed。
+- `src/bin/bip39.rs`：BIP39 助记词生成/校验/seed。
+- `src/bin/keygen.rs`：私钥生成（OS RNG + 用户输入 → 12 词）。
+- `src/bin/hdaddr.rs`：助记词 + salt → BIP84/BIP44 地址 + WIF。
+- `src/english.txt`：BIP39 英文词表（2048 词）。
 - `tests/roundtrip.rs`：JSON → 签名 → 序列化 → 反序列化 → 验签 的端到端回归测试。

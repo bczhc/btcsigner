@@ -4,6 +4,8 @@
 //! ends (today a CLI, later a small screen on an RPi Pico). `main.rs` is only a
 //! thin wrapper around this library.
 
+pub mod bip32;
+pub mod bip39;
 pub mod key;
 pub mod model;
 pub mod sign;
