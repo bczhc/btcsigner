@@ -39,6 +39,9 @@ embedded-alloc = "0.7.0"
 ssd1306-async = { git = "https://github.com/kalkyl/ssd1306-async", rev = "21b611be2f0dc85cf7ff6dca01f53a71dbe1c622" }
 embedded-graphics = "0.8.2"
 
+# QR code (no_std, no_alloc, caller buffers)
+qrcodegen-no-heap = "1.8"
+
 # cargo build/run
 [profile.dev]
 codegen-units = 1

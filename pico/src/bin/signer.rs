@@ -17,6 +17,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::fmt::Write as _;
 
 use bitcoin::consensus::encode::serialize;
@@ -36,6 +38,7 @@ use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
 use embedded_alloc::LlffHeap as Heap;
 use heapless::{String, Vec};
+use alloc::vec::Vec as AVec;
 use sha2::{Digest, Sha256};
 use ssd1306_async::i2c_interface::I2CDisplayInterface;
 use ssd1306_async::prelude::*;
@@ -50,6 +53,7 @@ use btcsigner_pico::key::LoadedKey;
 use btcsigner_pico::keyer::{KeyEvent, Keyer, KeyerMode};
 use btcsigner_pico::model::TxJson;
 use btcsigner_pico::morse;
+use btcsigner_pico::qr;
 use embassy_rp::flash::Flash;
 use btcsigner_pico::sign;
 use btcsigner_pico::storage::{self, BlockingFlash, MAX_KEYS};
@@ -78,8 +82,11 @@ static TX_OUT: Signal<ThreadModeRawMutex, String<4096>> = Signal::new();
 enum Ui {
     Idle,
     Receiving,
+    Review,
     Confirm,
     Done,
+    Signed,
+    Qr,
     Keys,
     KeyDetail,
     AddingKey,
@@ -95,6 +102,15 @@ struct App {
     rx: FrameRx,
     keys: Vec<KeyEntry, MAX_KEYS>,
     key_cursor: usize,
+    review_in: String<24>,
+    review_out: String<24>,
+    review_fee: String<24>,
+    review_sha: String<24>,
+    signed_raw: AVec<u8>,
+    signed_sha: String<16>,
+    txid: String<64>,
+    qr_total: usize,
+    qr_index: usize,
     morse_keyer: Keyer,
     morse_deb: Debouncer,
     seq: String<16>,
@@ -109,6 +125,15 @@ impl App {
             rx: FrameRx::new(),
             keys: Vec::new(),
             key_cursor: 0,
+            review_in: String::new(),
+            review_out: String::new(),
+            review_fee: String::new(),
+            review_sha: String::new(),
+            signed_raw: AVec::new(),
+            signed_sha: String::new(),
+            txid: String::new(),
+            qr_total: 0,
+            qr_index: 0,
             morse_keyer: Keyer::new(WPM, KeyerMode::Straight),
             morse_deb: Debouncer::new(),
             seq: String::new(),
@@ -138,39 +163,56 @@ impl App {
     async fn handle_ok(&mut self, display: &mut Oled, flash: &mut BlockingFlash<'_>) {
         match self.ui {
             Ui::Idle => {}
+            Ui::Review => {}
             Ui::Receiving => match self.rx.verify() {
-                Verify::Ok { total_len } => {
-                    self.ui = Ui::Confirm;
-                    let mut l = String::<32>::new();
-                    let _ = write!(&mut l, "{} bytes", total_len);
-                    let digest = Sha256::digest(self.rx.message());
-                    let bytes = digest.as_slice();
-                    let mut sha = String::<24>::new();
-                    let _ = sha.push_str("sha: ");
-                    for i in 0..8 {
-                        let _ = write!(&mut sha, "{:02x}", bytes[i]);
+                Verify::Ok { .. } => match build_review(&self.rx) {
+                    Ok((in_s, out_s, fee_s, sha_s)) => {
+                        self.review_in = in_s;
+                        self.review_out = out_s;
+                        self.review_fee = fee_s;
+                        self.review_sha = sha_s;
+                        self.ui = Ui::Review;
+                        self.draw_review(display).await;
                     }
-                    draw(display, &["sign this tx?", l.as_str(), sha.as_str(), "OK=sign  BACK=no"]).await;
-                }
+                    Err(e) => {
+                        self.ui = Ui::Done;
+                        draw(display, &["bad tx", e.0, "OK=back"]).await;
+                    }
+                },
                 Verify::Errors { bad, missing } => {
                     draw_errors(display, &bad, &missing).await;
                 }
             },
             Ui::Confirm => match do_sign(&self.rx, &self.keys) {
-                Ok((hex, txid)) => {
+                Ok((raw, hex, txid)) => {
                     info!("signed: {}", hex.as_str());
                     info!("txid: {}", txid.as_str());
                     TX_OUT.signal(hex);
-                    let mut t = String::<24>::new();
-                    let _ = write!(&mut t, "txid {}", &txid[..16.min(txid.len())]);
-                    self.ui = Ui::Done;
-                    draw(display, &["signed", t.as_str(), "OK=back"]).await;
+                    self.signed_raw = raw;
+                    self.signed_sha = qr::sha16(&self.signed_raw);
+                    self.txid = txid;
+                    self.qr_total = qr::chunk_count(self.signed_raw.len());
+                    self.qr_index = 0;
+                    self.ui = Ui::Signed;
+                    self.draw_signed(display).await;
                 }
                 Err(e) => {
                     self.ui = Ui::Done;
                     draw(display, &["sign failed", e.0, "OK=back"]).await;
                 }
             },
+            Ui::Signed => {
+                self.rx.reset();
+                self.signed_raw = AVec::new();
+                self.ui = Ui::Idle;
+                draw_idle(display, self.keys.len()).await;
+            }
+            Ui::Qr => {
+                self.rx.reset();
+                self.signed_raw = AVec::new();
+                self.ui = Ui::Idle;
+                draw_idle(display, self.keys.len()).await;
+            }
             Ui::Done => {
                 self.rx.reset();
                 self.ui = Ui::Idle;
@@ -208,10 +250,29 @@ impl App {
 
     async fn handle_back(&mut self, display: &mut Oled) {
         match self.ui {
-            Ui::Receiving | Ui::Confirm => {
+            Ui::Receiving | Ui::Review => {
                 self.rx.reset();
                 self.ui = Ui::Idle;
                 draw_idle(display, self.keys.len()).await;
+            }
+            Ui::Confirm => {
+                self.ui = Ui::Review;
+                self.draw_review(display).await;
+            }
+            Ui::Signed => {
+                self.rx.reset();
+                self.signed_raw = AVec::new();
+                self.ui = Ui::Idle;
+                draw_idle(display, self.keys.len()).await;
+            }
+            Ui::Qr => {
+                if self.qr_index > 0 {
+                    self.qr_index -= 1;
+                    self.draw_qr(display).await;
+                } else {
+                    self.ui = Ui::Signed;
+                    self.draw_signed(display).await;
+                }
             }
             Ui::AddingKey => {
                 if self.idx == 0 {
@@ -246,6 +307,21 @@ impl App {
             Ui::Idle => {
                 self.ui = Ui::Keys;
                 self.draw_keys(display).await;
+            }
+            Ui::Review => {
+                self.ui = Ui::Confirm;
+                self.draw_confirm(display).await;
+            }
+            Ui::Signed => {
+                self.qr_index = 0;
+                self.ui = Ui::Qr;
+                self.draw_qr(display).await;
+            }
+            Ui::Qr => {
+                if self.qr_index + 1 < self.qr_total {
+                    self.qr_index += 1;
+                    self.draw_qr(display).await;
+                }
             }
             Ui::Keys => {
                 if self.key_cursor < self.keys.len() {
@@ -416,6 +492,44 @@ impl App {
         draw(display, &[l0.as_str(), l1.as_str(), c12.as_str(), c34.as_str()]).await;
     }
 
+    async fn draw_review(&self, display: &mut Oled) {
+        draw(display, &[
+            "sha256",
+            self.review_sha.as_str(),
+            "NEXT=amounts",
+            "BACK=cancel",
+        ]).await;
+    }
+
+    async fn draw_confirm(&self, display: &mut Oled) {
+        draw(display, &[
+            self.review_in.as_str(),
+            self.review_out.as_str(),
+            self.review_fee.as_str(),
+            "OK=sign  BACK=back",
+        ]).await;
+    }
+
+    async fn draw_signed(&self, display: &mut Oled) {
+        let mut t = String::<24>::new();
+        let _ = write!(&mut t, "txid {}", &self.txid[..16.min(self.txid.len())]);
+        draw(display, &["signed", t.as_str(), "NEXT=QR  OK=done"]).await;
+    }
+
+    async fn draw_qr(&self, display: &mut Oled) {
+        let mut payload = String::<256>::new();
+        qr::build_payload(
+            &self.signed_raw,
+            self.qr_index,
+            self.qr_total,
+            self.signed_sha.as_str(),
+            &mut payload,
+        );
+        let mut label = String::<16>::new();
+        let _ = write!(&mut label, "{}/{}", self.qr_index + 1, self.qr_total);
+        let _ = qr::draw(display, payload.as_str(), label.as_str()).await;
+    }
+
     async fn draw_keys(&self, display: &mut Oled) {
         let num = self.keys.len();
         let start = if self.key_cursor >= 3 { self.key_cursor - 2 } else { 0 };
@@ -558,7 +672,7 @@ async fn main(spawner: Spawner) {
     }
 }
 
-fn do_sign(rx: &FrameRx, keys: &[KeyEntry]) -> Result<(String<4096>, String<64>)> {
+fn do_sign(rx: &FrameRx, keys: &[KeyEntry]) -> Result<(AVec<u8>, String<4096>, String<64>)> {
     let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
     let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
     let mut tx = tx_json.to_transaction()?;
@@ -581,7 +695,59 @@ fn do_sign(rx: &FrameRx, keys: &[KeyEntry]) -> Result<(String<4096>, String<64>)
     }
     let mut txid = String::<64>::new();
     let _ = write!(&mut txid, "{}", tx.compute_txid());
-    Ok((hex, txid))
+    Ok((raw, hex, txid))
+}
+
+fn fmt_btc(sats: u64) -> String<20> {
+    let whole = sats / 100_000_000;
+    let frac = sats % 100_000_000;
+    let mut s = String::<20>::new();
+    let _ = write!(&mut s, "{}.{:08}", whole, frac);
+    s
+}
+
+/// Parse the received tx and format review lines: (in, out, fee, sha).
+fn build_review(rx: &FrameRx) -> Result<(String<24>, String<24>, String<24>, String<24>)> {
+    let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
+    let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
+
+    let mut total_in = 0u64;
+    let mut all_have_amount = true;
+    for input in &tx_json.input {
+        match input.prev_amount {
+            Some(a) => total_in += a,
+            None => all_have_amount = false,
+        }
+    }
+    let total_out: u64 = tx_json.out.iter().map(|o| o.amount).sum();
+    let fee = if all_have_amount {
+        Some(total_in.saturating_sub(total_out))
+    } else {
+        None
+    };
+
+    let mut in_s = String::<24>::new();
+    let _ = write!(&mut in_s, "in  {}", fmt_btc(total_in));
+    let mut out_s = String::<24>::new();
+    let _ = write!(&mut out_s, "out {}", fmt_btc(total_out));
+    let mut fee_s = String::<24>::new();
+    match fee {
+        Some(f) => {
+            let _ = write!(&mut fee_s, "fee {}", fmt_btc(f));
+        }
+        None => {
+            let _ = fee_s.push_str("fee ?");
+        }
+    }
+
+    let digest = Sha256::digest(rx.message());
+    let bytes = digest.as_slice();
+    let mut sha = String::<24>::new();
+    for i in 0..8 {
+        let _ = write!(&mut sha, "{:02x}", bytes[i]);
+    }
+
+    Ok((in_s, out_s, fee_s, sha))
 }
 
 async fn draw_idle(display: &mut Oled, key_count: usize) {

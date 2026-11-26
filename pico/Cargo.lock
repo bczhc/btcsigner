@@ -224,6 +224,7 @@ dependencies = [
  "log",
  "panic-probe",
  "pbkdf2",
+ "qrcodegen-no-heap",
  "ripemd",
  "serde",
  "serde_json",
@@ -1594,6 +1595,12 @@ checksum = "869675ad2d7541aea90c6d88c81f46a7f4ea9af8cd0395d38f11a95126998a0d"
 dependencies = [
  "defmt",
 ]
+
+[[package]]
+name = "qrcodegen-no-heap"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0e2c0bf8be8a1c4a4f48973dabf26943f05da2bfc2d3180aae62409dbba6f0c"
 
 [[package]]
 name = "quote"

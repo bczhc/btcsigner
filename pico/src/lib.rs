@@ -12,6 +12,7 @@ pub mod key;
 pub mod keyer;
 pub mod model;
 pub mod morse;
+pub mod qr;
 pub mod sign;
 pub mod storage;
 pub mod wif2addr;
