@@ -1,0 +1,74 @@
+[package]
+name = "btcsigner-pico"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+
+embassy-rp = { version = "0.10.0", features = ["rp2040", "defmt", "time-driver", "critical-section-impl", "unstable-pac"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
+embassy-time = "0.5.1"
+embassy-sync = { version = "0.8.0", features = ["defmt"] }
+embassy-futures = "0.1.2"
+embassy-usb = "0.6.0"
+embassy-usb-logger = "0.6.0"
+log = "0.4.33"
+heapless = "0.9.3"
+
+# crypto (all pure Rust, no_std)
+k256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa"] }
+sha2 = "0.11"
+ripemd = "0.2"
+pbkdf2 = "0.13"
+# rust-bitcoin (same version as the host signer); default-features = false => no_std.
+# The secp256k1 C binding is cross-compiled by the cc crate + arm-none-eabi-gcc.
+bitcoin = { version = "0.32", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+embedded-alloc = "0.7.0"
+
+# SSD1306/SSD1315 OLED (async, embedded-graphics integration)
+ssd1306-async = { git = "https://github.com/kalkyl/ssd1306-async", rev = "21b611be2f0dc85cf7ff6dca01f53a71dbe1c622" }
+embedded-graphics = "0.8.2"
+
+# cargo build/run
+[profile.dev]
+codegen-units = 1
+debug = 2
+debug-assertions = true
+incremental = false
+opt-level = 3
+overflow-checks = true
+
+# cargo build/run --release
+[profile.release]
+codegen-units = 1
+debug = 2
+debug-assertions = false
+incremental = false
+lto = 'fat'
+opt-level = 3
+overflow-checks = false
+
+# do not optimize proc-macro crates = faster builds from scratch
+[profile.dev.build-override]
+codegen-units = 8
+debug = false
+debug-assertions = false
+opt-level = 0
+overflow-checks = false
+
+[profile.release.build-override]
+codegen-units = 8
+debug = false
+debug-assertions = false
+opt-level = 0
+overflow-checks = false
