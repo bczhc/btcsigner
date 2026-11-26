@@ -1,0 +1,35 @@
+<resources>
+    <string name="app_name">Pico Signer Helper</string>
+
+    <string name="status_ready">Press Scan to start scanning the signed transaction QR codes.</string>
+    <string name="status_cancelled">Scanning cancelled.</string>
+    <string name="status_scanned">Scanned chunk %1$d.</string>
+    <string name="status_duplicate">Chunk %1$d already scanned.</string>
+    <string name="status_verified">Checksum verified.</string>
+
+    <string name="progress_none">0/0 chunks scanned</string>
+    <string name="progress">%1$d/%2$d chunks scanned</string>
+
+    <string name="scan">扫描签名 (QR)</string>
+    <string name="send_ir">发送未签名交易 (IR)</string>
+    <string name="restart">Restart</string>
+    <string name="copy">Copy</string>
+    <string name="copied">Copied</string>
+
+    <string name="signed_transaction">Signed transaction</string>
+    <string name="result_placeholder">The reassembled signed transaction will appear here after all chunks are scanned and the checksum verifies.</string>
+    <string name="checksum_summary">Chunks: %1$d   SHA-256(8): %2$s</string>
+
+    <string name="scan_prompt_first">Scan the first QR chunk</string>
+    <string name="scan_prompt">Scan chunk %1$d/%2$d</string>
+    <string name="scan_prompt_rescan">Scan a missing chunk</string>
+
+    <string name="toast_verified">Signed transaction assembled and verified.</string>
+    <string name="toast_copied">Copied to clipboard.</string>
+
+    <string name="error_invalid_qr">Invalid QR code - expected a BTC signer chunk.</string>
+    <string name="error_total_mismatch">Chunk says %1$d total, but earlier chunks said %2$d.</string>
+    <string name="error_checksum_mismatch">Checksum does not match earlier chunks.</string>
+    <string name="error_conflict">Chunk %1$d was already scanned with different data.</string>
+    <string name="error_verification_failed">Verification failed - checksum mismatch. Restart and rescan.</string>
+</resources>

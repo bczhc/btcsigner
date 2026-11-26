@@ -89,6 +89,7 @@ enum Ui {
     Qr,
     Keys,
     KeyDetail,
+    KeyConfirm,
     AddingKey,
 }
 
@@ -102,6 +103,7 @@ struct App {
     rx: FrameRx,
     keys: Vec<KeyEntry, MAX_KEYS>,
     key_cursor: usize,
+    confirm_count: u8,
     review_in: String<24>,
     review_out: String<24>,
     review_fee: String<24>,
@@ -125,6 +127,7 @@ impl App {
             rx: FrameRx::new(),
             keys: Vec::new(),
             key_cursor: 0,
+            confirm_count: 0,
             review_in: String::new(),
             review_out: String::new(),
             review_fee: String::new(),
@@ -160,7 +163,7 @@ impl App {
         self.idx = 0;
     }
 
-    async fn handle_ok(&mut self, display: &mut Oled, flash: &mut BlockingFlash<'_>) {
+    async fn handle_ok(&mut self, display: &mut Oled) {
         match self.ui {
             Ui::Idle => {}
             Ui::Review => {}
@@ -235,15 +238,11 @@ impl App {
                 }
             }
             Ui::KeyDetail => {
-                self.keys.remove(self.key_cursor);
-                let mut secrets = Vec::<[u8; 32], MAX_KEYS>::new();
-                for k in self.keys.iter() {
-                    let _ = secrets.push(k.secret);
-                }
-                let _ = storage::save_keys(flash, &secrets);
-                self.ui = Ui::Keys;
-                self.draw_keys(display).await;
+                self.confirm_count = 3;
+                self.ui = Ui::KeyConfirm;
+                self.draw_confirm_delete(display).await;
             }
+            Ui::KeyConfirm => {}
             Ui::AddingKey => {}
         }
     }
@@ -298,6 +297,10 @@ impl App {
                 self.ui = Ui::Keys;
                 self.draw_keys(display).await;
             }
+            Ui::KeyConfirm => {
+                self.ui = Ui::KeyDetail;
+                self.draw_key_detail(display).await;
+            }
             _ => {}
         }
     }
@@ -330,6 +333,21 @@ impl App {
                 self.draw_keys(display).await;
             }
             Ui::KeyDetail => {}
+            Ui::KeyConfirm => {
+                self.confirm_count -= 1;
+                if self.confirm_count == 0 {
+                    self.keys.remove(self.key_cursor);
+                    let mut secrets = Vec::<[u8; 32], MAX_KEYS>::new();
+                    for k in self.keys.iter() {
+                        let _ = secrets.push(k.secret);
+                    }
+                    let _ = storage::save_keys(flash, &secrets);
+                    self.ui = Ui::Keys;
+                    self.draw_keys(display).await;
+                } else {
+                    self.draw_confirm_delete(display).await;
+                }
+            }
             Ui::AddingKey => {
                 if !self.finalize_word() {
                     return;
@@ -558,6 +576,12 @@ impl App {
         let _ = write!(&mut l0, "key {}/{}", self.key_cursor + 1, self.keys.len());
         draw(display, &[l0.as_str(), l1, l2, "OK=del  BACK=back"]).await;
     }
+
+    async fn draw_confirm_delete(&self, display: &mut Oled) {
+        let mut l = String::<24>::new();
+        let _ = write!(&mut l, "NEXT x{}", self.confirm_count);
+        draw(display, &["delete key?", l.as_str(), "", "BACK=no  NEXT=yes"]).await;
+    }
 }
 
 fn key_entry_line(entry: usize, num: usize, cursor: usize, keys: &[KeyEntry]) -> String<24> {
@@ -652,7 +676,7 @@ async fn main(spawner: Spawner) {
         if press_ok {
             Timer::after_millis(20).await;
             if !btn_ok.is_high() {
-                app.handle_ok(&mut display, &mut flash).await;
+                app.handle_ok(&mut display).await;
             }
         }
         if press_back {
