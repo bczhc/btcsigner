@@ -23,13 +23,11 @@ log = "0.4.33"
 heapless = "0.9.3"
 
 # crypto (all pure Rust, no_std)
-k256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa"] }
 sha2 = "0.11"
-ripemd = "0.2"
 pbkdf2 = "0.13"
 # rust-bitcoin (same version as the host signer); default-features = false => no_std.
 # The secp256k1 C binding is cross-compiled by the cc crate + arm-none-eabi-gcc.
-bitcoin = { version = "0.32", default-features = false }
+bitcoin = { version = "=0.32.102", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }

@@ -62,6 +62,7 @@ use btcsigner_pico::wordlist;
 
 const WPM: f64 = 15.0;
 const MNEMONIC_WORDS: u8 = 12;
+const LONG_PRESS_MICROS: u64 = 800_000;
 
 /// Dev-only test mnemonic, pre-filled into the key-entry screen so it doesn't
 /// need to be Morse-typed while developing. REMOVE before any real use.
@@ -104,6 +105,7 @@ struct App {
     keys: Vec<KeyEntry, MAX_KEYS>,
     key_cursor: usize,
     confirm_count: u8,
+    network: Network,
     review_in: String<24>,
     review_out: String<24>,
     review_fee: String<24>,
@@ -128,6 +130,7 @@ impl App {
             keys: Vec::new(),
             key_cursor: 0,
             confirm_count: 0,
+            network: Network::Bitcoin,
             review_in: String::new(),
             review_out: String::new(),
             review_fee: String::new(),
@@ -163,6 +166,24 @@ impl App {
         self.idx = 0;
     }
 
+    fn recompute_addresses(&mut self) {
+        let net = self.network;
+        for k in self.keys.iter_mut() {
+            if let Some(addr) = wif2addr::secret_to_p2wpkh(&k.secret, net).ok() {
+                k.addr = addr;
+            }
+        }
+    }
+
+    fn toggle_network(&mut self) {
+        self.network = if self.network == Network::Bitcoin {
+            Network::Testnet4
+        } else {
+            Network::Bitcoin
+        };
+        self.recompute_addresses();
+    }
+
     async fn handle_ok(&mut self, display: &mut Oled) {
         match self.ui {
             Ui::Idle => {}
@@ -186,7 +207,7 @@ impl App {
                     draw_errors(display, &bad, &missing).await;
                 }
             },
-            Ui::Confirm => match do_sign(&self.rx, &self.keys) {
+            Ui::Confirm => match do_sign(&self.rx, &self.keys, self.network) {
                 Ok((raw, hex, txid)) => {
                     info!("signed: {}", hex.as_str());
                     info!("txid: {}", txid.as_str());
@@ -208,18 +229,18 @@ impl App {
                 self.rx.reset();
                 self.signed_raw = AVec::new();
                 self.ui = Ui::Idle;
-                draw_idle(display, self.keys.len()).await;
+                draw_idle(display, self.network, self.keys.len()).await;
             }
             Ui::Qr => {
                 self.rx.reset();
                 self.signed_raw = AVec::new();
                 self.ui = Ui::Idle;
-                draw_idle(display, self.keys.len()).await;
+                draw_idle(display, self.network, self.keys.len()).await;
             }
             Ui::Done => {
                 self.rx.reset();
                 self.ui = Ui::Idle;
-                draw_idle(display, self.keys.len()).await;
+                draw_idle(display, self.network, self.keys.len()).await;
             }
             Ui::Keys => {
                 if self.key_cursor == self.keys.len() {
@@ -252,7 +273,7 @@ impl App {
             Ui::Receiving | Ui::Review => {
                 self.rx.reset();
                 self.ui = Ui::Idle;
-                draw_idle(display, self.keys.len()).await;
+                draw_idle(display, self.network, self.keys.len()).await;
             }
             Ui::Confirm => {
                 self.ui = Ui::Review;
@@ -262,7 +283,7 @@ impl App {
                 self.rx.reset();
                 self.signed_raw = AVec::new();
                 self.ui = Ui::Idle;
-                draw_idle(display, self.keys.len()).await;
+                draw_idle(display, self.network, self.keys.len()).await;
             }
             Ui::Qr => {
                 if self.qr_index > 0 {
@@ -290,7 +311,7 @@ impl App {
                     self.draw_keys(display).await;
                 } else {
                     self.ui = Ui::Idle;
-                    draw_idle(display, self.keys.len()).await;
+                    draw_idle(display, self.network, self.keys.len()).await;
                 }
             }
             Ui::KeyDetail => {
@@ -365,7 +386,7 @@ impl App {
                     let seed = bip39::mnemonic_to_seed(&mn, "");
                     let mut secret = [0u8; 32];
                     secret.copy_from_slice(&seed[..32]);
-                    match wif2addr::secret_to_p2wpkh(&secret) {
+                    match wif2addr::secret_to_p2wpkh(&secret, self.network) {
                         Ok(addr) => {
                             let _ = self.keys.push(KeyEntry { secret, addr });
                             let mut secrets = Vec::<[u8; 32], MAX_KEYS>::new();
@@ -623,15 +644,17 @@ async fn main(spawner: Spawner) {
     let mut flash = Flash::new_blocking(p.FLASH);
     let mut app = App::new();
     for secret in storage::load_keys(&mut flash) {
-        if let Some(addr) = wif2addr::secret_to_p2wpkh(&secret).ok() {
+        if let Some(addr) = wif2addr::secret_to_p2wpkh(&secret, app.network).ok() {
             let _ = app.keys.push(KeyEntry { secret, addr });
         }
     }
     let mut prev_back = false;
     let mut prev_ok = false;
     let mut prev_next = false;
+    let mut back_hold_start: Option<u64> = None;
+    let mut back_long_fired = false;
 
-    draw_idle(&mut display, app.keys.len()).await;
+    draw_idle(&mut display, app.network, app.keys.len()).await;
 
     loop {
         // IR polling for the unsigned tx.
@@ -667,22 +690,44 @@ async fn main(spawner: Spawner) {
         let ok = !btn_ok.is_high();
         let next = !btn_next.is_high();
         let press_back = back && !prev_back;
+        let release_back = !back && prev_back;
         let press_ok = ok && !prev_ok;
         let press_next = next && !prev_next;
         prev_back = back;
         prev_ok = ok;
         prev_next = next;
 
+        // BACK: long press toggles network (on Idle), short press = back.
+        if press_back {
+            back_hold_start = Some(Instant::now().as_micros());
+            back_long_fired = false;
+        }
+        if back && !back_long_fired {
+            if let Some(t0) = back_hold_start {
+                if Instant::now().as_micros().wrapping_sub(t0) >= LONG_PRESS_MICROS {
+                    back_long_fired = true;
+                    if app.ui == Ui::Idle {
+                        app.toggle_network();
+                        draw_idle(&mut display, app.network, app.keys.len()).await;
+                    }
+                }
+            }
+        }
+        if release_back {
+            let held = back_hold_start
+                .map(|t0| Instant::now().as_micros().wrapping_sub(t0))
+                .unwrap_or(0);
+            if !back_long_fired && held >= 20_000 {
+                app.handle_back(&mut display).await;
+            }
+            back_hold_start = None;
+            back_long_fired = false;
+        }
+
         if press_ok {
             Timer::after_millis(20).await;
             if !btn_ok.is_high() {
                 app.handle_ok(&mut display).await;
-            }
-        }
-        if press_back {
-            Timer::after_millis(20).await;
-            if !btn_back.is_high() {
-                app.handle_back(&mut display).await;
             }
         }
         if press_next {
@@ -696,7 +741,7 @@ async fn main(spawner: Spawner) {
     }
 }
 
-fn do_sign(rx: &FrameRx, keys: &[KeyEntry]) -> Result<(AVec<u8>, String<4096>, String<64>)> {
+fn do_sign(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<(AVec<u8>, String<4096>, String<64>)> {
     let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
     let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
     let mut tx = tx_json.to_transaction()?;
@@ -705,7 +750,7 @@ fn do_sign(rx: &FrameRx, keys: &[KeyEntry]) -> Result<(AVec<u8>, String<4096>, S
     }
     let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
     for k in keys {
-        let _ = loaded.push(LoadedKey::from_secret(k.secret, Network::Bitcoin)?);
+        let _ = loaded.push(LoadedKey::from_secret(k.secret, network)?);
     }
     let outcome = sign::sign_all(&tx_json, &mut tx, &loaded, EcdsaSighashType::All)?;
     if !outcome.unrecognized.is_empty() {
@@ -774,14 +819,19 @@ fn build_review(rx: &FrameRx) -> Result<(String<24>, String<24>, String<24>, Str
     Ok((in_s, out_s, fee_s, sha))
 }
 
-async fn draw_idle(display: &mut Oled, key_count: usize) {
-    if key_count == 0 {
-        draw(display, &["btcsigner", "no key", "", "NEXT=keys"]).await;
-    } else {
-        let mut l: String<24> = String::new();
-        let _ = write!(&mut l, "{} key{}", key_count, if key_count == 1 { "" } else { "s" });
-        draw(display, &["btcsigner", l.as_str(), "", "NEXT=keys"]).await;
+async fn draw_idle(display: &mut Oled, network: Network, key_count: usize) {
+    let mut title = String::<24>::new();
+    let _ = title.push_str("btcsigner");
+    if network != Network::Bitcoin {
+        let _ = title.push_str("[testnet4]");
     }
+    let mut l: String<24> = String::new();
+    if key_count == 0 {
+        let _ = l.push_str("no key");
+    } else {
+        let _ = write!(&mut l, "{} key{}", key_count, if key_count == 1 { "" } else { "s" });
+    }
+    draw(display, &[title.as_str(), l.as_str(), "", "NEXT=keys"]).await;
 }
 
 async fn draw_receiving(display: &mut Oled, rx: &FrameRx, title: &str) {
