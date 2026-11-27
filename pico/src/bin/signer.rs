@@ -22,7 +22,7 @@ extern crate alloc;
 use core::fmt::Write as _;
 
 use bitcoin::consensus::encode::serialize;
-use bitcoin::{EcdsaSighashType, Network};
+use bitcoin::{EcdsaSighashType, Network, ScriptBuf};
 use defmt::{info, unwrap};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
@@ -50,6 +50,7 @@ use btcsigner_pico::display::{draw, I2cBus, Oled};
 use btcsigner_pico::error::{Error, Result};
 use btcsigner_pico::frame_rx::{FrameRx, Verify};
 use btcsigner_pico::key::LoadedKey;
+use btcsigner_pico::parse_hex;
 use btcsigner_pico::keyer::{KeyEvent, Keyer, KeyerMode};
 use btcsigner_pico::model::TxJson;
 use btcsigner_pico::morse;
@@ -84,6 +85,7 @@ enum Ui {
     Idle,
     Receiving,
     Review,
+    Summary,
     Confirm,
     Done,
     Signed,
@@ -110,6 +112,11 @@ struct App {
     review_out: String<24>,
     review_fee: String<24>,
     review_sha: String<24>,
+    review_in_count: usize,
+    review_out_count: usize,
+    review_sign: usize,
+    review_keep: usize,
+    review_unrec: usize,
     signed_raw: AVec<u8>,
     signed_sha: String<16>,
     txid: String<64>,
@@ -135,6 +142,11 @@ impl App {
             review_out: String::new(),
             review_fee: String::new(),
             review_sha: String::new(),
+            review_in_count: 0,
+            review_out_count: 0,
+            review_sign: 0,
+            review_keep: 0,
+            review_unrec: 0,
             signed_raw: AVec::new(),
             signed_sha: String::new(),
             txid: String::new(),
@@ -188,13 +200,19 @@ impl App {
         match self.ui {
             Ui::Idle => {}
             Ui::Review => {}
+            Ui::Summary => {}
             Ui::Receiving => match self.rx.verify() {
-                Verify::Ok { .. } => match build_review(&self.rx) {
-                    Ok((in_s, out_s, fee_s, sha_s)) => {
-                        self.review_in = in_s;
-                        self.review_out = out_s;
-                        self.review_fee = fee_s;
-                        self.review_sha = sha_s;
+                Verify::Ok { .. } => match build_review(&self.rx, &self.keys, self.network) {
+                    Ok(r) => {
+                        self.review_in = r.in_s;
+                        self.review_out = r.out_s;
+                        self.review_fee = r.fee_s;
+                        self.review_sha = r.sha_s;
+                        self.review_in_count = r.in_count;
+                        self.review_out_count = r.out_count;
+                        self.review_sign = r.sign_count;
+                        self.review_keep = r.keep_count;
+                        self.review_unrec = r.unrec_count;
                         self.ui = Ui::Review;
                         self.draw_review(display).await;
                     }
@@ -275,9 +293,13 @@ impl App {
                 self.ui = Ui::Idle;
                 draw_idle(display, self.network, self.keys.len()).await;
             }
-            Ui::Confirm => {
+            Ui::Summary => {
                 self.ui = Ui::Review;
                 self.draw_review(display).await;
+            }
+            Ui::Confirm => {
+                self.ui = Ui::Summary;
+                self.draw_summary(display).await;
             }
             Ui::Signed => {
                 self.rx.reset();
@@ -333,6 +355,10 @@ impl App {
                 self.draw_keys(display).await;
             }
             Ui::Review => {
+                self.ui = Ui::Summary;
+                self.draw_summary(display).await;
+            }
+            Ui::Summary => {
                 self.ui = Ui::Confirm;
                 self.draw_confirm(display).await;
             }
@@ -535,9 +561,19 @@ impl App {
         draw(display, &[
             "sha256",
             self.review_sha.as_str(),
-            "NEXT=amounts",
+            "NEXT=summary",
             "BACK=cancel",
         ]).await;
+    }
+
+    async fn draw_summary(&self, display: &mut Oled) {
+        let mut l0 = String::<24>::new();
+        let _ = write!(&mut l0, "in {}  out {}", self.review_in_count, self.review_out_count);
+        let mut l1 = String::<24>::new();
+        let _ = write!(&mut l1, "sign {}  keep {}", self.review_sign, self.review_keep);
+        let mut l2 = String::<24>::new();
+        let _ = write!(&mut l2, "no-key {}", self.review_unrec);
+        draw(display, &[l0.as_str(), l1.as_str(), l2.as_str(), "NEXT=amounts  BACK"]).await;
     }
 
     async fn draw_confirm(&self, display: &mut Oled) {
@@ -776,7 +812,19 @@ fn fmt_btc(sats: u64) -> String<20> {
 }
 
 /// Parse the received tx and format review lines: (in, out, fee, sha).
-fn build_review(rx: &FrameRx) -> Result<(String<24>, String<24>, String<24>, String<24>)> {
+struct ReviewInfo {
+    in_s: String<24>,
+    out_s: String<24>,
+    fee_s: String<24>,
+    sha_s: String<24>,
+    in_count: usize,
+    out_count: usize,
+    sign_count: usize,
+    keep_count: usize,
+    unrec_count: usize,
+}
+
+fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<ReviewInfo> {
     let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
     let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
 
@@ -816,7 +864,44 @@ fn build_review(rx: &FrameRx) -> Result<(String<24>, String<24>, String<24>, Str
         let _ = write!(&mut sha, "{:02x}", bytes[i]);
     }
 
-    Ok((in_s, out_s, fee_s, sha))
+    let in_count = tx_json.input.len();
+    let out_count = tx_json.out.len();
+    let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
+    for k in keys {
+        let _ = loaded.push(LoadedKey::from_secret(k.secret, network)?);
+    }
+    let (sign_count, keep_count, unrec_count) = classify_inputs(&tx_json, &loaded);
+
+    Ok(ReviewInfo {
+        in_s,
+        out_s,
+        fee_s,
+        sha_s: sha,
+        in_count,
+        out_count,
+        sign_count,
+        keep_count,
+        unrec_count,
+    })
+}
+
+fn classify_inputs(tx_json: &TxJson, keys: &[LoadedKey]) -> (usize, usize, usize) {
+    let mut sign = 0;
+    let mut keep = 0;
+    let mut unrec = 0;
+    for input in &tx_json.input {
+        match &input.prev_script_pub_key {
+            Some(hex) => {
+                let spk = ScriptBuf::from_bytes(parse_hex(hex).unwrap_or_default());
+                match sign::classify_any(spk.as_script(), keys) {
+                    Some(_) => sign += 1,
+                    None => unrec += 1,
+                }
+            }
+            None => keep += 1,
+        }
+    }
+    (sign, keep, unrec)
 }
 
 async fn draw_idle(display: &mut Oled, network: Network, key_count: usize) {
