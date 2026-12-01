@@ -15,3 +15,4 @@ hmac = "0.13.0"
 pbkdf2 = "0.13.0"
 getrandom = "0.4.3"
 unicode-normalization = "0.1.26"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }

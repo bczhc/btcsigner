@@ -6,8 +6,13 @@
 
 use std::io::Write;
 
+use bitcoin::secp256k1::SecretKey;
+use bitcoin::{Network, PrivateKey};
+use qrcode::render::unicode;
+use qrcode::QrCode;
 use sha2::{Digest, Sha256};
 
+use btcsigner::key::LoadedKey;
 use btcsigner::{anyhow, bip39, Result};
 
 fn main() {
@@ -41,6 +46,31 @@ fn run() -> Result<()> {
     }
 
     let mnemonic = bip39::entropy_to_mnemonic(&entropy)?;
-    println!("{mnemonic}");
+    println!("mnemonic: {mnemonic}");
+    println!();
+
+    // Non-standard key mapping (matches seed2addr and the Pico signer):
+    // mnemonic + "" -> seed -> first 32 bytes -> private key.
+    let seed = bip39::mnemonic_to_seed(&mnemonic, "");
+    let key_bytes: [u8; 32] = seed[..32].try_into().expect("32 bytes");
+    let secret = SecretKey::from_slice(&key_bytes)
+        .map_err(|_| anyhow!("seed's first half is not a valid ECC scalar"))?;
+    let private = PrivateKey::new(secret, Network::Bitcoin);
+    let key = LoadedKey::from_wif_network(&private.to_wif(), Network::Bitcoin)?;
+
+    let p2wpkh = key.p2wpkh_address().expect("compressed key").to_string();
+    let p2pkh = key.p2pkh_address().to_string();
+
+    println!("P2WPKH: {p2wpkh}");
+    println!("{}", qr(&p2wpkh)?);
+    println!();
+    println!("P2PKH:  {p2pkh}");
+    println!("{}", qr(&p2pkh)?);
+
     Ok(())
+}
+
+fn qr(text: &str) -> Result<String> {
+    let code = QrCode::new(text.as_bytes()).map_err(|_| anyhow!("QR encode failed"))?;
+    Ok(code.render::<unicode::Dense1x2>().build())
 }
