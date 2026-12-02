@@ -1,9 +1,12 @@
-//! Persistent key storage in the last 4 KB flash sector.
+//! Persistent mnemonic storage in the last 4 KB flash sector.
 //!
 //! Layout (all offsets relative to flash start):
-//!   `KEY_FLASH_OFFSET + 0..4`    : magic "BTCK"
+//!   `KEY_FLASH_OFFSET + 0..4`    : magic "BTCM"
 //!   `KEY_FLASH_OFFSET + 4`       : key count (u8, 0..=MAX_KEYS)
-//!   `KEY_FLASH_OFFSET + 5..`     : `count * 32` bytes (the raw secret keys)
+//!   `KEY_FLASH_OFFSET + 5..`     : `count * 24` bytes (each entry = 12 x u16 LE BIP39 word indices)
+//!
+//! Only the BIP39 mnemonics are persisted; passphrases are never stored and
+//! derived private keys live in RAM only.
 
 use embassy_rp::flash::{Blocking, Flash};
 use embassy_rp::peripherals::FLASH;
@@ -13,16 +16,21 @@ const FLASH_SIZE: usize = 0x20_0000; // 2 MB
 /// Last 4 KB sector of the 2 MB flash (offset from flash start).
 pub const KEY_FLASH_OFFSET: u32 = 0x1F_F000;
 const SECTOR_SIZE: u32 = 4096;
-const MAGIC: [u8; 4] = *b"BTCK";
-/// Maximum number of keys the device can hold.
+const MAGIC: [u8; 4] = *b"BTCM";
+/// Maximum number of mnemonics the device can hold.
 pub const MAX_KEYS: usize = 8;
-/// magic(4) + count(1) + MAX_KEYS * 32 bytes.
-const MAX_BUF: usize = 4 + 1 + MAX_KEYS * 32;
+/// Number of BIP39 words per mnemonic.
+pub const MNEMONIC_WORDS: usize = 12;
+const WORDLIST_LEN: u16 = 2048;
+/// Serialized size of one mnemonic (12 x u16 little-endian).
+const ENTRY_SIZE: usize = MNEMONIC_WORDS * 2;
+/// magic(4) + count(1) + MAX_KEYS * ENTRY_SIZE bytes.
+const MAX_BUF: usize = 4 + 1 + MAX_KEYS * ENTRY_SIZE;
 
 pub type BlockingFlash<'d> = Flash<'d, FLASH, Blocking, FLASH_SIZE>;
 
-/// Load the stored keys (empty when there is no valid sector).
-pub fn load_keys(flash: &mut BlockingFlash<'_>) -> Vec<[u8; 32], MAX_KEYS> {
+/// Load the stored mnemonics (empty when there is no valid sector).
+pub fn load_keys(flash: &mut BlockingFlash<'_>) -> Vec<[u16; MNEMONIC_WORDS], MAX_KEYS> {
     let mut keys = Vec::new();
     let mut buf = [0u8; MAX_BUF];
     if flash.blocking_read(KEY_FLASH_OFFSET, &mut buf).is_err() {
@@ -36,23 +44,39 @@ pub fn load_keys(flash: &mut BlockingFlash<'_>) -> Vec<[u8; 32], MAX_KEYS> {
         return keys;
     }
     for i in 0..count {
-        let mut k = [0u8; 32];
-        k.copy_from_slice(&buf[5 + i * 32..5 + i * 32 + 32]);
-        let _ = keys.push(k);
+        let base = 5 + i * ENTRY_SIZE;
+        let mut entry = [0u16; MNEMONIC_WORDS];
+        let mut valid = true;
+        for w in 0..MNEMONIC_WORDS {
+            let idx = u16::from_le_bytes([buf[base + w * 2], buf[base + w * 2 + 1]]);
+            if idx >= WORDLIST_LEN {
+                valid = false;
+                break;
+            }
+            entry[w] = idx;
+        }
+        if valid {
+            let _ = keys.push(entry);
+        }
     }
     keys
 }
 
-/// Store all keys (erase the last sector, then write magic + count + keys).
-pub fn save_keys(flash: &mut BlockingFlash<'_>, keys: &[[u8; 32]]) -> Result<(), ()> {
+/// Store all mnemonics (erase the last sector, then write magic + count + entries).
+pub fn save_keys(flash: &mut BlockingFlash<'_>, keys: &[[u16; MNEMONIC_WORDS]]) -> Result<(), ()> {
     if keys.len() > MAX_KEYS {
         return Err(());
     }
     let mut buf = [0xFFu8; MAX_BUF];
     buf[..4].copy_from_slice(&MAGIC);
     buf[4] = keys.len() as u8;
-    for (i, k) in keys.iter().enumerate() {
-        buf[5 + i * 32..5 + i * 32 + 32].copy_from_slice(k);
+    for (i, entry) in keys.iter().enumerate() {
+        let base = 5 + i * ENTRY_SIZE;
+        for (w, &idx) in entry.iter().enumerate() {
+            let bytes = idx.to_le_bytes();
+            buf[base + w * 2] = bytes[0];
+            buf[base + w * 2 + 1] = bytes[1];
+        }
     }
     flash
         .blocking_erase(KEY_FLASH_OFFSET, KEY_FLASH_OFFSET + SECTOR_SIZE)

@@ -162,8 +162,7 @@ Raspberry Pi Pico（RP2040）上的无网冷端：`no_std` Rust + embassy-rp，1
 红外接收 + USB CDC（调试）+ 直键莫尔斯电键。
 
 - **收**：GP5 收未签名交易（红外帧协议见下）。
-- **管 key**：GP9 直键按莫尔斯敲 12 词 BIP39 助记词加 key（助记词 + 空 passphrase → seed → 前 32 字节当私钥），
-  最多 8 把，持久化到 flash 最后一个扇区；删除需连按 3 次 NEXT 确认。
+- **管 key**：GP9 直键按莫尔斯敲 12 词 BIP39 助记词加 key，仅将助记词词表索引持久化到 flash 最后一扇区（最多 8 把）；每次开机均为锁定状态，在 Key Manager 中选中某把 key 后按 OK 输入 BIP39 passphrase（可为空）方在 RAM 派生出私钥（`mnemonic + passphrase → seed → 前 32 字节`），掉电自动清零；删除需连按 3 次 NEXT 确认。
 - **签**：只签 P2WPKH / P2PKH，按每个输入的 `prevScriptPubKey` 自动匹配对应 key；匹配不上报「key not found」而不瞎签。
 - **出**：签名结果以 **QR 分片**轮播输出（手机扫），同时 USB CDC + defmt RTT 各打一份（调试用）。
 
