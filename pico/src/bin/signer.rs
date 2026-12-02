@@ -91,6 +91,7 @@ enum Ui {
     Qr,
     Keys,
     KeyDetail,
+    KeyQr,
     UnlockKey,
     KeyConfirm,
     AddingKey,
@@ -331,6 +332,10 @@ impl App {
                 self.ui = Ui::UnlockKey;
                 self.draw_unlock(display).await;
             }
+            Ui::KeyQr => {
+                self.ui = Ui::KeyDetail;
+                self.draw_key_detail(display).await;
+            }
             Ui::UnlockKey => {
                 // Commit any pending Morse character before deriving? No — only
                 // committed chars in `self.passphrase` are used, matching AddingKey.
@@ -434,6 +439,10 @@ impl App {
                 self.ui = Ui::Keys;
                 self.draw_keys(display).await;
             }
+            Ui::KeyQr => {
+                self.ui = Ui::KeyDetail;
+                self.draw_key_detail(display).await;
+            }
             Ui::UnlockKey => {
                 self.reset_passphrase();
                 self.ui = Ui::KeyDetail;
@@ -479,6 +488,16 @@ impl App {
                 self.draw_keys(display).await;
             }
             Ui::KeyDetail => {
+                if self.keys[self.key_cursor].derived.is_some() {
+                    self.ui = Ui::KeyQr;
+                    self.draw_key_qr(display).await;
+                } else {
+                    self.confirm_count = 3;
+                    self.ui = Ui::KeyConfirm;
+                    self.draw_confirm_delete(display).await;
+                }
+            }
+            Ui::KeyQr => {
                 self.confirm_count = 3;
                 self.ui = Ui::KeyConfirm;
                 self.draw_confirm_delete(display).await;
@@ -850,7 +869,7 @@ impl App {
                 write!(&mut l0, "key {}/{} [ready]", self.key_cursor + 1, self.keys.len()).unwrap();
                 let a = d.addr.as_str();
                 let (l1, l2) = if a.len() > 21 { (&a[..21], &a[21..]) } else { (a, "") };
-                draw(display, &[l0.as_str(), l1, l2, "OK=rekey  NEXT=del"]).await;
+                draw(display, &[l0.as_str(), l1, l2, "NEXT=QR  OK=rekey"]).await;
             }
             None => {
                 write!(&mut l0, "key {}/{} [locked]", self.key_cursor + 1, self.keys.len()).unwrap();
@@ -858,6 +877,28 @@ impl App {
                 write!(&mut l1, "{} ...", entry.label.as_str()).unwrap();
                 draw(display, &[l0.as_str(), l1.as_str(), "OK=unlock", "NEXT=del  BACK=back"]).await;
             }
+        }
+    }
+
+    async fn draw_key_qr(&self, display: &mut Oled) {
+        let Some(d) = self.keys[self.key_cursor].derived.as_ref() else {
+            return;
+        };
+        // Uppercase Bech32 (BIP173) uses QR Alphanumeric mode -> Version 3 (29x29, 2x2 px/module).
+        let mut upper = String::<64>::new();
+        for c in d.addr.chars() {
+            upper.push(c.to_ascii_uppercase()).unwrap();
+        }
+        let mut l0 = String::<16>::new();
+        write!(&mut l0, "key {}/{}", self.key_cursor + 1, self.keys.len()).unwrap();
+        if let Err(e) = qr::draw_lines(
+            display,
+            upper.as_str(),
+            &[l0.as_str(), "P2WPKH", "", "NEXT=del", "BACK=back"],
+        )
+        .await
+        {
+            draw(display, &["qr failed", e.0, "", "BACK=back"]).await;
         }
     }
 

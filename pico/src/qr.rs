@@ -82,6 +82,12 @@ pub fn build_payload(
 /// Encode `payload` and draw it (light background, dark modules) onto the OLED,
 /// scaled up so it always fills the 64 px height. `label` goes in the top-right.
 pub async fn draw(display: &mut Oled, payload: &str, label: &str) -> Result<()> {
+    draw_lines(display, payload, &[label]).await
+}
+
+/// Encode `payload` and draw it on the left 64x64 area, with up to 5 short
+/// status lines (<=10 chars each) drawn on the right half of the 128x64 OLED.
+pub async fn draw_lines(display: &mut Oled, payload: &str, lines: &[&str]) -> Result<()> {
     let mut temp = [0u8; BUF_LEN];
     let mut out = [0u8; BUF_LEN];
     let qr = QrCode::encode_text(
@@ -126,9 +132,11 @@ pub async fn draw(display: &mut Oled, payload: &str, label: &str) -> Result<()> 
         }
     }
 
-    // Top-right label (outside the QR quiet zone).
+    // Right-side lines (outside the 64x64 QR area).
     let style = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
-    let _ = Text::new(label, Point::new(64, 7), style).draw(display);
+    for (i, line) in lines.iter().enumerate() {
+        let _ = Text::new(line, Point::new(66, (i * 11 + 7) as i32), style).draw(display);
+    }
 
     display.flush().await.map_err(|_| Error::msg("flush failed"))?;
     Ok(())
