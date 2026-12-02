@@ -46,18 +46,15 @@ pub fn load_keys(flash: &mut BlockingFlash<'_>) -> Vec<[u16; MNEMONIC_WORDS], MA
     for i in 0..count {
         let base = 5 + i * ENTRY_SIZE;
         let mut entry = [0u16; MNEMONIC_WORDS];
-        let mut valid = true;
         for w in 0..MNEMONIC_WORDS {
             let idx = u16::from_le_bytes([buf[base + w * 2], buf[base + w * 2 + 1]]);
             if idx >= WORDLIST_LEN {
-                valid = false;
-                break;
+                // Corrupt sector: refuse to return partially valid entries.
+                return Vec::new();
             }
             entry[w] = idx;
         }
-        if valid {
-            let _ = keys.push(entry);
-        }
+        keys.push(entry).unwrap();
     }
     keys
 }

@@ -25,6 +25,7 @@ pub struct FrameRx {
     bit_count: u32,
     cur_byte: u8,
     frame: Vec<u8, 40>,
+    frame_overflow: bool,
     pub buf: Box<[u8; MAX_MSG]>,
     data_len: Box<[u8; MAX_SEQ]>,
     status: Box<[u8; MAX_SEQ]>,
@@ -39,6 +40,7 @@ impl FrameRx {
             bit_count: 0,
             cur_byte: 0,
             frame: Vec::new(),
+            frame_overflow: false,
             buf: Box::new([0u8; MAX_MSG]),
             data_len: Box::new([0u8; MAX_SEQ]),
             status: Box::new([0u8; MAX_SEQ]),
@@ -57,12 +59,15 @@ impl FrameRx {
                     self.bit_count = 0;
                     self.cur_byte = 0;
                     self.frame.clear();
+                    self.frame_overflow = false;
                 }
                 Event::DecodedBit(b) => {
                     self.cur_byte |= (b as u8) << self.bit_count;
                     self.bit_count += 1;
                     if self.bit_count == 8 {
-                        let _ = self.frame.push(self.cur_byte);
+                        if self.frame.push(self.cur_byte).is_err() {
+                            self.frame_overflow = true;
+                        }
                         self.cur_byte = 0;
                         self.bit_count = 0;
                     }
@@ -70,6 +75,7 @@ impl FrameRx {
                 Event::DataFragReady => {
                     self.process_frame();
                     self.frame.clear();
+                    self.frame_overflow = false;
                     self.bit_count = 0;
                     self.cur_byte = 0;
                     done = true;
@@ -82,6 +88,12 @@ impl FrameRx {
 
     fn process_frame(&mut self) {
         let frame = &self.frame;
+        if self.frame_overflow {
+            if let Some(&seq) = frame.first() {
+                self.status[seq as usize] = 2;
+            }
+            return;
+        }
         if frame.len() < 6 {
             return;
         }
@@ -96,25 +108,38 @@ impl FrameRx {
             self.status[seq] = 2;
             return;
         }
-        self.status[seq] = 1;
 
         if seq == 0 {
-            if frame.len() >= 2 {
-                self.total_frames = Some(frame[1]);
+            if frame.len() != 6 {
+                self.status[0] = 2;
+                return;
             }
+            self.status[0] = 1;
+            self.total_frames = Some(frame[1]);
         } else {
             let data = &frame[1..frame.len() - 4];
-            let start = (seq - 1) * CHUNK;
-            if start + data.len() <= self.buf.len() {
-                self.buf[start..start + data.len()].copy_from_slice(data);
-                self.data_len[seq] = data.len() as u8;
+            if data.len() > CHUNK {
+                self.status[seq] = 2;
+                return;
             }
-            self.received += 1;
+            let start = (seq - 1) * CHUNK;
+            if start + data.len() > self.buf.len() {
+                self.status[seq] = 2;
+                return;
+            }
+            self.buf[start..start + data.len()].copy_from_slice(data);
+            self.data_len[seq] = data.len() as u8;
+            self.status[seq] = 1;
+            self.received = self.received.saturating_add(1);
         }
     }
 
     pub fn reset(&mut self) {
         self.decoder.reset();
+        self.frame.clear();
+        self.frame_overflow = false;
+        self.bit_count = 0;
+        self.cur_byte = 0;
         self.total_frames = None;
         self.received = 0;
         for x in self.buf.iter_mut() {
@@ -128,7 +153,9 @@ impl FrameRx {
         }
     }
 
-    /// Verify all expected frames are present and valid.
+    /// Verify all expected frames are present, valid, and contiguous (all
+    /// non-final frames must be full `CHUNK` bytes so `buf[..total_len]` has
+    /// no gaps).
     pub fn verify(&self) -> Verify {
         let mut bad = Vec::new();
         let mut missing = Vec::new();
@@ -138,10 +165,14 @@ impl FrameRx {
                 0 => {
                     let _ = missing.push(s);
                 }
-                2 => {
+                1 => {
+                    if s < n && self.data_len[s as usize] as usize != CHUNK {
+                        let _ = bad.push(s);
+                    }
+                }
+                _ => {
                     let _ = bad.push(s);
                 }
-                _ => {}
             }
         }
         if n != 0 && bad.is_empty() && missing.is_empty() {

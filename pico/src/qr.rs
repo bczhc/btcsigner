@@ -55,7 +55,7 @@ pub fn sha16(data: &[u8]) -> String<16> {
     let bytes = d.as_slice();
     let mut s = String::<16>::new();
     for &b in &bytes[..8] {
-        let _ = write!(&mut s, "{:02X}", b);
+        write!(&mut s, "{:02X}", b).unwrap();
     }
     s
 }
@@ -69,13 +69,13 @@ pub fn build_payload(
     out: &mut String<256>,
 ) {
     out.clear();
-    let _ = write!(out, "{}{}/{}", QR_MAGIC, index + 1, total);
-    let _ = write!(out, "/{}", sha);
-    let _ = out.push('/');
+    write!(out, "{}{}/{}", QR_MAGIC, index + 1, total).unwrap();
+    write!(out, "/{}", sha).unwrap();
+    out.push('/').unwrap();
     let start = index * QR_CHUNK_BYTES;
     let end = (start + QR_CHUNK_BYTES).min(data.len());
     for &b in &data[start..end] {
-        let _ = write!(out, "{:02X}", b);
+        write!(out, "{:02X}", b).unwrap();
     }
 }
 

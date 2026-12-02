@@ -70,7 +70,12 @@ fn parse_args() -> Result<Args> {
 fn run() -> Result<()> {
     let args = parse_args()?;
 
-    let seed = bip39::mnemonic_to_seed(&args.mnemonic, &args.salt);
+    // Normalize whitespace so quoted/spaced inputs match Pico's single-space format,
+    // and verify the BIP39 wordlist + checksum before deriving any key.
+    let normalized_mnemonic: String = args.mnemonic.split_whitespace().collect::<Vec<_>>().join(" ");
+    bip39::mnemonic_to_entropy(&normalized_mnemonic)?;
+
+    let seed = bip39::mnemonic_to_seed(&normalized_mnemonic, &args.salt);
 
     // First 32 bytes (256 bits) of the seed = the ECC private key.
     let key_bytes: [u8; 32] = seed[..32].try_into().expect("32 bytes");

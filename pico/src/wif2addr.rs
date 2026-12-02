@@ -22,7 +22,7 @@ pub fn wif_to_p2wpkh(wif: &[u8]) -> Result<String<64>, &'static str> {
     };
     let addr = Address::p2wpkh(&CompressedPublicKey(public.inner), network);
     let mut s = String::<64>::new();
-    let _ = write!(s, "{}", addr);
+    write!(s, "{}", addr).unwrap();
     Ok(s)
 }
 
@@ -34,6 +34,6 @@ pub fn secret_to_p2wpkh(secret: &[u8; 32], network: Network) -> Result<String<64
     let public = private.public_key(&secp);
     let addr = Address::p2wpkh(&CompressedPublicKey(public.inner), network);
     let mut s = String::<64>::new();
-    let _ = write!(s, "{}", addr);
+    write!(s, "{}", addr).unwrap();
     Ok(s)
 }

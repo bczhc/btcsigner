@@ -13,5 +13,5 @@
 | GP9  | Morse Key Input | 输入(上拉)  | 摩斯电键                     |
 
 - **所有输入脚内部上拉**（低电平 = 按下/有效）。
-- 当前 `signer.rs` 已接：GP1=返回、GP2=确认、GP3=下一页、GP4=bootsel、GP6/7=I2C。
-- GP5 / GP8 / GP9 尚未接代码（红外传输、摩斯电键输入，留待后续）。
+- 当前 `signer.rs` 已接：GP1=返回/长按切网络、GP2=确认、GP3=下一页、GP4=bootsel、GP5=IR 接收、GP6/7=I2C OLED、GP9=莫尔斯电键。
+- GP8（红外发射）仅在独立测试程序 `ir-send.rs` 中使用，`signer.rs` 通过 OLED QR 输出签名结果。

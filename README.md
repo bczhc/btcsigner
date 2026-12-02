@@ -126,22 +126,31 @@ bip39 check <助记词>                                       # 校验 + 打印 
 ## keygen / hdaddr（私钥生成 + 派生地址）
 
 ```sh
-keygen                                      # OS RNG + stdin 一行随机输入 -> 12 词助记词
+keygen                                      # OS RNG + stdin 一行随机输入 -> 12 词助记词 + 地址/QR
 hdaddr <助记词> [--salt <s>] [--network <mainnet|testnet4>]
 ```
 
-- `keygen`：把 OS RNG 的 128 位熵和你的输入（SHA256 后逐字节 XOR）混合，打印 12 个助记词。
-- `hdaddr`：BIP39 seed → BIP32 master → **BIP84 m/84'/coin'/0'/0/0** → P2WPKH 地址 + WIF（原生 segwit，现代钱包/交易所通用，WIF 可直接喂 `btcsigner`）。
+- `keygen`：把 OS RNG 的 128 位熵和你的输入（SHA256 后逐字节 XOR）混合，打印 12 个助记词，并按 `seed2addr` 规则（**空 passphrase**）打印主网 P2WPKH / P2PKH 地址及二维码。
+  > **注意**：如果你准备给这组助记词加非空 passphrase，**不要**往 `keygen` 打印的地址打币；请用下面的 `seed2addr --passphrase <p>` 并与 Pico 解锁后显示的地址核对一致再收款。
+- `hdaddr`：BIP39 seed → BIP32 master → **BIP84 m/84'/coin'/0'/0/0** → P2WPKH 地址 + WIF（标准 HD 钱包/交易所通用，**与 Pico 冷钱包的派生规则不同**）。
 
-## seed2addr（最简：助记词 → 一个 key → 地址）
+## seed2addr 与密钥派生规范（助记词 + passphrase → 私钥）
 
 ```sh
-seed2addr <助记词> [--salt <s>] [--network <mainnet|testnet4>]
+seed2addr <助记词> [--passphrase <p>] [--network <mainnet|testnet4>]
 ```
 
-- 取 BIP39 seed（PBKDF2-HMAC-SHA512, 2048 轮）的**前 256 位直接当 ECC 私钥**，不做 BIP32、不派生路径。
-- 输出 WIF + P2WPKH + P2PKH 两种地址（WIF 可直接喂 `btcsigner`）。
-- 这是**非标准**映射（和 HD 钱包/交易所对不上），按你自己的固定约定长期用即可。
+**Pico 冷钱包**与 `seed2addr` 共用同一套极简（非 HD）派生约定：
+
+1. **校验**：12 词必须全部在 BIP39 英文词表内，且满足 4-bit BIP39 checksum（128 bit 熵 + 4 bit SHA-256 校验和）。
+2. **BIP39 Seed（标准）**：`seed = PBKDF2-HMAC-SHA512(password = mnemonic, salt = "mnemonic" + passphrase, 2048 轮, 64 字节)`（英文助记词单空格拼接，passphrase 可为空；`"mnemonic"` 前缀由 BIP39 规范规定）。
+3. **ECC 私钥（非标准）**：直接取 `seed[0..32]`（前 256 位大端标量）作为 secp256k1 私钥，不经 BIP32 派生路径。
+4. **地址（标准）**：33 字节压缩公钥 → P2WPKH（`bc1q...` / `tb1q...`）与 P2PKH（`1...` / `m/n...`）。
+
+> **灾难恢复（独立于本仓库）**：此映射与市面 HD 钱包不兼容，若日后脱离本仓库恢复资产，用任意 Python 3 即可算出 32 字节原始私钥（转 WIF 后可导入任意钱包）：
+> ```sh
+> python3 -c 'import hashlib; print(hashlib.pbkdf2_hmac("sha512", b"<12 words>", b"mnemonic<passphrase>", 2048)[:32].hex())'
+> ```
 
 ## 结构
 
@@ -161,12 +170,12 @@ seed2addr <助记词> [--salt <s>] [--network <mainnet|testnet4>]
 Raspberry Pi Pico（RP2040）上的无网冷端：`no_std` Rust + embassy-rp，128×64 SSD1306 OLED，
 红外接收 + USB CDC（调试）+ 直键莫尔斯电键。
 
-- **收**：GP5 收未签名交易（红外帧协议见下）。
-- **管 key**：GP9 直键按莫尔斯敲 12 词 BIP39 助记词加 key，仅将助记词词表索引持久化到 flash 最后一扇区（最多 8 把）；每次开机均为锁定状态，在 Key Manager 中选中某把 key 后按 OK 输入 BIP39 passphrase（可为空）方在 RAM 派生出私钥（`mnemonic + passphrase → seed → 前 32 字节`），掉电自动清零；删除需连按 3 次 NEXT 确认。
-- **签**：只签 P2WPKH / P2PKH，按每个输入的 `prevScriptPubKey` 自动匹配对应 key；匹配不上报「key not found」而不瞎签。
+- **收**：GP5 收未签名交易（红外帧协议见下）；签名前依次核对 SHA-256、输入/输出与匹配统计、金额与手续费（溢出或输出大于输入直接拒绝）。
+- **管 key**：GP9 直键按莫尔斯敲 12 词 BIP39 助记词加 key（录入完成校验 4-bit BIP39 checksum，敲错可按 BACK 保留已输单词回改），仅将助记词词表索引持久化到 flash 最后一扇区（最多 8 把）；每次开机均为锁定状态，在 Key Manager 中选中某把 key 后按 OK 输入 BIP39 passphrase（可为空，最长 128 字符）方在 RAM 派生出私钥，掉电自动清零；删除需在详情页按 NEXT 后再连按 3 次 NEXT 确认。
+- **签**：只签 P2WPKH / P2PKH，按每个输入的 `prevScriptPubKey` 自动匹配 RAM 中已解锁的 key；匹配不上报「key not found」而不瞎签。
 - **出**：签名结果以 **QR 分片**轮播输出（手机扫），同时 USB CDC + defmt RTT 各打一份（调试用）。
 
-按键（均低电平有效）：GP1=back，GP2=OK，GP3=next，GP4=进 bootsel，GP9=莫尔斯键。
+按键（均低电平有效）：GP1=back（Idle 界面长按 0.8s 切换 `mainnet` / `testnet4`），GP2=OK，GP3=next，GP4=进 bootsel，GP9=莫尔斯键（`----` 退格、`........` 清空当前词/passphrase）。
 引脚见 `pico/PINMAP.md`，flash 布局见 `pico/FLASH.md`。
 
 ```sh

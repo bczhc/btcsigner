@@ -40,6 +40,7 @@ use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
 use embedded_alloc::LlffHeap as Heap;
 use heapless::{String, Vec};
+use alloc::string::String as AString;
 use alloc::vec::Vec as AVec;
 use sha2::{Digest, Sha256};
 use ssd1306_async::i2c_interface::I2CDisplayInterface;
@@ -66,6 +67,7 @@ use btcsigner_pico::wordlist;
 const WPM: f64 = 20.0;
 const MNEMONIC_WORDS: u8 = 12;
 const LONG_PRESS_MICROS: u64 = 800_000;
+const MAX_PASSPHRASE: usize = 128;
 
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
@@ -75,7 +77,7 @@ bind_interrupts!(struct Irqs {
     I2C1_IRQ => I2cInterruptHandler<I2C1>;
 });
 
-static TX_OUT: Signal<ThreadModeRawMutex, String<4096>> = Signal::new();
+static TX_OUT: Signal<ThreadModeRawMutex, AString> = Signal::new();
 
 #[derive(PartialEq, Clone, Copy)]
 enum Ui {
@@ -92,6 +94,7 @@ enum Ui {
     UnlockKey,
     KeyConfirm,
     AddingKey,
+    BadMnemonic,
 }
 
 struct DerivedKey {
@@ -108,13 +111,11 @@ struct KeyEntry {
 impl KeyEntry {
     fn from_words(words: [u16; 12]) -> Self {
         let mut label = String::<24>::new();
-        if let Some(w0) = wordlist::index_to_word(words[0]) {
-            let _ = label.push_str(w0);
-        }
-        if let Some(w1) = wordlist::index_to_word(words[1]) {
-            let _ = label.push(' ');
-            let _ = label.push_str(w1);
-        }
+        let w0 = wordlist::index_to_word(words[0]).unwrap();
+        let w1 = wordlist::index_to_word(words[1]).unwrap();
+        label.push_str(w0).unwrap();
+        label.push(' ').unwrap();
+        label.push_str(w1).unwrap();
         Self {
             words,
             label,
@@ -136,9 +137,9 @@ struct App {
     key_cursor: usize,
     confirm_count: u8,
     network: Network,
-    review_in: String<24>,
-    review_out: String<24>,
-    review_fee: String<24>,
+    review_in: String<32>,
+    review_out: String<32>,
+    review_fee: String<32>,
     review_sha: String<24>,
     review_in_count: usize,
     review_out_count: usize,
@@ -153,9 +154,10 @@ struct App {
     morse_keyer: Keyer,
     morse_deb: Debouncer,
     seq: String<16>,
+    seq_overflow: bool,
     words: Vec<String<32>, 12>,
     idx: u8,
-    passphrase: String<64>,
+    passphrase: String<MAX_PASSPHRASE>,
 }
 
 impl App {
@@ -184,6 +186,7 @@ impl App {
             morse_keyer: Keyer::new(WPM, KeyerMode::Straight),
             morse_deb: Debouncer::new(),
             seq: String::new(),
+            seq_overflow: false,
             words: Vec::new(),
             idx: 0,
             passphrase: String::new(),
@@ -194,9 +197,10 @@ impl App {
         self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
         self.morse_deb = Debouncer::new();
         self.seq.clear();
+        self.seq_overflow = false;
         self.words.clear();
         for _ in 0..MNEMONIC_WORDS as usize {
-            let _ = self.words.push(String::new());
+            self.words.push(String::new()).unwrap();
         }
         self.idx = 0;
     }
@@ -205,6 +209,7 @@ impl App {
         self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
         self.morse_deb = Debouncer::new();
         self.seq.clear();
+        self.seq_overflow = false;
         zeroize_string(&mut self.passphrase);
     }
 
@@ -354,6 +359,7 @@ impl App {
             }
             Ui::KeyConfirm => {}
             Ui::AddingKey => {}
+            Ui::BadMnemonic => {}
         }
     }
 
@@ -395,8 +401,16 @@ impl App {
                 } else {
                     self.idx -= 1;
                     self.seq.clear();
+                    self.seq_overflow = false;
                     self.draw_adding(display).await;
                 }
+            }
+            Ui::BadMnemonic => {
+                // Keep all 12 entered words so the user can step back and fix typos.
+                self.seq.clear();
+                self.seq_overflow = false;
+                self.ui = Ui::AddingKey;
+                self.draw_adding(display).await;
             }
             Ui::Keys => {
                 if self.key_cursor > 0 {
@@ -463,16 +477,22 @@ impl App {
             Ui::KeyConfirm => {
                 self.confirm_count -= 1;
                 if self.confirm_count == 0 {
+                    let mut all_words = Vec::<[u16; 12], MAX_KEYS>::new();
+                    for (i, k) in self.keys.iter().enumerate() {
+                        if i != self.key_cursor {
+                            all_words.push(k.words).unwrap();
+                        }
+                    }
+                    if storage::save_keys(flash, &all_words).is_err() {
+                        self.ui = Ui::Done;
+                        draw(display, &["flash save failed", "", "OK=back"]).await;
+                        return;
+                    }
                     self.keys[self.key_cursor].clear_derived();
                     self.keys.remove(self.key_cursor);
                     if self.key_cursor > self.keys.len() {
                         self.key_cursor = self.keys.len();
                     }
-                    let mut all_words = Vec::<[u16; 12], MAX_KEYS>::new();
-                    for k in self.keys.iter() {
-                        let _ = all_words.push(k.words);
-                    }
-                    let _ = storage::save_keys(flash, &all_words);
                     self.ui = Ui::Keys;
                     self.draw_keys(display).await;
                 } else {
@@ -489,18 +509,31 @@ impl App {
                         match wordlist::word_to_index(w.as_str()) {
                             Some(idx) => indices[i] = idx,
                             None => {
-                                self.ui = Ui::Done;
-                                draw(display, &["bad word", "", "OK=back"]).await;
+                                self.ui = Ui::BadMnemonic;
+                                draw(display, &["bad word", "check 12 words", "", "BACK=edit"]).await;
                                 return;
                             }
                         }
                     }
-                    let _ = self.keys.push(KeyEntry::from_words(indices));
+                    if !bip39::verify_checksum_12(&indices) {
+                        self.ui = Ui::BadMnemonic;
+                        draw(display, &["bad checksum", "check 12 words", "", "BACK=edit"]).await;
+                        return;
+                    }
                     let mut all_words = Vec::<[u16; 12], MAX_KEYS>::new();
                     for k in self.keys.iter() {
-                        let _ = all_words.push(k.words);
+                        all_words.push(k.words).unwrap();
                     }
-                    let _ = storage::save_keys(flash, &all_words);
+                    all_words.push(indices).unwrap();
+                    if storage::save_keys(flash, &all_words).is_err() {
+                        self.ui = Ui::Done;
+                        draw(display, &["flash save failed", "", "OK=back"]).await;
+                        return;
+                    }
+                    self.keys
+                        .push(KeyEntry::from_words(indices))
+                        .ok()
+                        .expect("keys vec full");
                     self.reset_morse();
                     self.key_cursor = self.keys.len() - 1;
                     self.ui = Ui::Keys;
@@ -508,6 +541,7 @@ impl App {
                 } else {
                     self.idx += 1;
                     self.seq.clear();
+                    self.seq_overflow = false;
                     self.draw_adding(display).await;
                 }
             }
@@ -525,44 +559,51 @@ impl App {
         for ev in self.morse_keyer.tick(now) {
             match ev {
                 KeyEvent::Dit => {
-                    let _ = self.seq.push('.');
+                    if self.seq.push('.').is_err() {
+                        self.seq_overflow = true;
+                    }
                     self.draw_adding(display).await;
                 }
                 KeyEvent::Dah => {
-                    let _ = self.seq.push('-');
+                    if self.seq.push('-').is_err() {
+                        self.seq_overflow = true;
+                    }
                     self.draw_adding(display).await;
                 }
                 KeyEvent::CharSpace | KeyEvent::WordSpace => {
-                    match self.seq.as_str() {
-                        "----" => {
-                            let _ = self.words[self.idx as usize].pop();
-                        }
-                        "........" => {
-                            self.words[self.idx as usize].clear();
-                        }
-                        _ => {
-                            if let Some(c) = morse::lookup(self.seq.as_str()) {
-                                if c.is_ascii_digit() {
-                                    // number = select a candidate to complete the word
-                                    let n = (c as u8 - b'0') as usize;
-                                    if n >= 1 {
-                                        let mut cands: Vec<&str, 4> = Vec::new();
-                                        wordlist::candidates(
-                                            self.words[self.idx as usize].as_str(),
-                                            &mut cands,
-                                        );
-                                        if let Some(w) = cands.get(n - 1).copied() {
-                                            self.words[self.idx as usize].clear();
-                                            let _ = self.words[self.idx as usize].push_str(w);
+                    if !self.seq_overflow {
+                        match self.seq.as_str() {
+                            "----" => {
+                                let _ = self.words[self.idx as usize].pop();
+                            }
+                            "........" => {
+                                self.words[self.idx as usize].clear();
+                            }
+                            _ => {
+                                if let Some(c) = morse::lookup(self.seq.as_str()) {
+                                    if c.is_ascii_digit() {
+                                        // number = select a candidate to complete the word
+                                        let n = (c as u8 - b'0') as usize;
+                                        if n >= 1 {
+                                            let mut cands: Vec<&str, 4> = Vec::new();
+                                            wordlist::candidates(
+                                                self.words[self.idx as usize].as_str(),
+                                                &mut cands,
+                                            );
+                                            if let Some(w) = cands.get(n - 1).copied() {
+                                                self.words[self.idx as usize].clear();
+                                                self.words[self.idx as usize].push_str(w).unwrap();
+                                            }
                                         }
+                                    } else {
+                                        let _ = self.words[self.idx as usize].push(c);
                                     }
-                                } else {
-                                    let _ = self.words[self.idx as usize].push(c);
                                 }
                             }
                         }
                     }
                     self.seq.clear();
+                    self.seq_overflow = false;
                     self.draw_adding(display).await;
                 }
                 KeyEvent::KeyOn | KeyEvent::KeyOff => {}
@@ -580,28 +621,36 @@ impl App {
         for ev in self.morse_keyer.tick(now) {
             match ev {
                 KeyEvent::Dit => {
-                    let _ = self.seq.push('.');
+                    if self.seq.push('.').is_err() {
+                        self.seq_overflow = true;
+                    }
                     self.draw_unlock(display).await;
                 }
                 KeyEvent::Dah => {
-                    let _ = self.seq.push('-');
+                    if self.seq.push('-').is_err() {
+                        self.seq_overflow = true;
+                    }
                     self.draw_unlock(display).await;
                 }
                 KeyEvent::CharSpace | KeyEvent::WordSpace => {
-                    match self.seq.as_str() {
-                        "----" => {
-                            let _ = self.passphrase.pop();
-                        }
-                        "........" => {
-                            zeroize_string(&mut self.passphrase);
-                        }
-                        _ => {
-                            if let Some(c) = morse::lookup(self.seq.as_str()) {
-                                let _ = self.passphrase.push(c);
+                    if !self.seq_overflow {
+                        match self.seq.as_str() {
+                            "----" => {
+                                let _ = self.passphrase.pop();
+                            }
+                            "........" => {
+                                zeroize_string(&mut self.passphrase);
+                            }
+                            _ => {
+                                if let Some(c) = morse::lookup(self.seq.as_str()) {
+                                    // Capacity is shown in `draw_unlock` (FULL when at MAX_PASSPHRASE).
+                                    let _ = self.passphrase.push(c);
+                                }
                             }
                         }
                     }
                     self.seq.clear();
+                    self.seq_overflow = false;
                     self.draw_unlock(display).await;
                 }
                 KeyEvent::KeyOn | KeyEvent::KeyOff => {}
@@ -611,11 +660,11 @@ impl App {
 
     async fn draw_unlock(&self, display: &mut Oled) {
         let mut l0: String<24> = String::new();
-        let _ = write!(&mut l0, "passphrase (key {})", self.key_cursor + 1);
+        write!(&mut l0, "passphrase (key {})", self.key_cursor + 1).unwrap();
 
         let mut l1: String<32> = String::new();
         if self.passphrase.is_empty() && self.seq.is_empty() {
-            let _ = l1.push_str("type or OK=empty");
+            l1.push_str("type or OK=empty").unwrap();
         } else {
             // Keep the tail visible on the 21-char OLED line alongside active Morse dots/dashes.
             let p = self.passphrase.as_str();
@@ -630,19 +679,21 @@ impl App {
                 p
             };
             if self.seq.is_empty() {
-                let _ = l1.push_str(shown);
+                l1.push_str(shown).unwrap();
             } else if shown.is_empty() {
-                let _ = l1.push_str(self.seq.as_str());
+                l1.push_str(self.seq.as_str()).unwrap();
             } else {
-                let _ = write!(&mut l1, "{} {}", shown, self.seq);
+                write!(&mut l1, "{} {}", shown, self.seq).unwrap();
             }
         }
 
         let mut l2: String<24> = String::new();
         if self.passphrase.is_empty() {
-            let _ = l2.push_str("len: 0 (empty ok)");
+            l2.push_str("len: 0 (empty ok)").unwrap();
+        } else if self.passphrase.len() >= MAX_PASSPHRASE {
+            write!(&mut l2, "len: {}/{} FULL", self.passphrase.len(), MAX_PASSPHRASE).unwrap();
         } else {
-            let _ = write!(&mut l2, "len: {}", self.passphrase.len());
+            write!(&mut l2, "len: {}/{}", self.passphrase.len(), MAX_PASSPHRASE).unwrap();
         }
 
         draw(display, &[l0.as_str(), l1.as_str(), l2.as_str(), "OK=done  BACK=cancel"]).await;
@@ -665,7 +716,7 @@ impl App {
         match cands.get(0).copied() {
             Some(w) => {
                 self.words[idx].clear();
-                let _ = self.words[idx].push_str(w);
+                self.words[idx].push_str(w).unwrap();
                 true
             }
             None => false,
@@ -680,32 +731,32 @@ impl App {
         }
 
         let mut l0: String<24> = String::new();
-        let _ = write!(&mut l0, "word {}/{}", self.idx + 1, MNEMONIC_WORDS);
+        write!(&mut l0, "word {}/{}", self.idx + 1, MNEMONIC_WORDS).unwrap();
 
-        let mut l1: String<40> = String::new();
+        let mut l1: String<64> = String::new();
         if cur.is_empty() {
             if self.seq.is_empty() {
-                let _ = l1.push_str("type word");
+                l1.push_str("type word").unwrap();
             } else {
-                let _ = write!(&mut l1, "{}", self.seq);
+                write!(&mut l1, "{}", self.seq).unwrap();
             }
         } else {
-            let _ = write!(&mut l1, "{} {}", cur, self.seq);
+            write!(&mut l1, "{} {}", cur, self.seq).unwrap();
         }
 
-        let mut c12: String<24> = String::new();
-        let mut c34: String<24> = String::new();
+        let mut c12: String<32> = String::new();
+        let mut c34: String<32> = String::new();
         if let Some(c) = cands.get(0).copied() {
-            let _ = write!(&mut c12, "1 {c}");
+            write!(&mut c12, "1 {c}").unwrap();
         }
         if let Some(c) = cands.get(1).copied() {
-            let _ = write!(&mut c12, "  2 {c}");
+            write!(&mut c12, "  2 {c}").unwrap();
         }
         if let Some(c) = cands.get(2).copied() {
-            let _ = write!(&mut c34, "3 {c}");
+            write!(&mut c34, "3 {c}").unwrap();
         }
         if let Some(c) = cands.get(3).copied() {
-            let _ = write!(&mut c34, "  4 {c}");
+            write!(&mut c34, "  4 {c}").unwrap();
         }
 
         draw(display, &[l0.as_str(), l1.as_str(), c12.as_str(), c34.as_str()]).await;
@@ -721,12 +772,12 @@ impl App {
     }
 
     async fn draw_summary(&self, display: &mut Oled) {
-        let mut l0 = String::<24>::new();
-        let _ = write!(&mut l0, "in {}  out {}", self.review_in_count, self.review_out_count);
-        let mut l1 = String::<24>::new();
-        let _ = write!(&mut l1, "sign {}  keep {}", self.review_sign, self.review_keep);
-        let mut l2 = String::<24>::new();
-        let _ = write!(&mut l2, "no-key {}", self.review_unrec);
+        let mut l0 = String::<32>::new();
+        write!(&mut l0, "in {}  out {}", self.review_in_count, self.review_out_count).unwrap();
+        let mut l1 = String::<32>::new();
+        write!(&mut l1, "sign {}  keep {}", self.review_sign, self.review_keep).unwrap();
+        let mut l2 = String::<32>::new();
+        write!(&mut l2, "no-key {}", self.review_unrec).unwrap();
         draw(display, &[l0.as_str(), l1.as_str(), l2.as_str(), "NEXT=amounts  BACK"]).await;
     }
 
@@ -741,7 +792,7 @@ impl App {
 
     async fn draw_signed(&self, display: &mut Oled) {
         let mut t = String::<24>::new();
-        let _ = write!(&mut t, "txid {}", &self.txid[..16.min(self.txid.len())]);
+        write!(&mut t, "txid {}", &self.txid[..16.min(self.txid.len())]).unwrap();
         draw(display, &["signed", t.as_str(), "NEXT=QR  OK=done"]).await;
     }
 
@@ -755,8 +806,10 @@ impl App {
             &mut payload,
         );
         let mut label = String::<16>::new();
-        let _ = write!(&mut label, "{}/{}", self.qr_index + 1, self.qr_total);
-        let _ = qr::draw(display, payload.as_str(), label.as_str()).await;
+        write!(&mut label, "{}/{}", self.qr_index + 1, self.qr_total).unwrap();
+        if let Err(e) = qr::draw(display, payload.as_str(), label.as_str()).await {
+            draw(display, &["qr failed", e.0, "", "OK=done"]).await;
+        }
     }
 
     async fn draw_keys(&self, display: &mut Oled) {
@@ -785,15 +838,15 @@ impl App {
         let mut l0: String<24> = String::new();
         match &entry.derived {
             Some(d) => {
-                let _ = write!(&mut l0, "key {}/{} [ready]", self.key_cursor + 1, self.keys.len());
+                write!(&mut l0, "key {}/{} [ready]", self.key_cursor + 1, self.keys.len()).unwrap();
                 let a = d.addr.as_str();
                 let (l1, l2) = if a.len() > 21 { (&a[..21], &a[21..]) } else { (a, "") };
                 draw(display, &[l0.as_str(), l1, l2, "OK=rekey  NEXT=del"]).await;
             }
             None => {
-                let _ = write!(&mut l0, "key {}/{} [locked]", self.key_cursor + 1, self.keys.len());
+                write!(&mut l0, "key {}/{} [locked]", self.key_cursor + 1, self.keys.len()).unwrap();
                 let mut l1: String<24> = String::new();
-                let _ = write!(&mut l1, "{} ...", entry.label.as_str());
+                write!(&mut l1, "{} ...", entry.label.as_str()).unwrap();
                 draw(display, &[l0.as_str(), l1.as_str(), "OK=unlock", "NEXT=del  BACK=back"]).await;
             }
         }
@@ -801,7 +854,7 @@ impl App {
 
     async fn draw_confirm_delete(&self, display: &mut Oled) {
         let mut l = String::<24>::new();
-        let _ = write!(&mut l, "NEXT x{}", self.confirm_count);
+        write!(&mut l, "NEXT x{}", self.confirm_count).unwrap();
         draw(display, &["delete key?", l.as_str(), "", "BACK=no  NEXT=yes"]).await;
     }
 }
@@ -813,15 +866,15 @@ fn key_entry_line(entry: usize, num: usize, cursor: usize, keys: &[KeyEntry]) ->
         match &keys[entry].derived {
             Some(d) => {
                 let a = d.addr.as_str();
-                let _ = write!(&mut s, "{} {}: *{}", mark, entry + 1, &a[..14.min(a.len())]);
+                write!(&mut s, "{} {}: *{}", mark, entry + 1, &a[..14.min(a.len())]).unwrap();
             }
             None => {
                 let lbl = keys[entry].label.as_str();
-                let _ = write!(&mut s, "{} {}: {}", mark, entry + 1, &lbl[..16.min(lbl.len())]);
+                write!(&mut s, "{} {}: {}", mark, entry + 1, &lbl[..16.min(lbl.len())]).unwrap();
             }
         }
     } else {
-        let _ = write!(&mut s, "{} add key", mark);
+        write!(&mut s, "{} add key", mark).unwrap();
     }
     s
 }
@@ -853,7 +906,10 @@ async fn main(spawner: Spawner) {
     let mut flash = Flash::new_blocking(p.FLASH);
     let mut app = App::new();
     for words in storage::load_keys(&mut flash) {
-        let _ = app.keys.push(KeyEntry::from_words(words));
+        app.keys
+            .push(KeyEntry::from_words(words))
+            .ok()
+            .expect("keys vec full");
     }
     let mut prev_back = false;
     let mut prev_ok = false;
@@ -956,14 +1012,17 @@ async fn main(spawner: Spawner) {
     }
 }
 
-fn do_sign(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<(AVec<u8>, String<4096>, String<64>)> {
+fn do_sign(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<(AVec<u8>, AString, String<64>)> {
     let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
     let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
     let mut tx = tx_json.to_transaction()?;
     let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
     for k in keys {
         if let Some(d) = k.derived.as_ref() {
-            let _ = loaded.push(LoadedKey::from_secret(d.secret, network)?);
+            loaded
+                .push(LoadedKey::from_secret(d.secret, network)?)
+                .ok()
+                .expect("loaded vec full");
         }
     }
     if loaded.is_empty() {
@@ -975,28 +1034,28 @@ fn do_sign(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<(AVec<u8
     }
 
     let raw = serialize(&tx);
-    let mut hex = String::<4096>::new();
+    let mut hex = AString::with_capacity(raw.len() * 2);
     for &b in &raw {
-        let _ = write!(&mut hex, "{:02x}", b);
+        write!(&mut hex, "{:02x}", b).unwrap();
     }
     let mut txid = String::<64>::new();
-    let _ = write!(&mut txid, "{}", tx.compute_txid());
+    write!(&mut txid, "{}", tx.compute_txid()).unwrap();
     Ok((raw, hex, txid))
 }
 
-fn fmt_btc(sats: u64) -> String<20> {
+fn fmt_btc(sats: u64) -> String<24> {
     let whole = sats / 100_000_000;
     let frac = sats % 100_000_000;
-    let mut s = String::<20>::new();
-    let _ = write!(&mut s, "{}.{:08}", whole, frac);
+    let mut s = String::<24>::new();
+    write!(&mut s, "{}.{:08}", whole, frac).unwrap();
     s
 }
 
 /// Parse the received tx and format review lines: (in, out, fee, sha).
 struct ReviewInfo {
-    in_s: String<24>,
-    out_s: String<24>,
-    fee_s: String<24>,
+    in_s: String<32>,
+    out_s: String<32>,
+    fee_s: String<32>,
     sha_s: String<24>,
     in_count: usize,
     out_count: usize,
@@ -1013,28 +1072,40 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
     let mut all_have_amount = true;
     for input in &tx_json.input {
         match input.prev_amount {
-            Some(a) => total_in += a,
+            Some(a) => {
+                total_in = total_in
+                    .checked_add(a)
+                    .ok_or_else(|| Error::msg("in amount overflow"))?;
+            }
             None => all_have_amount = false,
         }
     }
-    let total_out: u64 = tx_json.out.iter().map(|o| o.amount).sum();
+    let mut total_out = 0u64;
+    for o in &tx_json.out {
+        total_out = total_out
+            .checked_add(o.amount)
+            .ok_or_else(|| Error::msg("out amount overflow"))?;
+    }
     let fee = if all_have_amount {
-        Some(total_in.saturating_sub(total_out))
+        let f = total_in
+            .checked_sub(total_out)
+            .ok_or_else(|| Error::msg("out exceeds in"))?;
+        Some(f)
     } else {
         None
     };
 
-    let mut in_s = String::<24>::new();
-    let _ = write!(&mut in_s, "in  {}", fmt_btc(total_in));
-    let mut out_s = String::<24>::new();
-    let _ = write!(&mut out_s, "out {}", fmt_btc(total_out));
-    let mut fee_s = String::<24>::new();
+    let mut in_s = String::<32>::new();
+    write!(&mut in_s, "in  {}", fmt_btc(total_in)).unwrap();
+    let mut out_s = String::<32>::new();
+    write!(&mut out_s, "out {}", fmt_btc(total_out)).unwrap();
+    let mut fee_s = String::<32>::new();
     match fee {
         Some(f) => {
-            let _ = write!(&mut fee_s, "fee {}", fmt_btc(f));
+            write!(&mut fee_s, "fee {}", fmt_btc(f)).unwrap();
         }
         None => {
-            let _ = fee_s.push_str("fee ?");
+            fee_s.push_str("fee ?").unwrap();
         }
     }
 
@@ -1042,7 +1113,7 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
     let bytes = digest.as_slice();
     let mut sha = String::<24>::new();
     for i in 0..8 {
-        let _ = write!(&mut sha, "{:02x}", bytes[i]);
+        write!(&mut sha, "{:02x}", bytes[i]).unwrap();
     }
 
     let in_count = tx_json.input.len();
@@ -1050,10 +1121,13 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
     let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
     for k in keys {
         if let Some(d) = k.derived.as_ref() {
-            let _ = loaded.push(LoadedKey::from_secret(d.secret, network)?);
+            loaded
+                .push(LoadedKey::from_secret(d.secret, network)?)
+                .ok()
+                .expect("loaded vec full");
         }
     }
-    let (sign_count, keep_count, unrec_count) = classify_inputs(&tx_json, &loaded);
+    let (sign_count, keep_count, unrec_count) = classify_inputs(&tx_json, &loaded)?;
 
     Ok(ReviewInfo {
         in_s,
@@ -1068,14 +1142,14 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
     })
 }
 
-fn classify_inputs(tx_json: &TxJson, keys: &[LoadedKey]) -> (usize, usize, usize) {
+fn classify_inputs(tx_json: &TxJson, keys: &[LoadedKey]) -> Result<(usize, usize, usize)> {
     let mut sign = 0;
     let mut keep = 0;
     let mut unrec = 0;
     for input in &tx_json.input {
         match &input.prev_script_pub_key {
             Some(hex) => {
-                let spk = ScriptBuf::from_bytes(parse_hex(hex).unwrap_or_default());
+                let spk = ScriptBuf::from_bytes(parse_hex(hex)?);
                 match sign::classify_any(spk.as_script(), keys) {
                     Some(_) => sign += 1,
                     None => unrec += 1,
@@ -1084,33 +1158,35 @@ fn classify_inputs(tx_json: &TxJson, keys: &[LoadedKey]) -> (usize, usize, usize
             None => keep += 1,
         }
     }
-    (sign, keep, unrec)
+    Ok((sign, keep, unrec))
 }
 
 async fn draw_idle(display: &mut Oled, network: Network, key_count: usize, unlocked: usize) {
     let mut title = String::<24>::new();
-    let _ = title.push_str("btcsigner");
+    title.push_str("btcsigner").unwrap();
     if network != Network::Bitcoin {
-        let _ = title.push_str("[testnet4]");
+        title.push_str("[testnet4]").unwrap();
     }
     let mut l: String<24> = String::new();
     if key_count == 0 {
-        let _ = l.push_str("no key");
+        l.push_str("no key").unwrap();
     } else if unlocked == 0 {
-        let _ = write!(
+        write!(
             &mut l,
             "{} key{} (locked)",
             key_count,
             if key_count == 1 { "" } else { "s" }
-        );
+        )
+        .unwrap();
     } else {
-        let _ = write!(
+        write!(
             &mut l,
             "{} key{} ({} ready)",
             key_count,
             if key_count == 1 { "" } else { "s" },
             unlocked
-        );
+        )
+        .unwrap();
     }
     draw(display, &[title.as_str(), l.as_str(), "", "NEXT=keys"]).await;
 }
@@ -1133,14 +1209,14 @@ fn zeroize_string<const N: usize>(s: &mut String<N>) {
 
 async fn draw_receiving(display: &mut Oled, rx: &FrameRx, title: &str) {
     let mut l1: String<32> = String::new();
-    let _ = write!(&mut l1, "frames: {}", rx.received);
+    write!(&mut l1, "frames: {}", rx.received).unwrap();
     let mut l2: String<32> = String::new();
     match rx.total_frames {
         Some(n) => {
-            let _ = write!(&mut l2, "total: {}", n);
+            write!(&mut l2, "total: {}", n).unwrap();
         }
         None => {
-            let _ = l2.push_str("total: ?");
+            l2.push_str("total: ?").unwrap();
         }
     }
     draw(display, &[title, l1.as_str(), l2.as_str(), "OK=done  BACK=cancel"]).await;
@@ -1148,7 +1224,7 @@ async fn draw_receiving(display: &mut Oled, rx: &FrameRx, title: &str) {
 
 async fn draw_errors(display: &mut Oled, bad: &Vec<u8, 32>, missing: &Vec<u8, 32>) {
     let mut l1: String<32> = String::new();
-    let _ = write!(&mut l1, "bad:{} miss:{}", bad.len(), missing.len());
+    write!(&mut l1, "bad:{} miss:{}", bad.len(), missing.len()).unwrap();
     let mut l2: String<48> = String::new();
     let _ = write!(&mut l2, "bad seqs: {:?}", bad);
     let mut l3: String<48> = String::new();
