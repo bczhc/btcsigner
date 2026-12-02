@@ -5,7 +5,7 @@
 //! over USB (CDC-ACM) and via defmt `info!`.
 //!
 //! Key manager: holds up to MAX_KEYS keys. A key is added by tapping a 12-word
-//! BIP39 mnemonic on the Morse key (GP9, straight key, WPM 15). Passphrase is
+//! BIP39 mnemonic on the Morse key (GP9, straight key, WPM 20). Passphrase is
 //! empty. Keys persist in the last flash sector.
 //!
 //! Buttons (active-low, pull-up):
@@ -61,14 +61,9 @@ use btcsigner_pico::storage::{self, BlockingFlash, MAX_KEYS};
 use btcsigner_pico::wif2addr;
 use btcsigner_pico::wordlist;
 
-const WPM: f64 = 15.0;
+const WPM: f64 = 20.0;
 const MNEMONIC_WORDS: u8 = 12;
 const LONG_PRESS_MICROS: u64 = 800_000;
-
-/// Dev-only test mnemonic, pre-filled into the key-entry screen so it doesn't
-/// need to be Morse-typed while developing. REMOVE before any real use.
-const DEV_TEST_MNEMONIC: &str =
-    "comic build powder erupt mixture clog ticket garlic coyote slight lyrics rocket";
 
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
@@ -167,13 +162,6 @@ impl App {
         self.words.clear();
         for _ in 0..MNEMONIC_WORDS as usize {
             let _ = self.words.push(String::new());
-        }
-        // Dev convenience: pre-fill the test mnemonic (no Morse typing needed).
-        for (i, w) in DEV_TEST_MNEMONIC.split_whitespace().enumerate() {
-            if i < MNEMONIC_WORDS as usize {
-                self.words[i].clear();
-                let _ = self.words[i].push_str(w);
-            }
         }
         self.idx = 0;
     }
