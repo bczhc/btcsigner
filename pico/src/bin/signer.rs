@@ -217,6 +217,15 @@ impl App {
         self.keys.iter().filter(|k| k.derived.is_some()).count()
     }
 
+    fn wipe_secrets(&mut self) {
+        for k in self.keys.iter_mut() {
+            k.clear_derived();
+        }
+        zeroize_string(&mut self.passphrase);
+        zeroize_bytes(&mut self.signed_raw);
+        self.signed_raw.clear();
+    }
+
     fn recompute_addresses(&mut self) {
         let net = self.network;
         for k in self.keys.iter_mut() {
@@ -916,6 +925,7 @@ async fn main(spawner: Spawner) {
     let mut prev_next = false;
     let mut back_hold_start: Option<u64> = None;
     let mut back_long_fired = false;
+    let mut ok_hold_start: Option<u64> = None;
 
     draw_idle(&mut display, app.network, app.keys.len(), app.unlocked_count()).await;
 
@@ -963,6 +973,7 @@ async fn main(spawner: Spawner) {
         let press_back = back && !prev_back;
         let release_back = !back && prev_back;
         let press_ok = ok && !prev_ok;
+        let release_ok = !ok && prev_ok;
         let press_next = next && !prev_next;
         prev_back = back;
         prev_ok = ok;
@@ -995,11 +1006,29 @@ async fn main(spawner: Spawner) {
             back_long_fired = false;
         }
 
+        // OK: on Idle, long press wipes RAM secrets and reboots; elsewhere, immediate OK.
         if press_ok {
-            Timer::after_millis(20).await;
-            if !btn_ok.is_high() {
-                app.handle_ok(&mut display).await;
+            if app.ui == Ui::Idle {
+                ok_hold_start = Some(Instant::now().as_micros());
+            } else {
+                Timer::after_millis(20).await;
+                if !btn_ok.is_high() {
+                    app.handle_ok(&mut display).await;
+                }
             }
+        }
+        if ok && app.ui == Ui::Idle {
+            if let Some(t0) = ok_hold_start {
+                if Instant::now().as_micros().wrapping_sub(t0) >= LONG_PRESS_MICROS {
+                    app.wipe_secrets();
+                    draw(&mut display, &["restarting...", "", "", ""]).await;
+                    Timer::after_millis(150).await;
+                    cortex_m::peripheral::SCB::sys_reset();
+                }
+            }
+        }
+        if release_ok || app.ui != Ui::Idle {
+            ok_hold_start = None;
         }
         if press_next {
             Timer::after_millis(20).await;

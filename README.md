@@ -175,7 +175,7 @@ Raspberry Pi Pico（RP2040）上的无网冷端：`no_std` Rust + embassy-rp，1
 - **签**：只签 P2WPKH / P2PKH，按每个输入的 `prevScriptPubKey` 自动匹配 RAM 中已解锁的 key；匹配不上报「key not found」而不瞎签。
 - **出**：签名结果以 **QR 分片**轮播输出（手机扫），同时 USB CDC + defmt RTT 各打一份（调试用）。
 
-按键（均低电平有效）：GP1=back（Idle 界面长按 0.8s 切换 `mainnet` / `testnet4`），GP2=OK，GP3=next，GP4=进 bootsel，GP9=莫尔斯键（`----` 退格、`........` 清空当前词/passphrase）。
+按键（均低电平有效）：GP1=back（Idle 界面长按 0.8s 切换 `mainnet` / `testnet4`），GP2=OK（Idle 界面长按 0.8s 清零内存并软重启，用于锁定所有已解锁 key），GP3=next，GP4=进 bootsel，GP9=莫尔斯键（`----` 退格、`........` 清空当前词/passphrase）。
 引脚见 `pico/PINMAP.md`，flash 布局见 `pico/FLASH.md`。
 
 ```sh
