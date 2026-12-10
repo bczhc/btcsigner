@@ -2,6 +2,8 @@
 
 ## Pico 冷钱包（`pico/`）
 
+另见[说明书](pico/MANUAL.md)。
+
 Raspberry Pi Pico（RP2040）上的无网冷端：`no_std` Rust + embassy-rp，128×64 SSD1306 OLED，
 红外接收 + USB CDC（调试）+ 直键莫尔斯电键。
 
