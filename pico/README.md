@@ -1,0 +1,76 @@
+# btcsigner-pico（RP2040 硬件冷钱包）
+
+Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `embassy-rp`，128×64 SSD1306 OLED，红外接收 + USB CDC（调试）+ 直键莫尔斯电键。
+
+核心交易模型与 P2WPKH/P2PKH 签名逻辑直接复用 [`../crates/btcsigner-core`](../crates/btcsigner-core)，与 Host CLI 和 Web 热端保持完全一致的 JSON 契约和签名结果。
+
+- 非开发者使用说明书：[`MANUAL.md`](./MANUAL.md)
+- 引脚接线：[`PINMAP.md`](./PINMAP.md)
+- Flash 扇区布局：[`FLASH.md`](./FLASH.md)
+
+## 功能概览
+
+- **收（IR）**：GP5 接收未签名交易 JSON（NEC 红外分包协议见下）；签名前在屏幕依次核对 SHA-256、输入/输出与匹配统计、总金额与矿工费（溢出或输出大于输入直接拒绝）。
+- **管 key（Morse + Per-key Passphrase）**：
+  - 通过 GP9 直键按莫尔斯（20 WPM）录入 12 词 BIP39 助记词（录入完成校验 4-bit BIP39 checksum，输错可按 BACK 保留已输词回改）。
+  - Flash 最后一扇区仅存助记词词表索引（最多 8 把），不落盘私钥；每次开机全部锁定，在 Key Manager 中选中某把 key 按 OK 输入对应 BIP39 passphrase（可为空，最长 128 字符）方在 RAM 派生私钥，掉电即清零。
+  - 解锁后可查看该 key 的 P2WPKH 地址二维码（NEXT）；删除需进入二维码页后再按 NEXT 并连按 3 次 NEXT 确认。
+- **签**：只签 P2WPKH / P2PKH，按每个输入的 `prevScriptPubKey` 自动匹配 RAM 中已解锁的 key；无 `prevScriptPubKey` 的输入原样透传；匹配不上报「key not found」而不盲签。
+- **出（QR + USB）**：签名结果以 **QR 分片**轮播输出（配合 `../pico-android-helper/` 扫码重组），同时经 USB CDC + defmt RTT 输出（调试用）。
+
+## 按键（低电平有效）
+
+- **GP1（BACK）**：返回 / 取消；Idle 界面长按 0.8s 切换 `mainnet` / `testnet4`。
+- **GP2（OK）**：确认；Idle 界面长按 0.8s 清零内存秘密并软重启（快速锁定所有已解锁 key）。
+- **GP3（NEXT）**：切换 / 下一步。
+- **GP4（BOOTSEL）**：重启进入 RP2040 BOOTSEL 刷机模式。
+- **GP9（莫尔斯键）**：直键输入（`----` 退格、`........` 清空当前词或 passphrase）。
+
+## 构建与刷机
+
+必须在 `pico/` 目录内执行（依赖 `pico/.cargo/config.toml` 中的 `thumbv6m-none-eabi` 与 `flip-link` 配置）：
+
+```sh
+cd pico
+cargo build --release --bin signer
+./flash-pico target/thumbv6m-none-eabi/release/signer
+```
+
+## 配合 Android 热端（`../pico-android-helper/`）
+
+手机端 companion App（包名 `pers.zhc.android.picohelper`，应用名「Pico Signer Helper」）：
+
+- **发送未签名交易（IR）**：将紧凑 JSON 按 31 字节分包通过手机红外发射给 Pico。
+- **扫描签名（QR）**：ZXing 连续扫 `BTC1…` 分片 → 按片号重组 → SHA-256 校验 → 输出完整签名 hex。
+
+```sh
+cd pico-android-helper
+./gradlew assembleDebug   # APK: app/build/outputs/apk/debug/app-debug.apk
+```
+
+## 线协议（热 ↔ 冷）
+
+### 红外（手机 → Pico，未签名交易）
+
+NEC 38 kHz，9ms/4.5ms 引导，560/1690 µs 数据位。消息按 31 字节分包（上限 255 包 / 7905 字节），每帧：
+
+```text
+[seq(1)] [data(≤31)] [sha256(seq+data) 前 4 字节]
+```
+
+`seq=0` 是头帧，`data` 只含 1 字节 = 总批数。帧间留 100ms 让接收端识别帧边界。
+
+### QR（Pico → 手机，签名交易）
+
+每个 QR 为纯 ASCII：
+
+```text
+BTC1<i>/<n>/<sha16>/<HEX>
+```
+
+- `BTC1`：magic + 协议版本。
+- `<i>/<n>`：片号（1 起）/ 总片数。
+- `<sha16>`：`SHA256(完整签名 tx)` 前 8 字节的大写 hex（每片相同）。
+- `<HEX>`：本片数据大写 hex（每片 100 字节 = 200 hex 字符）。
+
+手机按片号拼回 hex → 解码 → 计算 SHA-256 前 8 字节 → 比对 `<sha16>`，一致后使用。
