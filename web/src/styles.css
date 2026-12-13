@@ -543,31 +543,41 @@ select {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface-subtle);
-  padding: 8px 12px;
+  padding: 9px 12px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   font-size: 13px;
 }
 
 .kv-row {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
   align-items: baseline;
-  justify-content: space-between;
-  gap: 4px 12px;
+  gap: 10px;
+}
+
+.kv-row + .kv-row {
+  padding-top: 7px;
+  border-top: 1px solid #e7ecf2;
 }
 
 .kv-key {
   color: var(--muted);
   font-size: 12.5px;
-  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .kv-val {
   font-family: var(--mono);
   font-size: 12.5px;
-  text-align: right;
+  text-align: left;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.kv-val-hash {
+  word-break: break-all;
 }
 
 .code-box {

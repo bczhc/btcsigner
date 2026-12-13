@@ -171,10 +171,10 @@ async function onBroadcast() {
         <div class="kv-box">
           <div class="kv-row">
             <span class="kv-key">TXID</span>
-            <span class="kv-val"><strong>{{ decodeResult.decoded.txid }}</strong></span>
+            <span class="kv-val kv-val-hash"><strong>{{ decodeResult.decoded.txid }}</strong></span>
           </div>
           <div class="kv-row">
-            <span class="kv-key">输出{{ feeAudit.actualFee !== null ? ' / 矿工费' : '' }}</span>
+            <span class="kv-key">{{ feeAudit.actualFee !== null ? '输出/矿工费' : '总输出' }}</span>
             <span class="kv-val">
               <strong>{{ formatSats(decodeResult.decoded.totalOut) }}</strong>
               <template v-if="feeAudit.actualFee !== null">
