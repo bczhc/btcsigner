@@ -85,7 +85,7 @@ fn run() -> Result<()> {
     let keys: Vec<LoadedKey> = wifs
         .iter()
         .map(|w| LoadedKey::from_wif_network(w, network))
-        .collect::<Result<_>>()?;
+        .collect::<btcsigner_core::Result<_>>()?;
 
     let input_text = read_input(&args.input)?;
     let tx_json: TxJson = serde_json::from_str(&input_text)?;

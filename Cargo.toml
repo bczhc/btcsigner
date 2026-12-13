@@ -1,9 +1,16 @@
+[workspace]
+members = [".", "crates/btcsigner-core", "crates/btcsigner-wasm"]
+default-members = [".", "crates/btcsigner-core"]
+exclude = ["pico"]
+resolver = "3"
+
 [package]
 name = "btcsigner"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+btcsigner-core = { path = "crates/btcsigner-core" }
 bitcoin = "=0.32.102"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

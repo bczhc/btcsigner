@@ -1,0 +1,17 @@
+[package]
+name = "btcsigner-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+btcsigner-core = { path = "../btcsigner-core" }
+bitcoin = { version = "=0.32.102", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+wasm-bindgen = "=0.2.123"
+console_error_panic_hook = "0.1"

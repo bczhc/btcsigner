@@ -1,0 +1,22 @@
+{
+  "name": "btcsigner-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "cargo build --manifest-path ../Cargo.toml -p btcsigner-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/wasm ../target/wasm32-unknown-unknown/release/btcsigner_wasm.wasm",
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "build:all": "pnpm run build:wasm && pnpm run build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vue-tsc": "^2.2.8"
+  }
+}

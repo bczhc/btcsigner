@@ -223,3 +223,22 @@ BTC1<i>/<n>/<sha16>/<HEX>
 - `<HEX>`：本片数据大写 hex（每片 100 字节 = 200 hex 字符）。
 
 手机按片号拼回 hex → 解码 → 算 SHA256 前 8 字节 → 比对 `<sha16>`，一致才用。
+
+## 仓库结构与 Web 热端（`web/`）
+
+核心交易 JSON 模型、地址/脚本编解码与 P2WPKH/P2PKH 签名逻辑统一收敛在 `no_std` crate `crates/btcsigner-core`，由 Host CLI、Pico 固件（`pico/`）和 Web WASM（`crates/btcsigner-wasm`）三端共同复用。
+
+`web/` 是基于 Vue 3 + TypeScript + Vite + WASM 的纯静态热端应用（支持电脑与手机自适应、白色主题），替代旧的 `bitcoin-tx-builder`：
+
+- 全局 `mainnet` / `testnet4` 切换与自定义 mempool/Esplora API URL（含创世块网络一致性检测）。
+- 按地址查 UTXO、批量粘贴 `txid:vout` 自动拉取 prevout、待签名/透传双模式输入（透传导出严格省略 `prevScriptPubKey`）、RBF 开关与 `version`/`lockTime` 高级选项。
+- 收款地址（含 P2A `bc1pfeessrawgf`） / `OP_RETURN`（UTF-8/Hex）/ 原始脚本输出、实时 `vsize` 与手动费率试算、自动找零与防呆（输出超输入、dust、高手续费）。
+- **冷签导出（默认）**：紧凑/格式化 JSON、SHA-256 与 Pico IR 分包数、QR 码，以及回填已签名 Hex 本地解码核对与一键广播。
+- **网页热签**：多 WIF 仅存内存、跨网拦截、实时四态 Dry-run 输入匹配（可签/缺 Key/透传/不支持）、一键签名与广播。
+
+```sh
+cd web
+pnpm install
+pnpm run build:all   # 先编译 btcsigner-wasm，再打包静态站点到 web/dist/
+pnpm run dev         # 本地开发预览
+```

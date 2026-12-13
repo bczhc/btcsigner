@@ -1,0 +1,632 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+import type { EsploraUtxo, NetworkId, ScriptInspectResult, UiInput } from '../types'
+import { addressToScript, extractPrevoutFromTxHex, inspectScriptHex } from '../wasmClient'
+import { fetchAddressUtxos, fetchTxHex } from '../mempoolApi'
+import { formatBtc, formatSats, newId, parseOutpointLines, parseUInt, shortHex } from '../utils/format'
+import IconBtn from './IconBtn.vue'
+
+const props = defineProps<{
+  inputs: UiInput[]
+  network: NetworkId
+  apiBaseUrl: string
+  rbfEnabled: boolean
+  version: string
+  lockTime: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:inputs', v: UiInput[]): void
+  (e: 'update:rbfEnabled', v: boolean): void
+  (e: 'update:version', v: string): void
+  (e: 'update:lockTime', v: string): void
+  (e: 'inspect', payload: { title: string; hex: string }): void
+  (e: 'notify', msg: string): void
+}>()
+
+const showTxAdvanced = ref(false)
+
+// Batch txid:vout drawer (always appends)
+const showBatchBox = ref(false)
+const batchText = ref('')
+const batchLoading = ref(false)
+const batchError = ref('')
+
+// Address UTXO lookup modal
+const showAddrModal = ref(false)
+const lookupAddress = ref('')
+const lookupLoading = ref(false)
+const lookupError = ref('')
+const lookupScriptPubKey = ref('')
+const lookupUtxos = ref<EsploraUtxo[]>([])
+const selectedUtxoKeys = ref<Record<string, boolean>>({})
+
+function utxoKey(u: EsploraUtxo): string {
+  return `${u.txid}:${u.vout}`
+}
+
+function existingOutpointSet(): Set<string> {
+  return new Set(
+    props.inputs.map((i) => `${i.outpointTxId.trim().toLowerCase()}:${i.outpointIndex.trim()}`),
+  )
+}
+
+function defaultSequence(): string {
+  return props.rbfEnabled ? String(0xfffffffd) : String(0xffffffff)
+}
+
+function toggleGlobalRbf() {
+  const next = !props.rbfEnabled
+  emit('update:rbfEnabled', next)
+  const seq = next ? String(0xfffffffd) : String(0xffffffff)
+  const updated = props.inputs.map((inp) => {
+    const cur = parseUInt(inp.sequence)
+    if (cur === 0xfffffffd || cur === 0xffffffff) {
+      return { ...inp, sequence: seq }
+    }
+    return inp
+  })
+  emit('update:inputs', updated)
+}
+
+function addManualInput(mode: 'sign' | 'passthrough' = 'sign') {
+  emit('update:inputs', [
+    ...props.inputs,
+    {
+      id: newId(),
+      mode,
+      outpointTxId: '',
+      outpointIndex: '0',
+      sequence: defaultSequence(),
+      prevScriptPubKey: '',
+      prevAmount: '',
+      scriptSig: '',
+      witness: [],
+      showAdvanced: false,
+    },
+  ])
+}
+
+function removeInput(id: string) {
+  emit(
+    'update:inputs',
+    props.inputs.filter((i) => i.id !== id),
+  )
+}
+
+function updateField<K extends keyof UiInput>(id: string, key: K, val: UiInput[K]) {
+  emit(
+    'update:inputs',
+    props.inputs.map((i) => (i.id === id ? { ...i, [key]: val } : i)),
+  )
+}
+
+function addWitnessItem(id: string) {
+  emit(
+    'update:inputs',
+    props.inputs.map((i) => (i.id === id ? { ...i, witness: [...i.witness, ''] } : i)),
+  )
+}
+
+function updateWitnessItem(id: string, idx: number, val: string) {
+  emit(
+    'update:inputs',
+    props.inputs.map((i) => {
+      if (i.id !== id) return i
+      const w = [...i.witness]
+      w[idx] = val
+      return { ...i, witness: w }
+    }),
+  )
+}
+
+function removeWitnessItem(id: string, idx: number) {
+  emit(
+    'update:inputs',
+    props.inputs.map((i) => {
+      if (i.id !== id) return i
+      return { ...i, witness: i.witness.filter((_, k) => k !== idx) }
+    }),
+  )
+}
+
+async function fetchSingleInput(inp: UiInput) {
+  const txid = inp.outpointTxId.trim().toLowerCase()
+  const vout = parseUInt(inp.outpointIndex)
+  if (!/^[0-9a-f]{64}$/.test(txid) || vout === null) {
+    updateField(inp.id, 'fetchError', '请先填写有效的 64 位 txid 和 vout')
+    return
+  }
+  emit(
+    'update:inputs',
+    props.inputs.map((i) => (i.id === inp.id ? { ...i, fetching: true, fetchError: '' } : i)),
+  )
+  try {
+    const rawHex = await fetchTxHex(props.apiBaseUrl, txid)
+    const prev = extractPrevoutFromTxHex(rawHex, vout, props.network)
+    if (prev.txid.toLowerCase() !== txid) {
+      throw new Error(`API 返回的交易 txid 不匹配 (${prev.txid})`)
+    }
+    emit(
+      'update:inputs',
+      props.inputs.map((i) =>
+        i.id === inp.id
+          ? {
+              ...i,
+              outpointTxId: prev.txid,
+              prevScriptPubKey: prev.scriptPubKey,
+              prevAmount: String(prev.amount),
+              fetching: false,
+              fetchError: '',
+            }
+          : i,
+      ),
+    )
+    emit('notify', `已拉取 ${shortHex(txid)}:${vout} (${formatSats(prev.amount)})`)
+  } catch (e: unknown) {
+    emit(
+      'update:inputs',
+      props.inputs.map((i) =>
+        i.id === inp.id ? { ...i, fetching: false, fetchError: String(e) } : i,
+      ),
+    )
+  }
+}
+
+async function runBatchAppend() {
+  batchError.value = ''
+  let entries
+  try {
+    entries = parseOutpointLines(batchText.value)
+  } catch (e: unknown) {
+    batchError.value = String(e)
+    return
+  }
+  if (entries.length === 0) {
+    batchError.value = '请输入至少一条 txid:vout'
+    return
+  }
+
+  batchLoading.value = true
+  try {
+    const txHexCache = new Map<string, string>()
+    const uniqueTxids = Array.from(new Set(entries.map((e) => e.txid)))
+    await Promise.all(
+      uniqueTxids.map(async (txid) => {
+        const hex = await fetchTxHex(props.apiBaseUrl, txid)
+        txHexCache.set(txid, hex)
+      }),
+    )
+
+    const existing = existingOutpointSet()
+    const appended: UiInput[] = []
+    let skippedDup = 0
+
+    for (const entry of entries) {
+      const key = `${entry.txid}:${entry.vout}`
+      if (existing.has(key)) {
+        skippedDup += 1
+        continue
+      }
+      const rawHex = txHexCache.get(entry.txid)!
+      const prev = extractPrevoutFromTxHex(rawHex, entry.vout, props.network)
+      existing.add(key)
+      appended.push({
+        id: newId(),
+        mode: 'sign',
+        outpointTxId: prev.txid,
+        outpointIndex: String(prev.vout),
+        sequence: defaultSequence(),
+        prevScriptPubKey: prev.scriptPubKey,
+        prevAmount: String(prev.amount),
+        scriptSig: '',
+        witness: [],
+        showAdvanced: false,
+      })
+    }
+
+    if (appended.length > 0) {
+      emit('update:inputs', [...props.inputs, ...appended])
+    }
+    batchText.value = ''
+    showBatchBox.value = false
+    emit(
+      'notify',
+      `已追加 ${appended.length} 条输入${skippedDup > 0 ? `（跳过 ${skippedDup} 条重复）` : ''}`,
+    )
+  } catch (e: unknown) {
+    batchError.value = String(e)
+  } finally {
+    batchLoading.value = false
+  }
+}
+
+async function runAddressLookup() {
+  lookupError.value = ''
+  lookupUtxos.value = []
+  selectedUtxoKeys.value = {}
+  lookupScriptPubKey.value = ''
+
+  const addr = lookupAddress.value.trim()
+  if (!addr) {
+    lookupError.value = '请输入地址'
+    return
+  }
+
+  let parsed
+  try {
+    parsed = addressToScript(addr, props.network)
+  } catch (e: unknown) {
+    lookupError.value = String(e)
+    return
+  }
+
+  lookupScriptPubKey.value = parsed.scriptPubKey
+  lookupLoading.value = true
+  try {
+    const utxos = await fetchAddressUtxos(props.apiBaseUrl, parsed.address)
+    utxos.sort((a, b) => b.value - a.value)
+    lookupUtxos.value = utxos
+    const existing = existingOutpointSet()
+    const sel: Record<string, boolean> = {}
+    for (const u of utxos) {
+      sel[utxoKey(u)] = !existing.has(utxoKey(u))
+    }
+    selectedUtxoKeys.value = sel
+    if (utxos.length === 0) {
+      lookupError.value = '该地址当前没有可用 UTXO'
+    }
+  } catch (e: unknown) {
+    lookupError.value = String(e)
+  } finally {
+    lookupLoading.value = false
+  }
+}
+
+function appendSelectedAddressUtxos() {
+  const existing = existingOutpointSet()
+  const appended: UiInput[] = []
+  for (const u of lookupUtxos.value) {
+    const k = utxoKey(u)
+    if (!selectedUtxoKeys.value[k] || existing.has(k)) continue
+    existing.add(k)
+    appended.push({
+      id: newId(),
+      mode: 'sign',
+      outpointTxId: u.txid,
+      outpointIndex: String(u.vout),
+      sequence: defaultSequence(),
+      prevScriptPubKey: lookupScriptPubKey.value,
+      prevAmount: String(u.value),
+      scriptSig: '',
+      witness: [],
+      showAdvanced: false,
+    })
+  }
+  if (appended.length > 0) {
+    emit('update:inputs', [...props.inputs, ...appended])
+    emit('notify', `已追加 ${appended.length} 条 UTXO`)
+  }
+  showAddrModal.value = false
+}
+
+function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; err: string } {
+  const trimmed = spkHex.trim()
+  if (!trimmed) return { info: null, err: '' }
+  try {
+    return { info: inspectScriptHex(trimmed, props.network), err: '' }
+  } catch (e: unknown) {
+    return { info: null, err: String(e) }
+  }
+}
+</script>
+
+<template>
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">
+        Inputs 输入
+        <span class="badge">{{ inputs.length }}</span>
+      </h2>
+      <div class="row">
+        <label class="row" style="gap: 5px; font-size: 13.5px; cursor: pointer">
+          <input type="checkbox" :checked="rbfEnabled" @change="toggleGlobalRbf" />
+          <span>RBF</span>
+        </label>
+        <button class="btn btn-sm btn-primary" @click="showAddrModal = true">按地址查 UTXO</button>
+        <button class="btn btn-sm" @click="showBatchBox = !showBatchBox">批量追加 txid:vout</button>
+        <button class="btn btn-sm" @click="addManualInput('sign')">+ 手动输入</button>
+      </div>
+    </div>
+
+    <div class="card-body">
+      <!-- Batch txid:vout box (always appends) -->
+      <div v-if="showBatchBox" class="item-card" style="background: #ffffff">
+        <div class="field">
+          <label class="field-label">
+            <span>每行一条 <code>txid:vout</code>（支持 <code>#</code> 注释，追加到现有输入末尾）</span>
+          </label>
+          <textarea v-model="batchText" class="textarea mono" rows="4" />
+        </div>
+        <div v-if="batchError" class="alert alert-danger">{{ batchError }}</div>
+        <div class="row" style="justify-content: flex-end">
+          <button class="btn btn-sm" @click="showBatchBox = false">取消</button>
+          <button class="btn btn-sm btn-primary" :disabled="batchLoading" @click="runBatchAppend">
+            {{ batchLoading ? '拉取中...' : '拉取并追加' }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="inputs.length === 0" class="muted" style="text-align: center; padding: 16px 8px">
+        暂无输入
+      </div>
+
+      <!-- Input cards -->
+      <div v-for="(inp, idx) in inputs" :key="inp.id" class="item-card">
+        <div class="item-head">
+          <div class="row">
+            <strong>Input #{{ idx }}</strong>
+            <div class="segmented">
+              <button
+                :class="{ active: inp.mode === 'sign' }"
+                @click="updateField(inp.id, 'mode', 'sign')"
+              >
+                待签名
+              </button>
+              <button
+                :class="{ active: inp.mode === 'passthrough' }"
+                @click="updateField(inp.id, 'mode', 'passthrough')"
+              >
+                已满足 / 透传
+              </button>
+            </div>
+            <template v-if="inp.mode === 'sign' && inp.prevScriptPubKey.trim()">
+              <template v-for="res in [inspectPrevScript(inp.prevScriptPubKey)]" :key="inp.id">
+                <span
+                  v-if="res.info"
+                  class="badge"
+                  :class="
+                    res.info.kind === 'P2WPKH' || res.info.kind === 'P2PKH'
+                      ? 'badge-blue'
+                      : 'badge-amber'
+                  "
+                >
+                  {{ res.info.kindName }}
+                </span>
+                <span v-if="res.err" class="badge badge-red">脚本无效</span>
+              </template>
+            </template>
+            <span v-else-if="inp.mode === 'passthrough'" class="badge">透传</span>
+          </div>
+          <div class="row">
+            <button class="btn btn-sm" :disabled="inp.fetching" @click="fetchSingleInput(inp)">
+              {{ inp.fetching ? '拉取中...' : '拉取链上数据' }}
+            </button>
+            <button class="btn btn-sm" @click="updateField(inp.id, 'showAdvanced', !inp.showAdvanced)">
+              {{ inp.showAdvanced ? '收起高级' : '高级' }}
+            </button>
+            <button class="btn btn-sm btn-danger" @click="removeInput(inp.id)">删除</button>
+          </div>
+        </div>
+
+        <div v-if="inp.fetchError" class="alert alert-danger">{{ inp.fetchError }}</div>
+
+        <div class="row" style="align-items: flex-end">
+          <div class="field" style="flex: 1 1 280px">
+            <label class="field-label">Outpoint TXID</label>
+            <input
+              class="input mono"
+              :value="inp.outpointTxId"
+              @input="updateField(inp.id, 'outpointTxId', ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+          <div class="field" style="width: 96px">
+            <label class="field-label">Vout</label>
+            <input
+              class="input mono"
+              inputmode="numeric"
+              :value="inp.outpointIndex"
+              @input="updateField(inp.id, 'outpointIndex', ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label">
+              <span>PrevAmount (sat){{ inp.mode === 'passthrough' ? '（仅计费参考）' : '' }}</span>
+              <span v-if="parseUInt(inp.prevAmount) !== null" class="muted">
+                {{ formatBtc(parseUInt(inp.prevAmount)!) }}
+              </span>
+            </label>
+            <input
+              class="input mono"
+              inputmode="numeric"
+              :value="inp.prevAmount"
+              @input="updateField(inp.id, 'prevAmount', ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+
+          <div v-if="inp.mode === 'sign'" class="field">
+            <label class="field-label">
+              <span class="label-inline">
+                <span>PrevScriptPubKey (hex)</span>
+                <IconBtn
+                  v-if="inp.prevScriptPubKey.trim()"
+                  title="查看 prevScriptPubKey 脚本"
+                  @click="
+                    emit('inspect', {
+                      title: `Input #${idx} prevScriptPubKey`,
+                      hex: inp.prevScriptPubKey,
+                    })
+                  "
+                />
+              </span>
+            </label>
+            <input
+              class="input mono"
+              :value="inp.prevScriptPubKey"
+              @input="updateField(inp.id, 'prevScriptPubKey', ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+        </div>
+
+        <!-- Decoded prevout source address (plain red line) -->
+        <template v-if="inp.mode === 'sign' && inp.prevScriptPubKey.trim()">
+          <template v-for="res in [inspectPrevScript(inp.prevScriptPubKey)]" :key="inp.id">
+            <div v-if="res.info?.address" class="addr-in mono">
+              来源地址：{{ res.info.address }}
+            </div>
+            <div
+              v-if="res.info && res.info.kind !== 'P2WPKH' && res.info.kind !== 'P2PKH'"
+              class="alert alert-warning"
+            >
+              该脚本类型为 {{ res.info.kindName }}，btcsigner 仅自动签名 P2WPKH / P2PKH。若是刻链或非标脚本，请切换为「已满足 / 透传」。
+            </div>
+          </template>
+        </template>
+
+        <!-- Passthrough manual scriptSig & witness -->
+        <template v-if="inp.mode === 'passthrough'">
+          <div class="field">
+            <label class="field-label">
+              <span class="label-inline">
+                <span>scriptSig (hex)</span>
+                <IconBtn
+                  v-if="inp.scriptSig.trim()"
+                  title="查看 scriptSig 脚本"
+                  @click="emit('inspect', { title: `Input #${idx} scriptSig`, hex: inp.scriptSig })"
+                />
+              </span>
+            </label>
+            <input
+              class="input mono"
+              :value="inp.scriptSig"
+              @input="updateField(inp.id, 'scriptSig', ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+          <div class="field">
+            <label class="field-label">
+              <span>Witness ({{ inp.witness.length }})</span>
+              <button class="btn btn-sm" @click="addWitnessItem(inp.id)">+ 添加 Witness 项</button>
+            </label>
+            <div v-if="inp.witness.length === 0" class="muted">暂无 witness 项</div>
+            <div v-for="(w, wi) in inp.witness" :key="wi" class="row" style="flex-wrap: nowrap">
+              <span class="muted mono" style="width: 28px">#{{ wi }}</span>
+              <input
+                class="input input-sm mono"
+                :value="w"
+                @input="updateWitnessItem(inp.id, wi, ($event.target as HTMLInputElement).value)"
+              />
+              <IconBtn
+                v-if="w.trim()"
+                title="查看 Witness 项"
+                @click="emit('inspect', { title: `Input #${idx} witness[${wi}]`, hex: w })"
+              />
+              <button class="btn btn-sm btn-danger" @click="removeWitnessItem(inp.id, wi)">×</button>
+            </div>
+          </div>
+        </template>
+
+        <!-- Per-input advanced sequence -->
+        <div v-if="inp.showAdvanced" class="field">
+          <label class="field-label">
+            <span>Sequence (u32)</span>
+            <span class="row" style="gap: 4px">
+              <button class="btn btn-sm" @click="updateField(inp.id, 'sequence', String(0xfffffffd))">
+                RBF (0xfffffffd)
+              </button>
+              <button class="btn btn-sm" @click="updateField(inp.id, 'sequence', String(0xffffffff))">
+                Final (0xffffffff)
+              </button>
+            </span>
+          </label>
+          <input
+            class="input input-sm mono"
+            inputmode="numeric"
+            :value="inp.sequence"
+            @input="updateField(inp.id, 'sequence', ($event.target as HTMLInputElement).value)"
+          />
+        </div>
+      </div>
+
+      <!-- Global TX advanced fields -->
+      <div>
+        <button class="btn btn-sm" @click="showTxAdvanced = !showTxAdvanced">
+          {{ showTxAdvanced ? '收起交易高级字段 (version / lockTime)' : '交易高级字段 (version / lockTime)' }}
+        </button>
+        <div v-if="showTxAdvanced" class="grid-2" style="margin-top: 10px">
+          <div class="field">
+            <label class="field-label">Version</label>
+            <input
+              class="input input-sm mono"
+              inputmode="numeric"
+              :value="version"
+              @input="emit('update:version', ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+          <div class="field">
+            <label class="field-label">LockTime</label>
+            <input
+              class="input input-sm mono"
+              inputmode="numeric"
+              :value="lockTime"
+              @input="emit('update:lockTime', ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Address UTXO Lookup Modal -->
+    <div v-if="showAddrModal" class="modal-backdrop" @click.self="showAddrModal = false">
+      <div class="modal-card">
+        <div class="card-header">
+          <h3 class="card-title">按地址查询 UTXO（{{ network }}）</h3>
+          <button class="btn btn-sm" @click="showAddrModal = false">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="row" style="flex-wrap: nowrap">
+            <input v-model="lookupAddress" class="input mono" @keyup.enter="runAddressLookup" />
+            <button class="btn btn-primary" :disabled="lookupLoading" @click="runAddressLookup">
+              {{ lookupLoading ? '查询中...' : '查询' }}
+            </button>
+          </div>
+
+          <div v-if="lookupError" class="alert alert-danger">{{ lookupError }}</div>
+
+          <div v-if="lookupUtxos.length > 0" class="mini-list">
+            <div class="muted">共 {{ lookupUtxos.length }} 个 UTXO，勾选后追加到输入：</div>
+            <label
+              v-for="u in lookupUtxos"
+              :key="utxoKey(u)"
+              class="mini-row"
+              style="cursor: pointer; flex-direction: row; align-items: center; gap: 10px"
+            >
+              <input v-model="selectedUtxoKeys[utxoKey(u)]" type="checkbox" />
+              <div style="flex: 1; min-width: 0">
+                <div class="row" style="justify-content: space-between">
+                  <strong class="mono">{{ formatSats(u.value) }}</strong>
+                  <span class="badge" :class="u.status.confirmed ? 'badge-green' : 'badge-amber'">
+                    {{ u.status.confirmed ? `已确认 #${u.status.block_height}` : '未确认' }}
+                  </span>
+                </div>
+                <div class="muted mono" style="font-size: 12.5px">{{ u.txid }}:{{ u.vout }}</div>
+              </div>
+            </label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showAddrModal = false">取消</button>
+          <button
+            class="btn btn-primary"
+            :disabled="lookupUtxos.length === 0"
+            @click="appendSelectedAddressUtxos"
+          >
+            追加已选 UTXO
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+</template>

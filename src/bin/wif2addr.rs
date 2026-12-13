@@ -77,7 +77,7 @@ fn run() -> Result<()> {
     let keys: Vec<LoadedKey> = wifs
         .iter()
         .map(|w| LoadedKey::from_wif_network(w, args.network))
-        .collect::<Result<_>>()?;
+        .collect::<btcsigner_core::Result<_>>()?;
 
     for (i, key) in keys.iter().enumerate() {
         if i > 0 {

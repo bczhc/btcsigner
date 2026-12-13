@@ -195,10 +195,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "btcsigner-core"
+version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "btcsigner-pico"
 version = "0.1.0"
 dependencies = [
  "bitcoin",
+ "btcsigner-core",
  "cortex-m",
  "cortex-m-rt",
  "defmt",

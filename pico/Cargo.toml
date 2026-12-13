@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "btcsigner-pico"
 version = "0.1.0"
@@ -22,6 +24,8 @@ embassy-usb-logger = "0.6.0"
 log = "0.4.33"
 heapless = "0.9.3"
 
+# shared no_std core (same TxJson / LoadedKey / P2WPKH+P2PKH signing as CLI & Web)
+btcsigner-core = { path = "../crates/btcsigner-core" }
 # crypto (all pure Rust, no_std)
 sha2 = "0.11"
 pbkdf2 = "0.13"

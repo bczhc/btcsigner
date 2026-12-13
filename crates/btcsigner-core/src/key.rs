@@ -1,15 +1,20 @@
-//! Key loading and address/script derivation from a WIF private key.
+//! Key loading and address/script derivation (`no_std + alloc`).
+//!
+//! `LoadedKey` intentionally does NOT derive `Debug` to prevent accidental secret leakage.
+
+use alloc::format;
+use alloc::vec::Vec;
 
 use bitcoin::{
     hashes::Hash,
     secp256k1::{Secp256k1, SecretKey},
-    Address, CompressedPublicKey, Network, NetworkKind, PrivateKey, PublicKey, PubkeyHash, ScriptBuf,
-    WPubkeyHash,
+    Address, CompressedPublicKey, Network, NetworkKind, PrivateKey, PubkeyHash, PublicKey,
+    ScriptBuf, WPubkeyHash,
 };
 
-use crate::{anyhow, Result};
+use crate::error::{Error, Result};
 
-/// A private key loaded from WIF, together with the data we derive from it.
+/// A private key together with its derived public key and target network.
 pub struct LoadedKey {
     pub private: PrivateKey,
     pub public: PublicKey,
@@ -18,24 +23,30 @@ pub struct LoadedKey {
 }
 
 impl LoadedKey {
+    /// Load a key from raw 32-byte secret (compressed, on `network`).
+    pub fn from_secret(secret: [u8; 32], network: Network) -> Result<Self> {
+        let secret = SecretKey::from_slice(&secret).map_err(|_| Error::msg("bad secret key"))?;
+        let private = PrivateKey::new(secret, network);
+        Self::from_private(private, network)
+    }
+
+    /// Load a key from WIF, inferring `Bitcoin` (mainnet) or `Testnet` from the WIF prefix.
     pub fn from_wif(wif: &str) -> Result<Self> {
-        let private = PrivateKey::from_wif(wif)?;
+        let private = PrivateKey::from_wif(wif.trim()).map_err(|_| Error::msg("invalid WIF"))?;
         let network = network_from_kind(private.network);
         Self::from_private(private, network)
     }
 
-    /// Like [`from_wif`], but with an explicit network. A WIF only records
-    /// mainnet vs. testnet, so it cannot distinguish testnet3/testnet4/signet;
-    /// use this to disambiguate when it matters.
+    /// Load a key from WIF and strictly verify its mainnet/testnet kind matches `network`.
     pub fn from_wif_network(wif: &str, network: Network) -> Result<Self> {
-        let private = PrivateKey::from_wif(wif)?;
+        let private = PrivateKey::from_wif(wif.trim()).map_err(|_| Error::msg("invalid WIF"))?;
         let expected_kind = NetworkKind::from(network);
         if private.network != expected_kind {
-            return Err(anyhow!(
-                "WIF key is a {} key, but --network selects a {} network",
+            return Err(Error::owned(format!(
+                "WIF key is a {} key, but selected network is {}",
                 kind_name(private.network),
                 kind_name(expected_kind)
-            ));
+            )));
         }
         Self::from_private(private, network)
     }

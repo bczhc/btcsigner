@@ -1,0 +1,361 @@
+<script setup lang="ts">
+import type { NetworkId, OpReturnEncoding, OutputMode, UiOutput } from '../types'
+import {
+  addressToScript,
+  buildOpReturnHex,
+  buildOpReturnUtf8,
+  inspectScriptHex,
+} from '../wasmClient'
+import { formatBtc, newId, parseUInt } from '../utils/format'
+import IconBtn from './IconBtn.vue'
+
+const props = defineProps<{
+  outputs: UiOutput[]
+  network: NetworkId
+  computedChangeSat: number | null
+  changeError: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:outputs', v: UiOutput[]): void
+  (e: 'inspect', payload: { title: string; hex: string }): void
+}>()
+
+function addOutput(mode: OutputMode) {
+  emit('update:outputs', [
+    ...props.outputs,
+    {
+      id: newId(),
+      mode,
+      address: '',
+      opReturnEncoding: 'utf8',
+      opReturnValue: '',
+      scriptPubKey: mode === 'op_return' ? '6a' : '',
+      amount: mode === 'op_return' ? '0' : '',
+      isChange: false,
+    },
+  ])
+}
+
+function removeOutput(id: string) {
+  emit(
+    'update:outputs',
+    props.outputs.filter((o) => o.id !== id),
+  )
+}
+
+function patchOutput(id: string, patch: Partial<UiOutput>) {
+  emit(
+    'update:outputs',
+    props.outputs.map((o) => (o.id === id ? { ...o, ...patch } : o)),
+  )
+}
+
+function setMode(o: UiOutput, mode: OutputMode) {
+  const patch: Partial<UiOutput> = { mode }
+  if (mode === 'op_return') {
+    patch.isChange = false
+    patch.amount = '0'
+    try {
+      const r =
+        o.opReturnEncoding === 'utf8'
+          ? buildOpReturnUtf8(o.opReturnValue)
+          : buildOpReturnHex(o.opReturnValue)
+      patch.scriptPubKey = r.scriptPubKey
+    } catch {
+      patch.scriptPubKey = '6a'
+    }
+  } else if (mode === 'address' && o.address.trim()) {
+    try {
+      const r = addressToScript(o.address, props.network)
+      patch.scriptPubKey = r.scriptPubKey
+    } catch {
+      patch.scriptPubKey = ''
+    }
+  }
+  patchOutput(o.id, patch)
+}
+
+function onAddressChange(o: UiOutput, addr: string) {
+  let scriptPubKey = ''
+  if (addr.trim()) {
+    try {
+      scriptPubKey = addressToScript(addr, props.network).scriptPubKey
+    } catch {
+      scriptPubKey = ''
+    }
+  }
+  patchOutput(o.id, { address: addr, scriptPubKey })
+}
+
+function onOpReturnChange(o: UiOutput, encoding: OpReturnEncoding, value: string) {
+  let scriptPubKey = ''
+  try {
+    const r = encoding === 'utf8' ? buildOpReturnUtf8(value) : buildOpReturnHex(value)
+    scriptPubKey = r.scriptPubKey
+  } catch {
+    scriptPubKey = ''
+  }
+  patchOutput(o.id, { opReturnEncoding: encoding, opReturnValue: value, scriptPubKey })
+}
+
+function toggleChange(id: string) {
+  emit(
+    'update:outputs',
+    props.outputs.map((o) => {
+      if (o.id === id) {
+        return { ...o, isChange: !o.isChange }
+      }
+      return { ...o, isChange: false }
+    }),
+  )
+}
+
+function validateOutput(o: UiOutput): {
+  kindName?: string
+  dustLimit?: number
+  asm?: string
+  address?: string | null
+  opReturnLen?: number
+  exceeds80?: boolean
+  resolvedSpk?: string
+  error?: string
+} {
+  if (o.mode === 'address') {
+    if (!o.address.trim()) return { error: '请输入收款地址' }
+    try {
+      const r = addressToScript(o.address, props.network)
+      return {
+        kindName: r.kindName,
+        dustLimit: r.dustLimit,
+        address: r.address,
+        resolvedSpk: r.scriptPubKey,
+      }
+    } catch (e: unknown) {
+      return { error: String(e) }
+    }
+  }
+  if (o.mode === 'op_return') {
+    try {
+      const r =
+        o.opReturnEncoding === 'utf8'
+          ? buildOpReturnUtf8(o.opReturnValue)
+          : buildOpReturnHex(o.opReturnValue)
+      return {
+        kindName: 'OP_RETURN',
+        dustLimit: 0,
+        asm: r.asm,
+        opReturnLen: r.dataLen,
+        exceeds80: r.exceedsStandard80,
+        resolvedSpk: r.scriptPubKey,
+      }
+    } catch (e: unknown) {
+      return { error: String(e) }
+    }
+  }
+  if (!o.scriptPubKey.trim()) return { error: '请输入 scriptPubKey hex' }
+  try {
+    const r = inspectScriptHex(o.scriptPubKey, props.network)
+    return {
+      kindName: r.kindName,
+      dustLimit: r.dustLimit,
+      asm: r.asm,
+      address: r.address,
+      resolvedSpk: o.scriptPubKey.replace(/\s+/g, ''),
+    }
+  } catch (e: unknown) {
+    return { error: String(e) }
+  }
+}
+
+function displayAmount(o: UiOutput): number | null {
+  if (o.isChange) return props.computedChangeSat
+  return parseUInt(o.amount)
+}
+</script>
+
+<template>
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">
+        Outputs 输出
+        <span class="badge">{{ outputs.length }}</span>
+      </h2>
+      <div class="row">
+        <button class="btn btn-sm btn-primary" @click="addOutput('address')">+ 收款地址</button>
+        <button class="btn btn-sm" @click="addOutput('op_return')">+ OP_RETURN</button>
+        <button class="btn btn-sm" @click="addOutput('script')">+ 原始脚本</button>
+      </div>
+    </div>
+
+    <div class="card-body">
+      <div v-if="outputs.length === 0" class="muted" style="text-align: center; padding: 16px 8px">
+        暂无输出
+      </div>
+
+      <div v-for="(out, idx) in outputs" :key="out.id" class="item-card">
+        <template v-for="meta in [validateOutput(out)]" :key="out.id">
+          <div class="item-head">
+            <div class="row">
+              <strong>Output #{{ idx }}</strong>
+              <div class="segmented">
+                <button :class="{ active: out.mode === 'address' }" @click="setMode(out, 'address')">
+                  地址
+                </button>
+                <button
+                  :class="{ active: out.mode === 'op_return' }"
+                  @click="setMode(out, 'op_return')"
+                >
+                  OP_RETURN
+                </button>
+                <button :class="{ active: out.mode === 'script' }" @click="setMode(out, 'script')">
+                  原始脚本
+                </button>
+              </div>
+              <span v-if="meta.kindName" class="badge badge-blue">{{ meta.kindName }}</span>
+              <span v-if="out.isChange" class="badge badge-green">找零</span>
+            </div>
+
+            <div class="row">
+              <IconBtn
+                v-if="meta.resolvedSpk"
+                title="查看 scriptPubKey 脚本"
+                @click="
+                  emit('inspect', {
+                    title: `Output #${idx} scriptPubKey`,
+                    hex: meta.resolvedSpk!,
+                  })
+                "
+              />
+              <button
+                v-if="out.mode !== 'op_return'"
+                class="btn btn-sm"
+                :class="out.isChange ? 'btn-success' : ''"
+                @click="toggleChange(out.id)"
+              >
+                {{ out.isChange ? '✓ 找零' : '设为找零' }}
+              </button>
+              <button class="btn btn-sm btn-danger" @click="removeOutput(out.id)">删除</button>
+            </div>
+          </div>
+
+          <!-- Address Mode -->
+          <div v-if="out.mode === 'address'" class="field">
+            <label class="field-label">收款地址（{{ network }}）</label>
+            <input
+              class="input mono"
+              :value="out.address"
+              @input="onAddressChange(out, ($event.target as HTMLInputElement).value)"
+            />
+          </div>
+
+          <!-- OP_RETURN Mode -->
+          <template v-else-if="out.mode === 'op_return'">
+            <div class="field">
+              <label class="field-label">
+                <span>OP_RETURN 载荷</span>
+                <div class="segmented">
+                  <button
+                    :class="{ active: out.opReturnEncoding === 'utf8' }"
+                    @click="onOpReturnChange(out, 'utf8', out.opReturnValue)"
+                  >
+                    UTF-8
+                  </button>
+                  <button
+                    :class="{ active: out.opReturnEncoding === 'hex' }"
+                    @click="onOpReturnChange(out, 'hex', out.opReturnValue)"
+                  >
+                    Hex
+                  </button>
+                </div>
+              </label>
+              <input
+                class="input"
+                :class="{ mono: out.opReturnEncoding === 'hex' }"
+                :value="out.opReturnValue"
+                @input="onOpReturnChange(out, out.opReturnEncoding, ($event.target as HTMLInputElement).value)"
+              />
+              <div class="row" style="justify-content: space-between">
+                <span class="muted">
+                  {{ meta.opReturnLen ?? 0 }} B
+                  <span v-if="meta.exceeds80" style="color: var(--warning); font-weight: 600">
+                    （超过 80 B 标准限制）
+                  </span>
+                </span>
+                <span v-if="meta.resolvedSpk" class="muted mono" style="font-size: 12.5px">
+                  {{ meta.resolvedSpk }}
+                </span>
+              </div>
+            </div>
+          </template>
+
+          <!-- Raw ScriptPubKey Mode -->
+          <div v-else class="field">
+            <label class="field-label">
+              <span class="label-inline">
+                <span>原始 scriptPubKey (hex)</span>
+                <IconBtn
+                  v-if="meta.resolvedSpk"
+                  title="查看 scriptPubKey 脚本"
+                  @click="
+                    emit('inspect', {
+                      title: `Output #${idx} scriptPubKey`,
+                      hex: meta.resolvedSpk!,
+                    })
+                  "
+                />
+              </span>
+            </label>
+            <input
+              class="input mono"
+              :value="out.scriptPubKey"
+              @input="patchOutput(out.id, { scriptPubKey: ($event.target as HTMLInputElement).value })"
+            />
+            <div v-if="meta.asm" class="muted mono" style="font-size: 12.5px">ASM: {{ meta.asm }}</div>
+            <div v-if="meta.address" class="addr-out mono">
+              地址：{{ meta.address }}
+            </div>
+          </div>
+
+          <div v-if="meta.error" class="alert alert-danger">{{ meta.error }}</div>
+
+          <!-- Amount row -->
+          <div class="field">
+            <label class="field-label">
+              <span>金额 (sat)</span>
+              <span v-if="displayAmount(out) !== null" class="muted">
+                {{ formatBtc(displayAmount(out)!) }}
+              </span>
+            </label>
+            <input
+              v-if="!out.isChange"
+              class="input mono"
+              inputmode="numeric"
+              :value="out.amount"
+              @input="patchOutput(out.id, { amount: ($event.target as HTMLInputElement).value })"
+            />
+            <input
+              v-else
+              class="input mono"
+              readonly
+              style="background: #f0fdf4; border-color: #86efac"
+              :value="computedChangeSat !== null ? String(computedChangeSat) : ''"
+            />
+            <div v-if="out.isChange && changeError" class="alert alert-danger">{{ changeError }}</div>
+            <div
+              v-else-if="
+                meta.dustLimit !== undefined &&
+                meta.dustLimit > 0 &&
+                displayAmount(out) !== null &&
+                displayAmount(out)! < meta.dustLimit
+              "
+              class="alert alert-warning"
+            >
+              Dust 警告：{{ displayAmount(out) }} sat 低于 {{ meta.kindName }} 最小粉尘阈值（{{ meta.dustLimit }} sat）
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+  </section>
+</template>

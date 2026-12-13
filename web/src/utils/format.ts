@@ -1,0 +1,88 @@
+let counter = 0
+
+export function newId(): string {
+  counter += 1
+  return `id_${Date.now().toString(36)}_${counter}`
+}
+
+export function formatBtc(sats: number): string {
+  const neg = sats < 0
+  const abs = Math.abs(Math.trunc(sats))
+  const whole = Math.floor(abs / 100_000_000)
+  const frac = (abs % 100_000_000).toString().padStart(8, '0')
+  return `${neg ? '-' : ''}${whole}.${frac} BTC`
+}
+
+export function formatSats(sats: number): string {
+  return `${Math.trunc(sats).toLocaleString('en-US')} sat`
+}
+
+export function parseUInt(val: string): number | null {
+  const s = val.trim()
+  if (!/^\d+$/.test(s)) return null
+  const n = Number(s)
+  if (!Number.isSafeInteger(n) || n < 0) return null
+  return n
+}
+
+export function shortHex(s: string, head = 10, tail = 8): string {
+  const t = s.trim()
+  if (t.length <= head + tail + 3) return t
+  return `${t.slice(0, head)}…${t.slice(-tail)}`
+}
+
+export interface ParsedOutpoint {
+  txid: string
+  vout: number
+}
+
+export function parseOutpointLines(text: string): ParsedOutpoint[] {
+  const out: ParsedOutpoint[] = []
+  const lines = text.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line || line.startsWith('#')) continue
+    const idx = line.lastIndexOf(':')
+    if (idx <= 0) {
+      throw new Error(`第 ${i + 1} 行格式错误（需要 txid:vout）：${line}`)
+    }
+    const txid = line.slice(0, idx).trim().toLowerCase()
+    const voutStr = line.slice(idx + 1).trim()
+    if (!/^[0-9a-f]{64}$/.test(txid)) {
+      throw new Error(`第 ${i + 1} 行 txid 无效（需 64 位十六进制）：${txid}`)
+    }
+    const vout = parseUInt(voutStr)
+    if (vout === null || vout > 0xffffffff) {
+      throw new Error(`第 ${i + 1} 行 vout 无效：${voutStr}`)
+    }
+    out.push({ txid, vout })
+  }
+  return out
+}
+
+export async function copyToClipboard(text: string): Promise<void> {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text)
+    return
+  }
+  const ta = document.createElement('textarea')
+  ta.value = text
+  ta.style.position = 'fixed'
+  ta.style.left = '-9999px'
+  document.body.appendChild(ta)
+  ta.select()
+  document.execCommand('copy')
+  document.body.removeChild(ta)
+}
+
+export function downloadTextFile(filename: string, content: string, mime = 'application/json') {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}

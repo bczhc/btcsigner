@@ -269,7 +269,7 @@ impl App {
                     }
                     Err(e) => {
                         self.ui = Ui::Done;
-                        draw(display, &["bad tx", e.0, "OK=back"]).await;
+                        draw(display, &["bad tx", e.as_str(), "OK=back"]).await;
                     }
                 },
                 Verify::Errors { bad, missing } => {
@@ -291,7 +291,7 @@ impl App {
                 }
                 Err(e) => {
                     self.ui = Ui::Done;
-                    draw(display, &["sign failed", e.0, "OK=back"]).await;
+                    draw(display, &["sign failed", e.as_str(), "OK=back"]).await;
                 }
             },
             Ui::Signed => {
@@ -836,7 +836,7 @@ impl App {
         let mut label = String::<16>::new();
         write!(&mut label, "{}/{}", self.qr_index + 1, self.qr_total).unwrap();
         if let Err(e) = qr::draw(display, payload.as_str(), label.as_str()).await {
-            draw(display, &["qr failed", e.0, "", "OK=done"]).await;
+            draw(display, &["qr failed", e.as_str(), "", "OK=done"]).await;
         }
     }
 
@@ -898,7 +898,7 @@ impl App {
         )
         .await
         {
-            draw(display, &["qr failed", e.0, "", "BACK=back"]).await;
+            draw(display, &["qr failed", e.as_str(), "", "BACK=back"]).await;
         }
     }
 

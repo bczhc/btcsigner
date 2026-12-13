@@ -1,0 +1,270 @@
+export type NetworkId = 'mainnet' | 'testnet4'
+
+export type InputMode = 'sign' | 'passthrough'
+export type OutputMode = 'address' | 'op_return' | 'script'
+export type OpReturnEncoding = 'utf8' | 'hex'
+
+export type ScriptKind =
+  | 'P2WPKH'
+  | 'P2PKH'
+  | 'P2SH'
+  | 'P2WSH'
+  | 'P2TR'
+  | 'P2A'
+  | 'OPRETURN'
+  | 'UNKNOWN'
+
+export interface TxInJson {
+  outpointTxId: string
+  outpointIndex: number
+  sequence: number
+  scriptSig: string
+  witness: string[]
+  prevScriptPubKey?: string
+  prevAmount?: number
+}
+
+export interface TxOutJson {
+  amount: number
+  scriptPubKey: string
+}
+
+export interface TxJson {
+  version: number
+  lockTime: number
+  in: TxInJson[]
+  out: TxOutJson[]
+}
+
+export interface UiInput {
+  id: string
+  mode: InputMode
+  outpointTxId: string
+  outpointIndex: string
+  sequence: string
+  prevScriptPubKey: string
+  prevAmount: string
+  scriptSig: string
+  witness: string[]
+  showAdvanced: boolean
+  fetching?: boolean
+  fetchError?: string
+}
+
+export interface UiOutput {
+  id: string
+  mode: OutputMode
+  address: string
+  opReturnEncoding: OpReturnEncoding
+  opReturnValue: string
+  scriptPubKey: string
+  amount: string
+  isChange: boolean
+}
+
+export interface AddressScriptResult {
+  scriptPubKey: string
+  kind: ScriptKind
+  kindName: string
+  dustLimit: number
+  address: string
+}
+
+export interface ScriptInspectResult {
+  kind: ScriptKind
+  kindName: string
+  address: string | null
+  asm: string
+  opReturnHex: string | null
+  opReturnUtf8: string | null
+  utf8Preview: string | null
+  byteLen: number
+  dustLimit: number
+}
+
+export interface OpReturnResult {
+  scriptPubKey: string
+  dataLen: number
+  asm: string
+  exceedsStandard80: boolean
+}
+
+export interface PrevoutResult {
+  txid: string
+  vout: number
+  amount: number
+  scriptPubKey: string
+  kind: ScriptKind
+  kindName: string
+  address: string | null
+}
+
+export interface TxEstimate {
+  baseSize: number
+  witnessSize: number
+  totalSize: number
+  weight: number
+  vsize: number
+  isSegwit: boolean
+  hasUnknownInputWeight: boolean
+  totalIn: number
+  totalOut: number
+  allInputsHaveAmount: boolean
+  fee: number | null
+  outputExceedsInput: boolean
+  feeRateSatVb: number | null
+  inputWeights: number[]
+}
+
+export interface InputOverview {
+  index: number
+  outpoint: string
+  passthrough: boolean
+  kind: ScriptKind | null
+  kindName: string | null
+  address: string | null
+  amount: number | null
+  scriptPubKey: string | null
+  weight: number
+}
+
+export interface OutputCheck {
+  index: number
+  amount: number
+  scriptPubKey: string
+  kind: ScriptKind
+  kindName: string
+  address: string | null
+  dustLimit: number
+  isDust: boolean
+  opReturnDataLen: number | null
+  opReturnUtf8: string | null
+  opReturnHex: string | null
+}
+
+export interface EstimateReport {
+  estimate: TxEstimate
+  inputs: InputOverview[]
+  outputs: OutputCheck[]
+  canonicalMinified: string
+  canonicalPretty: string
+  byteLen: number
+  sha256: string
+  irChunkCount: number
+}
+
+export interface KeyLineStatus {
+  lineIndex: number
+  keyIndex: number | null
+  valid: boolean
+  compressed: boolean | null
+  p2wpkh: string | null
+  p2pkh: string | null
+  error: string | null
+}
+
+export type InputMatchStatus =
+  | { state: 'signable'; inputType: 'P2WPKH' | 'P2PKH'; keyIndex: number; address: string }
+  | { state: 'missingKey'; inputType: 'P2WPKH' | 'P2PKH'; address: string | null }
+  | { state: 'satisfied' }
+  | { state: 'unsupported'; scriptKind: ScriptKind; address: string | null }
+  | { state: 'invalidScript'; error: string }
+
+export interface InputInspection {
+  index: number
+  prevout: string
+  amount: number | null
+  status: InputMatchStatus
+}
+
+export interface DryRunSummary {
+  signable: number
+  missingKey: number
+  satisfied: number
+  unsupported: number
+  invalidScript: number
+}
+
+export interface DryRunReport {
+  keys: KeyLineStatus[]
+  inputs: InputInspection[]
+  summary: DryRunSummary
+}
+
+export interface DecodedInput {
+  index: number
+  txid: string
+  vout: number
+  sequence: number
+  rbf: boolean
+  scriptSig: string
+  scriptSigAsm: string
+  witness: string[]
+  hasSignatureData: boolean
+}
+
+export interface DecodedOutput {
+  index: number
+  amount: number
+  scriptPubKey: string
+  scriptKind: ScriptKind
+  scriptKindName: string
+  address: string | null
+  asm: string
+  opReturnHex: string | null
+  opReturnUtf8: string | null
+}
+
+export interface DecodedTx {
+  txid: string
+  wtxid: string
+  version: number
+  lockTime: number
+  size: number
+  baseSize: number
+  witnessSize: number
+  weight: number
+  vsize: number
+  isSegwit: boolean
+  totalOut: number
+  inputs: DecodedInput[]
+  outputs: DecodedOutput[]
+}
+
+export interface DecodedWithJson {
+  decoded: DecodedTx
+  txJson: TxJson
+}
+
+export interface SignResultItem {
+  index: number
+  keyIndex: number
+  inputType: 'P2WPKH' | 'P2PKH'
+  address: string
+  amount: number | null
+}
+
+export interface SignOutcome {
+  signed: SignResultItem[]
+  kept: number[]
+  unrecognized: number[]
+}
+
+export interface HotSignResult {
+  signedHex: string
+  txid: string
+  wtxid: string
+  outcome: SignOutcome
+  decoded: DecodedTx
+}
+
+export interface EsploraUtxo {
+  txid: string
+  vout: number
+  value: number
+  status: {
+    confirmed: boolean
+    block_height?: number
+    block_time?: number
+  }
+}
