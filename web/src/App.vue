@@ -25,6 +25,7 @@ import {
 import {
   copyToClipboard,
   downloadTextFile,
+  evalSatExpression,
   formatSats,
   newId,
   parseUInt,
@@ -218,7 +219,10 @@ const built = computed<BuiltState>(() => {
       blockingErrors.push(`Input #${i}: sequence 无效`)
     }
 
-    const prevAmt = inp.prevAmount.trim() === '' ? undefined : parseUInt(inp.prevAmount)
+    const prevAmt =
+      inp.prevAmount.trim() === ''
+        ? undefined
+        : (parseUInt(inp.prevAmount) ?? evalSatExpression(inp.prevAmount))
     if (inp.prevAmount.trim() !== '' && prevAmt === null) {
       blockingErrors.push(`Input #${i}: prevAmount 必须为非负整数`)
     }
@@ -322,7 +326,7 @@ const built = computed<BuiltState>(() => {
       changeIdx = i
       txOuts.push({ amount: 0, scriptPubKey: spkHex })
     } else {
-      const amt = parseUInt(out.amount)
+      const amt = parseUInt(out.amount) ?? evalSatExpression(out.amount)
       if (amt === null) {
         blockingErrors.push(`Output #${i}: 请填写有效金额 (sat)`)
       } else {
@@ -451,7 +455,7 @@ function applyFeeToOutput(outputId: string) {
   }
   const otherOutSum = outputs.value.reduce((acc, o) => {
     if (o.id === outputId) return acc
-    const v = parseUInt(o.amount) ?? 0
+    const v = (parseUInt(o.amount) ?? evalSatExpression(o.amount)) ?? 0
     return acc + v
   }, 0)
   const neededFee = Math.ceil(rep.estimate.vsize * rate)
@@ -653,7 +657,7 @@ function resetTx() {
           <span v-else-if="apiStatus === 'error'" class="badge badge-amber" :title="apiStatusText">
             API 离线
           </span>
-          <button class="btn btn-sm" @click="showImportModal = true">导入 JSON / Hex</button>
+          <button class="btn btn-sm" @click="showImportModal = true">导入</button>
           <button class="btn btn-sm" @click="resetTx">新建</button>
         </div>
       </div>
@@ -793,6 +797,7 @@ function resetTx() {
     <ImportModal
       :open="showImportModal"
       :network="network"
+      :api-base-url="apiBaseUrl"
       @close="showImportModal = false"
       @import-json="onImportJson"
       @import-signed-hex-for-verify="onImportSignedHexForVerify"

@@ -45,9 +45,27 @@ export async function verifyApiNetwork(
   }
 }
 
+export interface EsploraTxInfo {
+  txid: string
+  vin: Array<{
+    txid?: string
+    vout?: number
+    prevout?: {
+      scriptpubkey?: string
+      value?: number
+    } | null
+  }>
+}
+
 export async function fetchTxHex(baseUrl: string, txid: string): Promise<string> {
   const base = normalizeBaseUrl(baseUrl)
   return fetchText(`${base}/tx/${txid.trim()}/hex`)
+}
+
+export async function fetchTxInfo(baseUrl: string, txid: string): Promise<EsploraTxInfo> {
+  const base = normalizeBaseUrl(baseUrl)
+  const text = await fetchText(`${base}/tx/${txid.trim()}`)
+  return JSON.parse(text) as EsploraTxInfo
 }
 
 export async function fetchAddressUtxos(baseUrl: string, address: string): Promise<EsploraUtxo[]> {

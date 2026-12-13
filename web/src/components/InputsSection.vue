@@ -3,7 +3,16 @@ import { ref } from 'vue'
 import type { EsploraUtxo, NetworkId, ScriptInspectResult, UiInput } from '../types'
 import { addressToScript, extractPrevoutFromTxHex, inspectScriptHex } from '../wasmClient'
 import { fetchAddressUtxos, fetchTxHex } from '../mempoolApi'
-import { formatBtc, formatSats, newId, parseOutpointLines, parseUInt, shortHex } from '../utils/format'
+import {
+  evalSatExpression,
+  formatBtc,
+  formatSats,
+  isArithmeticExpr,
+  newId,
+  parseOutpointLines,
+  parseUInt,
+  shortHex,
+} from '../utils/format'
 import IconBtn from './IconBtn.vue'
 
 const props = defineProps<{
@@ -310,6 +319,14 @@ function appendSelectedAddressUtxos() {
   showAddrModal.value = false
 }
 
+function commitPrevAmountExpr(inp: UiInput) {
+  if (!isArithmeticExpr(inp.prevAmount)) return
+  const evaluated = evalSatExpression(inp.prevAmount)
+  if (evaluated !== null) {
+    updateField(inp.id, 'prevAmount', String(evaluated))
+  }
+}
+
 function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; err: string } {
   const trimmed = spkHex.trim()
   if (!trimmed) return { info: null, err: '' }
@@ -418,15 +435,19 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           <div class="field">
             <label class="field-label">
               <span>PrevAmount (sat){{ inp.mode === 'passthrough' ? '（仅计费参考）' : '' }}</span>
-              <span v-if="parseUInt(inp.prevAmount) !== null" class="muted">
-                {{ formatBtc(parseUInt(inp.prevAmount)!) }}
+              <span v-if="(parseUInt(inp.prevAmount) ?? evalSatExpression(inp.prevAmount)) !== null" class="muted">
+                <template v-if="isArithmeticExpr(inp.prevAmount)">
+                  = {{ evalSatExpression(inp.prevAmount) }} sat ·
+                </template>
+                {{ formatBtc((parseUInt(inp.prevAmount) ?? evalSatExpression(inp.prevAmount))!) }}
               </span>
             </label>
             <input
               class="input mono"
-              inputmode="numeric"
               :value="inp.prevAmount"
               @input="updateField(inp.id, 'prevAmount', ($event.target as HTMLInputElement).value)"
+              @blur="commitPrevAmountExpr(inp)"
+              @keydown.enter="commitPrevAmountExpr(inp)"
             />
           </div>
 

@@ -6,7 +6,7 @@ import {
   buildOpReturnUtf8,
   inspectScriptHex,
 } from '../wasmClient'
-import { formatBtc, newId, parseUInt } from '../utils/format'
+import { evalSatExpression, formatBtc, isArithmeticExpr, newId, parseUInt } from '../utils/format'
 import IconBtn from './IconBtn.vue'
 
 const props = defineProps<{
@@ -170,7 +170,16 @@ function validateOutput(o: UiOutput): {
 
 function displayAmount(o: UiOutput): number | null {
   if (o.isChange) return props.computedChangeSat
-  return parseUInt(o.amount)
+  return parseUInt(o.amount) ?? evalSatExpression(o.amount)
+}
+
+function commitAmountExpr(o: UiOutput) {
+  if (o.isChange) return
+  if (!isArithmeticExpr(o.amount)) return
+  const evaluated = evalSatExpression(o.amount)
+  if (evaluated !== null) {
+    patchOutput(o.id, { amount: String(evaluated) })
+  }
 }
 </script>
 
@@ -324,15 +333,19 @@ function displayAmount(o: UiOutput): number | null {
             <label class="field-label">
               <span>金额 (sat)</span>
               <span v-if="displayAmount(out) !== null" class="muted">
+                <template v-if="!out.isChange && isArithmeticExpr(out.amount)">
+                  = {{ displayAmount(out) }} sat ·
+                </template>
                 {{ formatBtc(displayAmount(out)!) }}
               </span>
             </label>
             <input
               v-if="!out.isChange"
               class="input mono"
-              inputmode="numeric"
               :value="out.amount"
               @input="patchOutput(out.id, { amount: ($event.target as HTMLInputElement).value })"
+              @blur="commitAmountExpr(out)"
+              @keydown.enter="commitAmountExpr(out)"
             />
             <input
               v-else

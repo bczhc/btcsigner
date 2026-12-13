@@ -25,6 +25,101 @@ export function parseUInt(val: string): number | null {
   return n
 }
 
+/**
+ * Safely evaluate a simple arithmetic expression (+ - * / parentheses) into a non-negative
+ * integer satoshi value. Returns null if the expression is invalid or evaluates < 0.
+ * Examples: "1290084-1000" -> 1289084, "100000 - 141*2" -> 99718, "50000/2" -> 25000.
+ */
+export function evalSatExpression(raw: string): number | null {
+  const src = raw.replace(/[\s,_]+/g, '')
+  if (!src) return null
+  // Only allow digits, decimal point, + - * / and parentheses
+  if (!/^[0-9.+\-*/()]+$/.test(src)) return null
+
+  let pos = 0
+
+  function parseExpr(): number | null {
+    let left = parseTerm()
+    if (left === null) return null
+    while (pos < src.length && (src[pos] === '+' || src[pos] === '-')) {
+      const op = src[pos++]
+      const right = parseTerm()
+      if (right === null) return null
+      left = op === '+' ? left + right : left - right
+    }
+    return left
+  }
+
+  function parseTerm(): number | null {
+    let left = parseUnary()
+    if (left === null) return null
+    while (pos < src.length && (src[pos] === '*' || src[pos] === '/')) {
+      const op = src[pos++]
+      const right = parseUnary()
+      if (right === null) return null
+      if (op === '/') {
+        if (right === 0) return null
+        left = left / right
+      } else {
+        left = left * right
+      }
+    }
+    return left
+  }
+
+  function parseUnary(): number | null {
+    if (src[pos] === '+') {
+      pos++
+      return parseUnary()
+    }
+    if (src[pos] === '-') {
+      pos++
+      const v = parseUnary()
+      return v === null ? null : -v
+    }
+    return parsePrimary()
+  }
+
+  function parsePrimary(): number | null {
+    if (src[pos] === '(') {
+      pos++
+      const v = parseExpr()
+      if (v === null || src[pos] !== ')') return null
+      pos++
+      return v
+    }
+    const start = pos
+    let hasDot = false
+    let hasDigit = false
+    while (pos < src.length) {
+      const ch = src[pos]
+      if (ch >= '0' && ch <= '9') {
+        hasDigit = true
+        pos++
+      } else if (ch === '.' && !hasDot) {
+        hasDot = true
+        pos++
+      } else {
+        break
+      }
+    }
+    if (!hasDigit) return null
+    const n = Number(src.slice(start, pos))
+    return Number.isFinite(n) ? n : null
+  }
+
+  const result = parseExpr()
+  if (result === null || pos !== src.length || !Number.isFinite(result)) return null
+  const rounded = Math.round(result)
+  if (!Number.isSafeInteger(rounded) || rounded < 0) return null
+  return rounded
+}
+
+export function isArithmeticExpr(val: string): boolean {
+  const s = val.trim()
+  return s.length > 0 && !/^\d+$/.test(s) && /[+\-*/()]/.test(s)
+}
+
 export function shortHex(s: string, head = 10, tail = 8): string {
   const t = s.trim()
   if (t.length <= head + tail + 3) return t
