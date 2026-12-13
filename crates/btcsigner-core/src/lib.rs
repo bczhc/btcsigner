@@ -117,6 +117,14 @@ mod tests {
     }
 
     #[test]
+    fn p2pk_classified() {
+        let key = test_key(Network::Bitcoin);
+        let compressed_p2pk = bitcoin::ScriptBuf::new_p2pk(&key.public);
+        assert_eq!(crate::script::classify_script(compressed_p2pk.as_script()), ScriptKind::P2pk);
+        assert_eq!(dust_limit_sat(compressed_p2pk.as_script()), 576);
+    }
+
+    #[test]
     fn op_return_roundtrip() {
         let msg = b"hello btcsigner";
         let spk = build_op_return(msg);

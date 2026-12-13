@@ -7,6 +7,7 @@ export type OpReturnEncoding = 'utf8' | 'hex'
 export type ScriptKind =
   | 'P2WPKH'
   | 'P2PKH'
+  | 'P2PK'
   | 'P2SH'
   | 'P2WSH'
   | 'P2TR'

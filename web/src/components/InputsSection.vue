@@ -334,29 +334,12 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           <span>RBF</span>
         </label>
         <button class="btn btn-sm btn-primary" @click="showAddrModal = true">按地址查 UTXO</button>
-        <button class="btn btn-sm" @click="showBatchBox = !showBatchBox">批量追加 txid:vout</button>
+        <button class="btn btn-sm" @click="showBatchBox = true">批量追加 txid:vout</button>
         <button class="btn btn-sm" @click="addManualInput('sign')">+ 手动输入</button>
       </div>
     </div>
 
     <div class="card-body">
-      <!-- Batch txid:vout box (always appends) -->
-      <div v-if="showBatchBox" class="item-card" style="background: #ffffff">
-        <div class="field">
-          <label class="field-label">
-            <span>每行一条 <code>txid:vout</code>（支持 <code>#</code> 注释，追加到现有输入末尾）</span>
-          </label>
-          <textarea v-model="batchText" class="textarea mono" rows="4" />
-        </div>
-        <div v-if="batchError" class="alert alert-danger">{{ batchError }}</div>
-        <div class="row" style="justify-content: flex-end">
-          <button class="btn btn-sm" @click="showBatchBox = false">取消</button>
-          <button class="btn btn-sm btn-primary" :disabled="batchLoading" @click="runBatchAppend">
-            {{ batchLoading ? '拉取中...' : '拉取并追加' }}
-          </button>
-        </div>
-      </div>
-
       <div v-if="inputs.length === 0" class="muted" style="text-align: center; padding: 16px 8px">
         暂无输入
       </div>
@@ -574,6 +557,31 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               @input="emit('update:lockTime', ($event.target as HTMLInputElement).value)"
             />
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Batch txid:vout Modal -->
+    <div v-if="showBatchBox" class="modal-backdrop" @click.self="showBatchBox = false">
+      <div class="modal-card">
+        <div class="card-header">
+          <h3 class="card-title">批量追加 txid:vout（{{ network }}）</h3>
+          <button class="btn btn-sm" @click="showBatchBox = false">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label class="field-label">
+              <span>每行一条 <code>txid:vout</code>（支持 <code>#</code> 注释，追加到现有输入末尾）</span>
+            </label>
+            <textarea v-model="batchText" class="textarea mono" rows="6" />
+          </div>
+          <div v-if="batchError" class="alert alert-danger">{{ batchError }}</div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showBatchBox = false">取消</button>
+          <button class="btn btn-primary" :disabled="batchLoading" @click="runBatchAppend">
+            {{ batchLoading ? '拉取中...' : '拉取并追加' }}
+          </button>
         </div>
       </div>
     </div>

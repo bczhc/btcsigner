@@ -24,6 +24,7 @@ pub fn dust_limit_sat(script: &Script) -> u64 {
         ScriptKind::P2wpkh => 294,
         ScriptKind::P2wsh | ScriptKind::P2tr => 330,
         ScriptKind::P2sh => 540,
+        ScriptKind::P2pk => (8 + varint_len(script.len()) + script.len() as u64 + 148) * 3,
         ScriptKind::P2pkh | ScriptKind::Unknown => 546,
     }
 }

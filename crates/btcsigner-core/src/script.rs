@@ -20,6 +20,7 @@ pub const P2A_SCRIPT_BYTES: [u8; 4] = [0x51, 0x02, 0x4e, 0x73];
 pub enum ScriptKind {
     P2wpkh,
     P2pkh,
+    P2pk,
     P2sh,
     P2wsh,
     P2tr,
@@ -33,6 +34,7 @@ impl ScriptKind {
         match self {
             ScriptKind::P2wpkh => "P2WPKH",
             ScriptKind::P2pkh => "P2PKH",
+            ScriptKind::P2pk => "P2PK",
             ScriptKind::P2sh => "P2SH",
             ScriptKind::P2wsh => "P2WSH",
             ScriptKind::P2tr => "P2TR",
@@ -160,6 +162,8 @@ pub fn classify_script(script: &Script) -> ScriptKind {
         ScriptKind::P2wpkh
     } else if script.is_p2pkh() {
         ScriptKind::P2pkh
+    } else if script.is_p2pk() {
+        ScriptKind::P2pk
     } else if script.is_p2sh() {
         ScriptKind::P2sh
     } else if script.is_p2wsh() {
