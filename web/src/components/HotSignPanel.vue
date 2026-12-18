@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type {
   DryRunReport,
+  KeyLineStatus,
   LoadedPubkeyOption,
   NetworkId,
   PartialSignResult,
@@ -18,6 +19,7 @@ import {
   SIGHASH_OPTIONS,
   SIGHASH_OPTIONS_P2TR,
 } from '../utils/format'
+import IconBtn from './IconBtn.vue'
 
 const props = defineProps<{
   txJson: TxJson | null
@@ -39,13 +41,22 @@ const allowPartial = ref(false)
 const signError = ref('')
 const lastOutcomeText = ref('')
 const partialResult = ref<PartialSignResult | null>(null)
+const copiedValue = ref('')
 let outcomeTimer: number | undefined
+let copiedTimer: number | undefined
 
 function clearOutcomeTimer() {
   if (outcomeTimer !== undefined) {
     window.clearTimeout(outcomeTimer)
     outcomeTimer = undefined
   }
+}
+
+const EMPTY_TX_JSON: TxJson = {
+  version: 2,
+  lockTime: 0,
+  in: [],
+  out: [],
 }
 
 const wifLines = computed(() => wifsText.value.split(/\r?\n/))
@@ -61,11 +72,22 @@ const dryRun = computed<{ report: DryRunReport | null; error: string }>(() => {
   }
 })
 
+// Always parse WIFs immediately as the user types, even before a valid transaction exists.
+const parsedKeys = computed<KeyLineStatus[]>(() => {
+  if (dryRun.value.report) return dryRun.value.report.keys
+  if (!hasAnyWif.value) return []
+  try {
+    return inspectWifsAndTx(EMPTY_TX_JSON, wifLines.value, props.network).keys
+  } catch {
+    return []
+  }
+})
+
 watch(
-  () => dryRun.value.report?.keys,
+  parsedKeys,
   (keys) => {
     const opts: LoadedPubkeyOption[] = []
-    for (const k of keys ?? []) {
+    for (const k of keys) {
       if (k.valid && k.keyIndex !== null && k.pubkeyHex && k.compressedPubkeyHex) {
         opts.push({
           keyIndex: k.keyIndex,
@@ -88,11 +110,12 @@ watch([() => props.txJson, wifsText], () => {
 
 onBeforeUnmount(() => {
   clearOutcomeTimer()
+  if (copiedTimer !== undefined) window.clearTimeout(copiedTimer)
   emit('updateKeys', [])
 })
 
 const invalidKeyErrors = computed(() =>
-  (dryRun.value.report?.keys || []).filter((k) => !k.valid),
+  parsedKeys.value.filter((k) => !k.valid),
 )
 
 const canSign = computed(() => {
@@ -134,9 +157,15 @@ function setInputSighash(idx: number, code: number, inputType: string) {
   emit('updateSighash', { index: idx, sighash: code === def ? null : code })
 }
 
-async function copyPubkey(pk: string) {
-  await copyToClipboard(pk)
-  emit('notify', '已复制公钥 hex')
+async function copyField(val: string, label: string) {
+  await copyToClipboard(val)
+  copiedValue.value = val
+  if (copiedTimer !== undefined) window.clearTimeout(copiedTimer)
+  copiedTimer = window.setTimeout(() => {
+    copiedValue.value = ''
+    copiedTimer = undefined
+  }, 1500)
+  emit('notify', `已复制 ${label}`)
 }
 
 function runHotSign() {
@@ -228,35 +257,66 @@ function applyPartialToEditor() {
       />
     </div>
 
-    <!-- Loaded keys status -->
-    <div v-if="dryRun.report && dryRun.report.keys.length > 0" class="mini-list">
-      <div class="field-label">已解析私钥 ({{ dryRun.report.keys.length }})</div>
-      <div v-for="k in dryRun.report.keys" :key="k.lineIndex" class="mini-row">
+    <!-- Loaded keys status (always active whenever WIFs are entered) -->
+    <div v-if="parsedKeys.length > 0" class="mini-list">
+      <div class="field-label">已解析私钥 ({{ parsedKeys.length }})</div>
+      <div v-for="k in parsedKeys" :key="k.lineIndex" class="mini-row">
         <template v-if="k.valid">
           <div class="row" style="justify-content: space-between">
             <strong>Key #{{ k.keyIndex }}</strong>
-            <span class="row" style="gap: 6px">
-              <button
-                v-if="k.pubkeyHex"
-                class="btn btn-sm"
-                @click="copyPubkey(k.pubkeyHex)"
-              >
-                复制公钥
-              </button>
-              <span class="badge badge-green">{{ k.compressed ? '压缩公钥' : '非压缩公钥' }}</span>
+            <span class="badge badge-green">{{ k.compressed ? '压缩公钥' : '非压缩公钥' }}</span>
+          </div>
+          <div
+            v-for="row in [
+              ...(k.pubkeyHex ? [{ label: 'PubKey', display: shortHex(k.pubkeyHex, 12, 10), value: k.pubkeyHex }] : []),
+              ...(k.p2wpkh ? [{ label: 'P2WPKH', display: k.p2wpkh, value: k.p2wpkh }] : []),
+              ...(k.p2tr ? [{ label: 'P2TR', display: k.p2tr, value: k.p2tr }] : []),
+              ...(k.p2pkh ? [{ label: 'P2PKH', display: k.p2pkh, value: k.p2pkh }] : []),
+            ]"
+            :key="row.label"
+            class="row"
+            style="justify-content: space-between; align-items: center; gap: 6px; flex-wrap: nowrap"
+          >
+            <span
+              class="mono"
+              style="font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"
+              :title="row.value"
+            >
+              <span class="muted">{{ row.label }}:</span> {{ row.display }}
             </span>
-          </div>
-          <div v-if="k.pubkeyHex" class="muted mono" style="font-size: 12.5px">
-            PubKey: {{ shortHex(k.pubkeyHex, 14, 12) }}
-          </div>
-          <div v-if="k.p2wpkh" class="mono" style="font-size: 13px">
-            P2WPKH: {{ k.p2wpkh }}
-          </div>
-          <div v-if="k.p2tr" class="mono" style="font-size: 13px">
-            P2TR: {{ k.p2tr }}
-          </div>
-          <div v-if="k.p2pkh" class="muted mono" style="font-size: 13px">
-            P2PKH: {{ k.p2pkh }}
+            <IconBtn
+              :title="copiedValue === row.value ? '已复制' : `复制 ${row.label}`"
+              :style="copiedValue === row.value ? 'color: var(--success)' : ''"
+              @click="copyField(row.value, row.label)"
+            >
+              <svg
+                v-if="copiedValue === row.value"
+                viewBox="0 0 24 24"
+                width="14"
+                height="14"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              <svg
+                v-else
+                viewBox="0 0 24 24"
+                width="14"
+                height="14"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+            </IconBtn>
           </div>
         </template>
         <template v-else>
