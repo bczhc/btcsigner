@@ -1,6 +1,7 @@
 export type NetworkId = 'mainnet' | 'testnet4'
 
-export type InputMode = 'sign' | 'passthrough'
+export type InputMode = 'sign' | 'custom'
+export type ScriptSigEditMode = 'items' | 'raw'
 export type OutputMode = 'address' | 'op_return' | 'script'
 export type OpReturnEncoding = 'utf8' | 'hex'
 
@@ -20,6 +21,7 @@ export interface TxInJson {
   outpointIndex: number
   sequence: number
   scriptSig: string
+  scriptSigItems?: string[]
   witness: string[]
   prevScriptPubKey?: string
   prevAmount?: number
@@ -49,6 +51,8 @@ export interface UiInput {
   /** null => auto default (0x00 for P2TR, 0x01 for P2WPKH/P2PKH) */
   sighash: number | null
   scriptSig: string
+  scriptSigItems: string[]
+  scriptSigMode: ScriptSigEditMode
   witness: string[]
   showAdvanced: boolean
   fetching?: boolean
@@ -135,6 +139,8 @@ export interface InputOverview {
   index: number
   outpoint: string
   passthrough: boolean
+  templateSlots: number
+  nonAllSighashes: number[]
   kind: ScriptKind | null
   kindName: string | null
   address: string | null
@@ -174,17 +180,59 @@ export interface KeyLineStatus {
   keyIndex: number | null
   valid: boolean
   compressed: boolean | null
+  pubkeyHex: string | null
+  compressedPubkeyHex: string | null
   p2wpkh: string | null
   p2tr: string | null
   p2pkh: string | null
   error: string | null
 }
 
-export type SignableInputType = 'P2WPKH' | 'P2PKH' | 'P2TR'
+export interface LoadedPubkeyOption {
+  keyIndex: number
+  pubkeyHex: string
+  compressedPubkeyHex: string
+  compressed: boolean
+}
+
+export type SignableInputType =
+  | 'P2WPKH'
+  | 'P2PKH'
+  | 'P2TR'
+  | 'P2WSH'
+  | 'P2SH'
+  | 'P2SH-P2WSH'
+  | 'P2SH-P2WPKH'
+
+export interface SigSlotInspection {
+  slotIndex: number
+  location: 'witness' | 'scriptSig'
+  pubkey: string
+  sighash: number
+  sighashSymbol: string
+  keyIndex: number | null
+}
 
 export type InputMatchStatus =
-  | { state: 'signable'; inputType: SignableInputType; keyIndex: number; address: string }
-  | { state: 'missingKey'; inputType: SignableInputType; address: string | null }
+  | {
+      state: 'signable'
+      inputType: SignableInputType
+      keyIndex: number
+      address: string
+      slots?: SigSlotInspection[]
+    }
+  | {
+      state: 'partialKey'
+      inputType: SignableInputType
+      address: string | null
+      slots: SigSlotInspection[]
+    }
+  | {
+      state: 'missingKey'
+      inputType: SignableInputType
+      address: string | null
+      slots?: SigSlotInspection[]
+    }
   | { state: 'satisfied' }
   | { state: 'unsupported'; scriptKind: ScriptKind; address: string | null }
   | { state: 'invalidScript'; error: string }
@@ -199,6 +247,7 @@ export interface InputInspection {
 
 export interface DryRunSummary {
   signable: number
+  partialKey: number
   missingKey: number
   satisfied: number
   unsupported: number
@@ -277,6 +326,17 @@ export interface HotSignResult {
   wtxid: string
   outcome: SignOutcome
   decoded: DecodedTx
+}
+
+export interface PartialSignResult {
+  txJson: TxJson
+  minifiedJson: string
+  prettyJson: string
+  signedSlots: number
+  remainingSlots: number
+  signedInputs: number
+  remainingInputs: number
+  complete: boolean
 }
 
 export interface EsploraUtxo {

@@ -6,14 +6,15 @@ use btcsigner_core::decode::{decode_tx_hex, DecodedTx};
 use btcsigner_core::fee::{dust_limit_sat, estimate_tx, TxEstimate};
 use btcsigner_core::key::LoadedKey;
 use btcsigner_core::model::TxJson;
+use btcsigner_core::placeholder::is_sig_placeholder;
 use btcsigner_core::script::{
     address_to_script as core_address_to_script, build_op_return, extract_op_return,
     inspect_script, script_to_p2sh, script_to_p2wsh, ScriptKind,
 };
 use btcsigner_core::sign::{
-    default_sighash_for_kind, inspect_inputs, parse_sighash_code, sign_all,
-    sign_all_with_sighash_codes, validate_tx_sighashes, InputInspection, InputMatchStatus,
-    SignOutcome,
+    collect_non_all_sighashes, default_sighash_for_kind, inspect_inputs, parse_sighash_code,
+    sign_all, sign_all_with_sighash_codes, sign_partial_json, validate_tx_sighashes,
+    InputInspection, InputMatchStatus, SignOutcome,
 };
 use btcsigner_core::{encode_hex, parse_hex, parse_network, sha256_hex};
 use qrcode::render::svg;
@@ -215,6 +216,8 @@ struct InputOverview {
     index: usize,
     outpoint: String,
     passthrough: bool,
+    template_slots: usize,
+    non_all_sighashes: Vec<u32>,
     kind: Option<ScriptKind>,
     kind_name: Option<String>,
     address: Option<String>,
@@ -259,11 +262,26 @@ pub fn estimate_tx_json(tx_json_str: &str, network: &str) -> Result<String, JsVa
     let tx_json: TxJson = serde_json::from_str(tx_json_str).map_err(err_js)?;
     validate_tx_sighashes(&tx_json).map_err(err_js)?;
     let estimate = estimate_tx(&tx_json).map_err(err_js)?;
+    let all_non_all = collect_non_all_sighashes(&tx_json).map_err(err_js)?;
 
     let mut inputs = Vec::with_capacity(tx_json.input.len());
     for (index, inp) in tx_json.input.iter().enumerate() {
         let outpoint = format!("{}:{}", inp.outpoint_tx_id, inp.outpoint_index);
         let weight = estimate.input_weights.get(index).copied().unwrap_or(0);
+        let template_slots = inp.witness.iter().filter(|w| is_sig_placeholder(w)).count()
+            + inp
+                .script_sig_items
+                .iter()
+                .filter(|s| is_sig_placeholder(s))
+                .count();
+        let is_passthrough =
+            template_slots == 0 && (inp.has_explicit_unlock() || inp.prev_script_pub_key.is_none());
+        let non_all_sighashes: Vec<u32> = all_non_all
+            .iter()
+            .filter(|(idx, _)| *idx == index)
+            .map(|(_, code)| *code)
+            .collect();
+
         match &inp.prev_script_pub_key {
             Some(spk_hex) => {
                 let spk_bytes = parse_hex(spk_hex).map_err(err_js)?;
@@ -272,13 +290,19 @@ pub fn estimate_tx_json(tx_json_str: &str, network: &str) -> Result<String, JsVa
                 inputs.push(InputOverview {
                     index,
                     outpoint,
-                    passthrough: false,
+                    passthrough: is_passthrough,
+                    template_slots,
+                    non_all_sighashes,
                     kind: Some(info.kind),
                     kind_name: Some(info.kind_name),
                     address: info.address,
                     amount: inp.prev_amount,
                     script_pub_key: Some(spk_hex.clone()),
-                    sighash: Some(inp.sighash.unwrap_or_else(|| default_sighash_for_kind(info.kind))),
+                    sighash: if is_passthrough {
+                        None
+                    } else {
+                        Some(inp.sighash.unwrap_or_else(|| default_sighash_for_kind(info.kind)))
+                    },
                     weight,
                 });
             }
@@ -287,6 +311,8 @@ pub fn estimate_tx_json(tx_json_str: &str, network: &str) -> Result<String, JsVa
                     index,
                     outpoint,
                     passthrough: true,
+                    template_slots: 0,
+                    non_all_sighashes: Vec::new(),
                     kind: None,
                     kind_name: None,
                     address: None,
@@ -351,6 +377,8 @@ struct KeyLineStatus {
     key_index: Option<usize>,
     valid: bool,
     compressed: Option<bool>,
+    pubkey_hex: Option<String>,
+    compressed_pubkey_hex: Option<String>,
     p2wpkh: Option<String>,
     p2tr: Option<String>,
     p2pkh: Option<String>,
@@ -361,6 +389,7 @@ struct KeyLineStatus {
 #[serde(rename_all = "camelCase")]
 struct DryRunSummary {
     signable: usize,
+    partial_key: usize,
     missing_key: usize,
     satisfied: usize,
     unsupported: usize,
@@ -396,6 +425,8 @@ pub fn inspect_wifs_and_tx(
         match LoadedKey::from_wif_network(trimmed, net) {
             Ok(k) => {
                 let key_index = loaded_keys.len();
+                let pubkey_hex = Some(k.pubkey_hex());
+                let compressed_pubkey_hex = Some(k.compressed_pubkey_hex());
                 let p2wpkh = k.p2wpkh_address().map(|a| a.to_string());
                 let p2tr = k.p2tr_address().map(|a| a.to_string());
                 let p2pkh = Some(k.p2pkh_address().to_string());
@@ -406,6 +437,8 @@ pub fn inspect_wifs_and_tx(
                     key_index: Some(key_index),
                     valid: true,
                     compressed,
+                    pubkey_hex,
+                    compressed_pubkey_hex,
                     p2wpkh,
                     p2tr,
                     p2pkh,
@@ -418,6 +451,8 @@ pub fn inspect_wifs_and_tx(
                     key_index: None,
                     valid: false,
                     compressed: None,
+                    pubkey_hex: None,
+                    compressed_pubkey_hex: None,
                     p2wpkh: None,
                     p2tr: None,
                     p2pkh: None,
@@ -430,6 +465,7 @@ pub fn inspect_wifs_and_tx(
     let inputs = inspect_inputs(&tx_json, &loaded_keys, net);
     let mut summary = DryRunSummary {
         signable: 0,
+        partial_key: 0,
         missing_key: 0,
         satisfied: 0,
         unsupported: 0,
@@ -438,6 +474,7 @@ pub fn inspect_wifs_and_tx(
     for inp in &inputs {
         match inp.status {
             InputMatchStatus::Signable { .. } => summary.signable += 1,
+            InputMatchStatus::PartialKey { .. } => summary.partial_key += 1,
             InputMatchStatus::MissingKey { .. } => summary.missing_key += 1,
             InputMatchStatus::Satisfied => summary.satisfied += 1,
             InputMatchStatus::Unsupported { .. } => summary.unsupported += 1,
@@ -514,6 +551,62 @@ pub fn sign_tx_json(
         wtxid: decoded.wtxid.clone(),
         outcome,
         decoded,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialSignResult {
+    tx_json: TxJson,
+    minified_json: String,
+    pretty_json: String,
+    signed_slots: usize,
+    remaining_slots: usize,
+    signed_inputs: usize,
+    remaining_inputs: usize,
+    complete: bool,
+}
+
+#[wasm_bindgen]
+pub fn sign_partial_tx_json(
+    tx_json_str: &str,
+    wifs_json: &str,
+    network: &str,
+    sighash_codes_json: &str,
+) -> Result<String, JsValue> {
+    let net = parse_network(network).map_err(err_js)?;
+    let tx_json: TxJson = serde_json::from_str(tx_json_str).map_err(err_js)?;
+    let wif_lines: Vec<String> = serde_json::from_str(wifs_json).map_err(err_js)?;
+    let sighash_codes: Vec<u32> = serde_json::from_str(sighash_codes_json).map_err(err_js)?;
+
+    let mut keys: Vec<LoadedKey> = Vec::new();
+    for (idx, raw) in wif_lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let k = LoadedKey::from_wif_network(trimmed, net)
+            .map_err(|e| err_js(format!("WIF #{}: {e}", idx + 1)))?;
+        keys.push(k);
+    }
+
+    let codes: Vec<u32> = sighash_codes
+        .into_iter()
+        .map(parse_sighash_code)
+        .collect::<btcsigner_core::Result<_>>()
+        .map_err(err_js)?;
+    let res = sign_partial_json(&tx_json, &keys, &codes).map_err(err_js)?;
+    let minified_json = res.tx_json.to_minified_json().map_err(err_js)?;
+    let pretty_json = res.tx_json.to_pretty_json().map_err(err_js)?;
+    to_json(&PartialSignResult {
+        tx_json: res.tx_json,
+        minified_json,
+        pretty_json,
+        signed_slots: res.signed_slots,
+        remaining_slots: res.remaining_slots,
+        signed_inputs: res.signed_inputs,
+        remaining_inputs: res.remaining_inputs,
+        complete: res.complete,
     })
 }
 

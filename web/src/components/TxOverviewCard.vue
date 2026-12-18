@@ -84,9 +84,21 @@ const feeDeltaSat = computed<number | null>(() => {
                 <strong>#{{ inp.index }}</strong>
                 <span v-if="inp.passthrough" class="badge">透传</span>
                 <span v-else-if="inp.kindName" class="badge badge-blue">{{ inp.kindName }}</span>
+                <span v-if="inp.templateSlots > 0" class="badge badge-green">
+                  @sig×{{ inp.templateSlots }}
+                </span>
+                <span
+                  v-for="shCode in inp.nonAllSighashes"
+                  :key="shCode"
+                  class="badge badge-amber"
+                >
+                  {{ sighashShortName(shCode) }}
+                </span>
                 <span
                   v-if="
                     !inp.passthrough &&
+                    inp.templateSlots === 0 &&
+                    inp.nonAllSighashes.length === 0 &&
                     inp.sighash !== null &&
                     inp.sighash !== defaultSighashForKind(inp.kind)
                   "

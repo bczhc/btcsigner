@@ -1,10 +1,19 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import type { DryRunReport, NetworkId, TxJson } from '../types'
-import { inspectWifsAndTx, signTxJson } from '../wasmClient'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import type {
+  DryRunReport,
+  LoadedPubkeyOption,
+  NetworkId,
+  PartialSignResult,
+  TxJson,
+} from '../types'
+import { inspectWifsAndTx, signPartialTxJson, signTxJson } from '../wasmClient'
 import {
+  copyToClipboard,
   defaultSighashForKind,
+  downloadTextFile,
   formatSats,
+  isNonAllSighash,
   shortHex,
   SIGHASH_OPTIONS,
   SIGHASH_OPTIONS_P2TR,
@@ -19,6 +28,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'signed', hex: string): void
   (e: 'updateSighash', payload: { index: number; sighash: number | null }): void
+  (e: 'updateKeys', keys: LoadedPubkeyOption[]): void
+  (e: 'loadPartialJson', txJson: TxJson): void
   (e: 'notify', msg: string): void
 }>()
 
@@ -27,6 +38,7 @@ const wifsText = ref('')
 const allowPartial = ref(false)
 const signError = ref('')
 const lastOutcomeText = ref('')
+const partialResult = ref<PartialSignResult | null>(null)
 
 const wifLines = computed(() => wifsText.value.split(/\r?\n/))
 const hasAnyWif = computed(() => wifLines.value.some((l) => l.trim().length > 0))
@@ -41,6 +53,29 @@ const dryRun = computed<{ report: DryRunReport | null; error: string }>(() => {
   }
 })
 
+watch(
+  () => dryRun.value.report?.keys,
+  (keys) => {
+    const opts: LoadedPubkeyOption[] = []
+    for (const k of keys ?? []) {
+      if (k.valid && k.keyIndex !== null && k.pubkeyHex && k.compressedPubkeyHex) {
+        opts.push({
+          keyIndex: k.keyIndex,
+          pubkeyHex: k.pubkeyHex,
+          compressedPubkeyHex: k.compressedPubkeyHex,
+          compressed: Boolean(k.compressed),
+        })
+      }
+    }
+    emit('updateKeys', opts)
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  emit('updateKeys', [])
+})
+
 const invalidKeyErrors = computed(() =>
   (dryRun.value.report?.keys || []).filter((k) => !k.valid),
 )
@@ -51,16 +86,30 @@ const canSign = computed(() => {
   const rep = dryRun.value.report
   if (!rep) return false
   if (rep.summary.invalidScript > 0) return false
-  if (!allowPartial.value && (rep.summary.missingKey > 0 || rep.summary.unsupported > 0)) {
+  if (
+    !allowPartial.value &&
+    (rep.summary.missingKey > 0 || rep.summary.partialKey > 0 || rep.summary.unsupported > 0)
+  ) {
     return false
   }
   return rep.summary.signable > 0 || rep.summary.satisfied > 0
+})
+
+const canPartialExport = computed(() => {
+  if (!props.txJson || props.blockingErrors.length > 0) return false
+  if (invalidKeyErrors.value.length > 0) return false
+  const rep = dryRun.value.report
+  if (!rep || rep.summary.invalidScript > 0) return false
+  const hasMatchedSlotOrInput = rep.summary.signable > 0 || rep.summary.partialKey > 0
+  const hasUnmatched = rep.summary.partialKey > 0 || rep.summary.missingKey > 0
+  return hasMatchedSlotOrInput && hasUnmatched
 })
 
 function clearKeys() {
   wifsText.value = ''
   signError.value = ''
   lastOutcomeText.value = ''
+  partialResult.value = null
   emit('notify', '已清空私钥')
 }
 
@@ -69,12 +118,17 @@ function setInputSighash(idx: number, code: number, inputType: string) {
   emit('updateSighash', { index: idx, sighash: code === def ? null : code })
 }
 
+async function copyPubkey(pk: string) {
+  await copyToClipboard(pk)
+  emit('notify', '已复制公钥 hex')
+}
+
 function runHotSign() {
   signError.value = ''
   lastOutcomeText.value = ''
+  partialResult.value = null
   if (!props.txJson) return
   try {
-    // Pass empty override list so WASM signs strictly from txJson.in[i].sighash
     const res = signTxJson(
       props.txJson,
       wifLines.value,
@@ -93,6 +147,43 @@ function runHotSign() {
   } catch (e: unknown) {
     signError.value = String(e)
   }
+}
+
+function runPartialSignJson() {
+  signError.value = ''
+  lastOutcomeText.value = ''
+  partialResult.value = null
+  if (!props.txJson) return
+  try {
+    const res = signPartialTxJson(props.txJson, wifLines.value, props.network, [])
+    partialResult.value = res
+    emit(
+      'notify',
+      `已生成半签名 JSON（已签 ${res.signedSlots} 槽，剩余 ${res.remainingSlots} 槽）`,
+    )
+  } catch (e: unknown) {
+    signError.value = String(e)
+  }
+}
+
+async function copyPartialJson() {
+  if (!partialResult.value) return
+  await copyToClipboard(partialResult.value.minifiedJson)
+  emit('notify', '已复制半签名紧凑 JSON')
+}
+
+function downloadPartialJson() {
+  if (!partialResult.value) return
+  downloadTextFile(
+    `partial-signed-${props.network}.json`,
+    partialResult.value.prettyJson + '\n',
+  )
+}
+
+function applyPartialToEditor() {
+  if (!partialResult.value) return
+  emit('loadPartialJson', partialResult.value.txJson)
+  partialResult.value = null
 }
 </script>
 
@@ -123,7 +214,19 @@ function runHotSign() {
         <template v-if="k.valid">
           <div class="row" style="justify-content: space-between">
             <strong>Key #{{ k.keyIndex }}</strong>
-            <span class="badge badge-green">{{ k.compressed ? '压缩公钥' : '非压缩公钥' }}</span>
+            <span class="row" style="gap: 6px">
+              <button
+                v-if="k.pubkeyHex"
+                class="btn btn-sm"
+                @click="copyPubkey(k.pubkeyHex)"
+              >
+                复制公钥
+              </button>
+              <span class="badge badge-green">{{ k.compressed ? '压缩公钥' : '非压缩公钥' }}</span>
+            </span>
+          </div>
+          <div v-if="k.pubkeyHex" class="muted mono" style="font-size: 12.5px">
+            PubKey: {{ shortHex(k.pubkeyHex, 14, 12) }}
           </div>
           <div v-if="k.p2wpkh" class="mono" style="font-size: 13px">
             P2WPKH: {{ k.p2wpkh }}
@@ -145,12 +248,15 @@ function runHotSign() {
       </div>
     </div>
 
-    <!-- Dry-run input match table with per-input Sighash -->
+    <!-- Dry-run input match table with per-input Sighash & @sig slot breakdown -->
     <div v-if="dryRun.report" class="mini-list">
       <div class="field-label">
         <span>输入匹配预检 (Dry-run)</span>
         <span class="row" style="gap: 4px">
           <span class="badge badge-green">可签 {{ dryRun.report.summary.signable }}</span>
+          <span v-if="dryRun.report.summary.partialKey > 0" class="badge badge-amber">
+            部分 {{ dryRun.report.summary.partialKey }}
+          </span>
           <span v-if="dryRun.report.summary.missingKey > 0" class="badge badge-red">
             缺 Key {{ dryRun.report.summary.missingKey }}
           </span>
@@ -177,9 +283,13 @@ function runHotSign() {
             <span class="row" style="gap: 6px">
               <span class="badge badge-green">可签名</span>
               <span class="badge badge-blue">{{ inp.status.inputType }}</span>
-              <span>Key #{{ inp.status.keyIndex }}</span>
+              <span v-if="!inp.status.slots || inp.status.slots.length === 0">
+                Key #{{ inp.status.keyIndex }}
+              </span>
+              <span v-else class="muted">{{ inp.status.slots.length }} 个 @sig 槽</span>
             </span>
             <select
+              v-if="!inp.status.slots || inp.status.slots.length === 0"
               class="select input-sm"
               :style="
                 inp.sighash !== defaultSighashForKind(inp.status.inputType)
@@ -204,7 +314,60 @@ function runHotSign() {
               </option>
             </select>
           </div>
-          <div class="addr-in mono">{{ inp.status.address }}</div>
+          <div v-if="inp.status.address" class="addr-in mono">{{ inp.status.address }}</div>
+          <div
+            v-for="sl in inp.status.slots ?? []"
+            :key="`${sl.location}-${sl.slotIndex}`"
+            class="row mono"
+            style="font-size: 12.5px; justify-content: space-between"
+          >
+            <span>
+              {{ sl.location === 'witness' ? 'wit' : 'sig' }}[{{ sl.slotIndex }}]
+              {{ shortHex(sl.pubkey, 8, 6) }}
+              <span
+                class="badge"
+                :class="isNonAllSighash(sl.sighash) ? 'badge-amber' : ''"
+              >
+                {{ sl.sighashSymbol }}
+              </span>
+            </span>
+            <span class="badge badge-green">Key #{{ sl.keyIndex }}</span>
+          </div>
+        </template>
+
+        <template v-else-if="inp.status.state === 'partialKey'">
+          <div class="row" style="gap: 6px">
+            <span class="badge badge-amber">部分匹配</span>
+            <span class="badge badge-blue">{{ inp.status.inputType }}</span>
+            <span class="muted">
+              {{ inp.status.slots.filter((s) => s.keyIndex !== null).length }}/{{
+                inp.status.slots.length
+              }}
+              个 @sig 已匹配
+            </span>
+          </div>
+          <div v-if="inp.status.address" class="addr-in mono">{{ inp.status.address }}</div>
+          <div
+            v-for="sl in inp.status.slots"
+            :key="`${sl.location}-${sl.slotIndex}`"
+            class="row mono"
+            style="font-size: 12.5px; justify-content: space-between"
+          >
+            <span>
+              {{ sl.location === 'witness' ? 'wit' : 'sig' }}[{{ sl.slotIndex }}]
+              {{ shortHex(sl.pubkey, 8, 6) }}
+              <span
+                class="badge"
+                :class="isNonAllSighash(sl.sighash) ? 'badge-amber' : ''"
+              >
+                {{ sl.sighashSymbol }}
+              </span>
+            </span>
+            <span v-if="sl.keyIndex !== null" class="badge badge-green">
+              Key #{{ sl.keyIndex }}
+            </span>
+            <span v-else class="badge badge-red">缺 Key</span>
+          </div>
         </template>
 
         <template v-else-if="inp.status.state === 'missingKey'">
@@ -215,6 +378,24 @@ function runHotSign() {
           </div>
           <div v-if="inp.status.address" class="addr-in mono">
             需要地址：{{ inp.status.address }}
+          </div>
+          <div
+            v-for="sl in inp.status.slots ?? []"
+            :key="`${sl.location}-${sl.slotIndex}`"
+            class="row mono"
+            style="font-size: 12.5px; justify-content: space-between"
+          >
+            <span>
+              {{ sl.location === 'witness' ? 'wit' : 'sig' }}[{{ sl.slotIndex }}]
+              {{ shortHex(sl.pubkey, 8, 6) }}
+              <span
+                class="badge"
+                :class="isNonAllSighash(sl.sighash) ? 'badge-amber' : ''"
+              >
+                {{ sl.sighashSymbol }}
+              </span>
+            </span>
+            <span class="badge badge-red">缺 Key</span>
           </div>
         </template>
 
@@ -246,7 +427,12 @@ function runHotSign() {
     <div v-if="dryRun.error" class="alert alert-danger">{{ dryRun.error }}</div>
 
     <label
-      v-if="dryRun.report && (dryRun.report.summary.missingKey > 0 || dryRun.report.summary.unsupported > 0)"
+      v-if="
+        dryRun.report &&
+        (dryRun.report.summary.missingKey > 0 ||
+          dryRun.report.summary.partialKey > 0 ||
+          dryRun.report.summary.unsupported > 0)
+      "
       class="row"
       style="gap: 6px; font-size: 13.5px; cursor: pointer"
     >
@@ -254,9 +440,33 @@ function runHotSign() {
       <span>允许部分签名</span>
     </label>
 
-    <button class="btn btn-primary" style="width: 100%" :disabled="!canSign" @click="runHotSign">
-      一键热签所有可签输入
-    </button>
+    <div class="row">
+      <button class="btn btn-primary" style="flex: 1" :disabled="!canSign" @click="runHotSign">
+        一键热签所有可签输入
+      </button>
+      <button
+        v-if="canPartialExport"
+        class="btn"
+        @click="runPartialSignJson"
+      >
+        导出半签名 JSON
+      </button>
+    </div>
+
+    <!-- Partially-signed JSON output for multi-party cosigning -->
+    <div v-if="partialResult" class="mini-row" style="background: var(--surface-subtle); gap: 8px">
+      <div class="row" style="justify-content: space-between">
+        <strong>半签名 JSON（多人协作）</strong>
+        <span class="badge badge-amber">
+          已签 {{ partialResult.signedSlots }} · 剩余 {{ partialResult.remainingSlots }}
+        </span>
+      </div>
+      <div class="row" style="gap: 6px">
+        <button class="btn btn-sm btn-primary" @click="copyPartialJson">复制紧凑 JSON</button>
+        <button class="btn btn-sm" @click="downloadPartialJson">下载 .json</button>
+        <button class="btn btn-sm" @click="applyPartialToEditor">载入编辑器</button>
+      </div>
+    </div>
 
     <div v-if="signError" class="alert alert-danger">{{ signError }}</div>
     <div v-if="lastOutcomeText" class="alert alert-success">{{ lastOutcomeText }}</div>

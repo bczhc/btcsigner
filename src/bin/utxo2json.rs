@@ -94,6 +94,7 @@ fn run() -> Result<()> {
             outpoint_index: *vout,
             sequence: 0xffff_ffff,
             script_sig: String::new(),
+            script_sig_items: vec![],
             witness: vec![],
             prev_script_pub_key: Some(spk_hex),
             prev_amount: Some(amount),

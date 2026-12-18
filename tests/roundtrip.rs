@@ -28,6 +28,7 @@ fn json_sign_serialize_verify_roundtrip() {
             outpoint_index: 0,
             sequence: 0xffff_ffff,
             script_sig: String::new(),
+            script_sig_items: vec![],
             witness: vec![],
             prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
             prev_amount: Some(amount),

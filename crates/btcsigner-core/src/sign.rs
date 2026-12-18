@@ -1,7 +1,13 @@
-//! Sighash computation, dry-run input inspection, and P2WPKH / P2PKH signing (`no_std + alloc`).
+//! Sighash computation, dry-run input inspection, and signing (`no_std + alloc`).
+//!
+//! Supports:
+//! - Automatic signing: P2WPKH, P2PKH, P2TR (key-path)
+//! - `@sig:` placeholder template signing: P2WSH, P2SH, P2SH-P2WSH, P2SH-P2WPKH
+//! - Passthrough: already-satisfied inputs (with or without `prevScriptPubKey`)
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use bitcoin::{
@@ -10,15 +16,21 @@ use bitcoin::{
     secp256k1::{Message, Secp256k1, SecretKey},
     sighash::{Prevouts, SighashCache, TapSighashType},
     taproot::Signature as TaprootSignature,
-    Address, Amount, EcdsaSighashType, Network, Script, ScriptBuf, Transaction, TxOut, Witness,
+    Address, Amount, EcdsaSighashType, Network, Script, ScriptBuf, Transaction, TxOut, WPubkeyHash,
+    Witness,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::hex_util::parse_hex;
+use crate::hex_util::{encode_hex, parse_hex};
 use crate::key::{p2tr_tweaked_keypair_from_secret, LoadedKey};
 use crate::model::{TxInJson, TxJson};
-use crate::script::{classify_script, op_push_bytes, ScriptKind};
+use crate::placeholder::{
+    ecdsa_sighash_symbol, is_sig_placeholder, parse_sig_placeholder, SigPlaceholder,
+};
+use crate::script::{
+    classify_script, encode_minimal_script_sig, extract_single_push, op_push_bytes, ScriptKind,
+};
 
 /// Validate a consensus sighash code (`0x00` for P2TR default, plus `0x01/0x02/0x03/0x81/0x82/0x83`).
 pub fn parse_sighash_code(code: u32) -> Result<u32> {
@@ -131,15 +143,50 @@ pub fn resolve_input_sighash(
     }
 }
 
-/// Validate all optional `sighash` fields in `tx_json`.
+/// Validate all optional `sighash` fields and any `@sig:` template inputs in `tx_json`.
 pub fn validate_tx_sighashes(tx_json: &TxJson) -> Result<()> {
     for (idx, input) in tx_json.input.iter().enumerate() {
+        if !input.script_sig.trim().is_empty() && !input.script_sig_items.is_empty() {
+            return Err(Error::owned(format!(
+                "input #{idx}: cannot specify both scriptSig and scriptSigItems"
+            )));
+        }
         if input.sighash.is_some() {
             resolve_input_sighash_code(input, None)
                 .map_err(|e| Error::owned(format!("input #{idx}: {e}")))?;
         }
+        if input.has_placeholders() {
+            analyze_template_input(input, None)
+                .map_err(|e| Error::owned(format!("input #{idx}: {e}")))?;
+        }
     }
     Ok(())
+}
+
+/// Collect all `(input_index, sighash_code)` pairs across `tx_json` where the effective sighash
+/// is non-ALL (neither `0x00` DEFAULT nor `0x01` ALL). Covers both standard inputs and `@sig:`
+/// placeholder slots inside custom script templates.
+pub fn collect_non_all_sighashes(tx_json: &TxJson) -> Result<Vec<(usize, u32)>> {
+    let mut out = Vec::new();
+    for (idx, input) in tx_json.input.iter().enumerate() {
+        if input.has_placeholders() {
+            let plan = analyze_template_input(input, None)
+                .map_err(|e| Error::owned(format!("input #{idx}: {e}")))?;
+            for slot in &plan.slots {
+                let code = slot.sighash.to_u32();
+                if is_non_all_sighash(code) && !out.contains(&(idx, code)) {
+                    out.push((idx, code));
+                }
+            }
+        } else if !input.has_explicit_unlock() && input.prev_script_pub_key.is_some() {
+            let code = resolve_input_sighash_code(input, None)
+                .map_err(|e| Error::owned(format!("input #{idx}: {e}")))?;
+            if is_non_all_sighash(code) {
+                out.push((idx, code));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +195,12 @@ pub enum InputType {
     P2wpkh,
     P2pkh,
     P2tr,
+    P2wsh,
+    P2sh,
+    #[serde(rename = "P2SH-P2WSH")]
+    P2shP2wsh,
+    #[serde(rename = "P2SH-P2WPKH")]
+    P2shP2wpkh,
 }
 
 impl InputType {
@@ -156,8 +209,37 @@ impl InputType {
             InputType::P2wpkh => "P2WPKH",
             InputType::P2pkh => "P2PKH",
             InputType::P2tr => "P2TR",
+            InputType::P2wsh => "P2WSH",
+            InputType::P2sh => "P2SH",
+            InputType::P2shP2wsh => "P2SH-P2WSH",
+            InputType::P2shP2wpkh => "P2SH-P2WPKH",
         }
     }
+
+    pub fn is_template(self) -> bool {
+        matches!(
+            self,
+            InputType::P2wsh | InputType::P2sh | InputType::P2shP2wsh | InputType::P2shP2wpkh
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlotLocation {
+    Witness,
+    ScriptSig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SigSlotInspection {
+    pub slot_index: usize,
+    pub location: SlotLocation,
+    pub pubkey: String,
+    pub sighash: u32,
+    pub sighash_symbol: String,
+    pub key_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,16 +251,29 @@ pub struct SignResult {
     pub address: String,
     pub amount: Option<u64>,
     pub sighash_type: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots_signed: Vec<SigSlotInspection>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignOutcome {
     pub signed: Vec<SignResult>,
-    /// Inputs left untouched (no `prevScriptPubKey` => already satisfied / passthrough).
+    /// Inputs left untouched (already satisfied / passthrough).
     pub kept: Vec<usize>,
-    /// Inputs carrying a `prevScriptPubKey` that matches none of the provided keys.
+    /// Inputs requiring signing that are missing one or more keys (or unsupported).
     pub unrecognized: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialSignOutcome {
+    pub tx_json: TxJson,
+    pub signed_slots: usize,
+    pub remaining_slots: usize,
+    pub signed_inputs: usize,
+    pub remaining_inputs: usize,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -190,11 +285,21 @@ pub enum InputMatchStatus {
         #[serde(rename = "keyIndex")]
         key_index: usize,
         address: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slots: Vec<SigSlotInspection>,
+    },
+    PartialKey {
+        #[serde(rename = "inputType")]
+        input_type: InputType,
+        address: Option<String>,
+        slots: Vec<SigSlotInspection>,
     },
     MissingKey {
         #[serde(rename = "inputType")]
         input_type: InputType,
         address: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slots: Vec<SigSlotInspection>,
     },
     Satisfied,
     Unsupported {
@@ -217,7 +322,411 @@ pub struct InputInspection {
     pub status: InputMatchStatus,
 }
 
-/// Determine whether `key` controls `prev_script` and how to sign it.
+/// Internal validated plan for a `@sig:` template input.
+pub(crate) struct TemplatePlan {
+    pub input_type: InputType,
+    pub prev_script: ScriptBuf,
+    pub kind: TemplateKind,
+    pub slots: Vec<TemplateSlot>,
+}
+
+pub(crate) enum TemplateKind {
+    P2wsh {
+        witness_script: ScriptBuf,
+    },
+    P2sh {
+        redeem_script: ScriptBuf,
+    },
+    P2shP2wsh {
+        redeem_script: ScriptBuf,
+        witness_script: ScriptBuf,
+    },
+    P2shP2wpkh {
+        redeem_script: ScriptBuf,
+    },
+}
+
+pub(crate) struct TemplateSlot {
+    pub slot_index: usize,
+    pub location: SlotLocation,
+    pub placeholder: SigPlaceholder,
+    pub sighash: EcdsaSighashType,
+}
+
+/// Validate and resolve a template input containing one or more `@sig:` placeholders.
+///
+/// Supported containers: P2WSH, P2SH, P2SH-P2WSH, P2SH-P2WPKH.
+/// Bare scripts and P2TR script-path are explicitly rejected.
+pub(crate) fn analyze_template_input(
+    input: &TxInJson,
+    forced_sighash_override: Option<u32>,
+) -> Result<TemplatePlan> {
+    if !input.script_sig.trim().is_empty() && !input.script_sig_items.is_empty() {
+        return Err(Error::msg(
+            "cannot specify both scriptSig and scriptSigItems",
+        ));
+    }
+
+    let hex_spk = input.prev_script_pub_key.as_deref().ok_or_else(|| {
+        Error::msg("@sig placeholders require prevScriptPubKey to identify and verify the script")
+    })?;
+    let prev_script = ScriptBuf::from_bytes(parse_hex(hex_spk)?);
+    let spk_kind = classify_script(prev_script.as_script());
+
+    let input_ecdsa_sh = match input.sighash {
+        Some(c) => parse_sighash(c)?,
+        None => EcdsaSighashType::All,
+    };
+    let forced_ecdsa = match forced_sighash_override {
+        Some(c) => Some(parse_sighash(c)?),
+        None => None,
+    };
+
+    let resolve_slot_sh = |ph: &SigPlaceholder| -> EcdsaSighashType {
+        forced_ecdsa.unwrap_or_else(|| ph.sighash.unwrap_or(input_ecdsa_sh))
+    };
+
+    match spk_kind {
+        ScriptKind::P2wsh => {
+            if !input.script_sig.trim().is_empty() || !input.script_sig_items.is_empty() {
+                return Err(Error::msg(
+                    "P2WSH input must have empty scriptSig and scriptSigItems",
+                ));
+            }
+            if input.witness.len() < 2 {
+                return Err(Error::msg(
+                    "P2WSH template requires at least 2 witness items ([..., witnessScript])",
+                ));
+            }
+            let last = input.witness.last().unwrap();
+            if is_sig_placeholder(last) {
+                return Err(Error::msg(
+                    "P2WSH last witness item must be the witnessScript hex, not @sig",
+                ));
+            }
+            let ws_bytes = parse_hex(last)
+                .map_err(|_| Error::msg("P2WSH witnessScript (last witness item) has invalid hex"))?;
+            let witness_script = ScriptBuf::from_bytes(ws_bytes);
+            if ScriptBuf::new_p2wsh(&witness_script.wscript_hash()) != prev_script {
+                return Err(Error::msg(
+                    "P2WSH witnessScript SHA256 does not match prevScriptPubKey",
+                ));
+            }
+            if input.prev_amount.is_none() {
+                return Err(Error::msg("P2WSH signing requires prevAmount"));
+            }
+
+            let mut slots = Vec::new();
+            for (wi, item) in input.witness[..input.witness.len() - 1].iter().enumerate() {
+                if is_sig_placeholder(item) {
+                    let ph = parse_sig_placeholder(item)
+                        .map_err(|e| Error::owned(format!("witness[{wi}]: {e}")))?;
+                    if ph.pubkey_bytes.len() != 33 {
+                        return Err(Error::owned(format!(
+                            "witness[{wi}]: P2WSH requires 33-byte compressed pubkey (BIP143 standardness)"
+                        )));
+                    }
+                    if let Some(cs) = ph.codesep {
+                        if cs >= witness_script.len() {
+                            return Err(Error::owned(format!(
+                                "witness[{wi}]: cs={cs} out of range for witnessScript ({} bytes)",
+                                witness_script.len()
+                            )));
+                        }
+                    }
+                    let sighash = resolve_slot_sh(&ph);
+                    slots.push(TemplateSlot {
+                        slot_index: wi,
+                        location: SlotLocation::Witness,
+                        placeholder: ph,
+                        sighash,
+                    });
+                } else {
+                    parse_hex(item)
+                        .map_err(|_| Error::owned(format!("witness[{wi}]: invalid hex")))?;
+                }
+            }
+            if slots.is_empty() {
+                return Err(Error::msg("P2WSH template contains no @sig placeholders"));
+            }
+            Ok(TemplatePlan {
+                input_type: InputType::P2wsh,
+                prev_script,
+                kind: TemplateKind::P2wsh { witness_script },
+                slots,
+            })
+        }
+
+        ScriptKind::P2sh => {
+            if !input.witness.is_empty() {
+                // Nested SegWit inside P2SH: P2SH-P2WSH or P2SH-P2WPKH.
+                if input.script_sig_items.iter().any(|s| is_sig_placeholder(s)) {
+                    return Err(Error::msg(
+                        "P2SH-SegWit cannot place @sig in scriptSigItems; put @sig placeholders in witness",
+                    ));
+                }
+                let redeem_script = if !input.script_sig_items.is_empty() {
+                    if input.script_sig_items.len() != 1 {
+                        return Err(Error::msg(
+                            "P2SH-SegWit scriptSigItems must contain exactly 1 item (the 0020... or 0014... redeemScript)",
+                        ));
+                    }
+                    ScriptBuf::from_bytes(
+                        parse_hex(&input.script_sig_items[0])
+                            .map_err(|_| Error::msg("P2SH-SegWit redeemScript has invalid hex"))?,
+                    )
+                } else if !input.script_sig.trim().is_empty() {
+                    let ss = ScriptBuf::from_bytes(
+                        parse_hex(&input.script_sig)
+                            .map_err(|_| Error::msg("P2SH-SegWit scriptSig has invalid hex"))?,
+                    );
+                    let pushed = extract_single_push(ss.as_script()).ok_or_else(|| {
+                        Error::msg(
+                            "P2SH-SegWit scriptSig must be a single push of the witness program",
+                        )
+                    })?;
+                    ScriptBuf::from_bytes(pushed)
+                } else {
+                    // Auto-derive nested SegWit redeemScript from witness!
+                    derive_p2sh_segwit_redeem(&prev_script, &input.witness)?
+                };
+
+                if ScriptBuf::new_p2sh(&redeem_script.script_hash()) != prev_script {
+                    return Err(Error::msg(
+                        "P2SH redeemScript HASH160 does not match prevScriptPubKey",
+                    ));
+                }
+                if input.prev_amount.is_none() {
+                    return Err(Error::msg("P2SH-SegWit signing requires prevAmount"));
+                }
+
+                if redeem_script.is_p2wsh() {
+                    if input.witness.len() < 2 {
+                        return Err(Error::msg(
+                            "P2SH-P2WSH requires at least 2 witness items ([..., witnessScript])",
+                        ));
+                    }
+                    let last = input.witness.last().unwrap();
+                    if is_sig_placeholder(last) {
+                        return Err(Error::msg(
+                            "P2SH-P2WSH last witness item must be witnessScript hex, not @sig",
+                        ));
+                    }
+                    let ws_bytes = parse_hex(last)
+                        .map_err(|_| Error::msg("P2SH-P2WSH witnessScript has invalid hex"))?;
+                    let witness_script = ScriptBuf::from_bytes(ws_bytes);
+                    if ScriptBuf::new_p2wsh(&witness_script.wscript_hash()) != redeem_script {
+                        return Err(Error::msg(
+                            "P2SH-P2WSH witnessScript SHA256 does not match redeemScript",
+                        ));
+                    }
+                    let mut slots = Vec::new();
+                    for (wi, item) in input.witness[..input.witness.len() - 1].iter().enumerate() {
+                        if is_sig_placeholder(item) {
+                            let ph = parse_sig_placeholder(item)
+                                .map_err(|e| Error::owned(format!("witness[{wi}]: {e}")))?;
+                            if ph.pubkey_bytes.len() != 33 {
+                                return Err(Error::owned(format!(
+                                    "witness[{wi}]: P2SH-P2WSH requires 33-byte compressed pubkey"
+                                )));
+                            }
+                            if let Some(cs) = ph.codesep {
+                                if cs >= witness_script.len() {
+                                    return Err(Error::owned(format!(
+                                        "witness[{wi}]: cs={cs} out of range for witnessScript ({} bytes)",
+                                        witness_script.len()
+                                    )));
+                                }
+                            }
+                            let sighash = resolve_slot_sh(&ph);
+                            slots.push(TemplateSlot {
+                                slot_index: wi,
+                                location: SlotLocation::Witness,
+                                placeholder: ph,
+                                sighash,
+                            });
+                        } else {
+                            parse_hex(item)
+                                .map_err(|_| Error::owned(format!("witness[{wi}]: invalid hex")))?;
+                        }
+                    }
+                    if slots.is_empty() {
+                        return Err(Error::msg("P2SH-P2WSH template contains no @sig placeholders"));
+                    }
+                    Ok(TemplatePlan {
+                        input_type: InputType::P2shP2wsh,
+                        prev_script,
+                        kind: TemplateKind::P2shP2wsh {
+                            redeem_script,
+                            witness_script,
+                        },
+                        slots,
+                    })
+                } else if redeem_script.is_p2wpkh() {
+                    if input.witness.len() != 2 {
+                        return Err(Error::msg(
+                            "P2SH-P2WPKH requires exactly 2 witness items ([@sig:<pubkey>, <pubkey>])",
+                        ));
+                    }
+                    if !is_sig_placeholder(&input.witness[0]) {
+                        return Err(Error::msg(
+                            "P2SH-P2WPKH witness[0] must be a @sig:<pubkey> placeholder",
+                        ));
+                    }
+                    if is_sig_placeholder(&input.witness[1]) {
+                        return Err(Error::msg(
+                            "P2SH-P2WPKH witness[1] must be the compressed pubkey hex, not @sig",
+                        ));
+                    }
+                    let ph = parse_sig_placeholder(&input.witness[0])
+                        .map_err(|e| Error::owned(format!("witness[0]: {e}")))?;
+                    let pk_item = parse_hex(&input.witness[1])
+                        .map_err(|_| Error::msg("P2SH-P2WPKH witness[1] has invalid hex"))?;
+                    if ph.pubkey_bytes.len() != 33 || ph.pubkey_bytes != pk_item {
+                        return Err(Error::msg(
+                            "P2SH-P2WPKH witness[1] must equal the 33-byte compressed pubkey in @sig",
+                        ));
+                    }
+                    if ph.codesep.is_some() {
+                        return Err(Error::msg("cs= is not valid for P2SH-P2WPKH"));
+                    }
+                    if ScriptBuf::new_p2wpkh(&WPubkeyHash::hash(&pk_item)) != redeem_script {
+                        return Err(Error::msg(
+                            "P2SH-P2WPKH pubkey HASH160 does not match redeemScript",
+                        ));
+                    }
+                    let sighash = resolve_slot_sh(&ph);
+                    Ok(TemplatePlan {
+                        input_type: InputType::P2shP2wpkh,
+                        prev_script,
+                        kind: TemplateKind::P2shP2wpkh { redeem_script },
+                        slots: vec![TemplateSlot {
+                            slot_index: 0,
+                            location: SlotLocation::Witness,
+                            placeholder: ph,
+                            sighash,
+                        }],
+                    })
+                } else {
+                    Err(Error::msg(
+                        "P2SH with witness only supports P2SH-P2WSH (0020...) or P2SH-P2WPKH (0014...)",
+                    ))
+                }
+            } else {
+                // Legacy P2SH
+                if !input.script_sig.trim().is_empty() {
+                    return Err(Error::msg(
+                        "Legacy P2SH templates must use scriptSigItems, not raw scriptSig",
+                    ));
+                }
+                if input.script_sig_items.len() < 2 {
+                    return Err(Error::msg(
+                        "P2SH template requires at least 2 scriptSigItems ([..., redeemScript])",
+                    ));
+                }
+                let last = input.script_sig_items.last().unwrap();
+                if is_sig_placeholder(last) {
+                    return Err(Error::msg(
+                        "P2SH last scriptSigItem must be the redeemScript hex, not @sig",
+                    ));
+                }
+                let rs_bytes = parse_hex(last).map_err(|_| {
+                    Error::msg("P2SH redeemScript (last scriptSigItem) has invalid hex")
+                })?;
+                let redeem_script = ScriptBuf::from_bytes(rs_bytes);
+                if ScriptBuf::new_p2sh(&redeem_script.script_hash()) != prev_script {
+                    return Err(Error::msg(
+                        "P2SH redeemScript HASH160 does not match prevScriptPubKey",
+                    ));
+                }
+
+                let mut slots = Vec::new();
+                for (si, item) in input.script_sig_items[..input.script_sig_items.len() - 1]
+                    .iter()
+                    .enumerate()
+                {
+                    if is_sig_placeholder(item) {
+                        let ph = parse_sig_placeholder(item)
+                            .map_err(|e| Error::owned(format!("scriptSigItems[{si}]: {e}")))?;
+                        if let Some(cs) = ph.codesep {
+                            if cs >= redeem_script.len() {
+                                return Err(Error::owned(format!(
+                                    "scriptSigItems[{si}]: cs={cs} out of range for redeemScript ({} bytes)",
+                                    redeem_script.len()
+                                )));
+                            }
+                        }
+                        let sighash = resolve_slot_sh(&ph);
+                        slots.push(TemplateSlot {
+                            slot_index: si,
+                            location: SlotLocation::ScriptSig,
+                            placeholder: ph,
+                            sighash,
+                        });
+                    } else {
+                        parse_hex(item).map_err(|_| {
+                            Error::owned(format!("scriptSigItems[{si}]: invalid hex"))
+                        })?;
+                    }
+                }
+                if slots.is_empty() {
+                    return Err(Error::msg("P2SH template contains no @sig placeholders"));
+                }
+                Ok(TemplatePlan {
+                    input_type: InputType::P2sh,
+                    prev_script,
+                    kind: TemplateKind::P2sh { redeem_script },
+                    slots,
+                })
+            }
+        }
+
+        _ => Err(Error::owned(format!(
+            "@sig placeholders are not supported for {} (supported: P2WSH, P2SH, P2SH-P2WSH, P2SH-P2WPKH; bare scripts and P2TR script-path are not supported)",
+            spk_kind.name()
+        ))),
+    }
+}
+
+/// Try to auto-derive the nested SegWit `redeemScript` (`0020<sha256>` or `0014<hash160>`)
+/// for a P2SH input whose `scriptSig` & `scriptSigItems` were left empty.
+pub(crate) fn derive_p2sh_segwit_redeem(
+    prev_script: &Script,
+    witness: &[String],
+) -> Result<ScriptBuf> {
+    if witness.len() >= 2 {
+        let last = witness.last().unwrap();
+        if !is_sig_placeholder(last) {
+            if let Ok(ws_bytes) = parse_hex(last) {
+                let ws = ScriptBuf::from_bytes(ws_bytes);
+                let cand = ScriptBuf::new_p2wsh(&ws.wscript_hash());
+                if ScriptBuf::new_p2sh(&cand.script_hash()).as_script() == prev_script {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    if witness.len() == 2 && !is_sig_placeholder(&witness[1]) {
+        if let Ok(pk_bytes) = parse_hex(&witness[1]) {
+            if pk_bytes.len() == 33 {
+                let cand = ScriptBuf::new_p2wpkh(&WPubkeyHash::hash(&pk_bytes));
+                if ScriptBuf::new_p2sh(&cand.script_hash()).as_script() == prev_script {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    Err(Error::msg(
+        "P2SH with witness: redeemScript could not be matched to prevScriptPubKey (neither P2SH-P2WSH nor P2SH-P2WPKH)",
+    ))
+}
+
+fn find_key_for_pubkey(pubkey_bytes: &[u8], keys: &[LoadedKey]) -> Option<usize> {
+    keys.iter()
+        .position(|k| k.matches_pubkey_bytes(pubkey_bytes))
+}
+
+/// Determine whether `key` controls `prev_script` and how to sign it automatically.
 pub fn classify(prev_script: &Script, key: &LoadedKey) -> Option<InputType> {
     if key.compressed {
         let p2wpkh = key.p2wpkh_script();
@@ -258,6 +767,71 @@ pub fn inspect_inputs(
         .enumerate()
         .map(|(index, input)| {
             let prevout = format!("{}:{}", input.outpoint_tx_id, input.outpoint_index);
+            let sighash = resolve_input_sighash_code(input, None).unwrap_or(0x01);
+
+            if input.has_placeholders() {
+                let status = match analyze_template_input(input, None) {
+                    Err(e) => InputMatchStatus::InvalidScript {
+                        error: e.to_string(),
+                    },
+                    Ok(plan) => {
+                        let addr = Address::from_script(plan.prev_script.as_script(), network)
+                            .ok()
+                            .map(|a| a.to_string());
+                        let slots: Vec<SigSlotInspection> = plan
+                            .slots
+                            .iter()
+                            .map(|s| SigSlotInspection {
+                                slot_index: s.slot_index,
+                                location: s.location,
+                                pubkey: s.placeholder.pubkey_hex.clone(),
+                                sighash: s.sighash.to_u32(),
+                                sighash_symbol: ecdsa_sighash_symbol(s.sighash).to_string(),
+                                key_index: find_key_for_pubkey(&s.placeholder.pubkey_bytes, keys),
+                            })
+                            .collect();
+                        let matched = slots.iter().filter(|s| s.key_index.is_some()).count();
+                        if matched == slots.len() {
+                            InputMatchStatus::Signable {
+                                input_type: plan.input_type,
+                                key_index: slots[0].key_index.unwrap_or(0),
+                                address: addr.unwrap_or_default(),
+                                slots,
+                            }
+                        } else if matched > 0 {
+                            InputMatchStatus::PartialKey {
+                                input_type: plan.input_type,
+                                address: addr,
+                                slots,
+                            }
+                        } else {
+                            InputMatchStatus::MissingKey {
+                                input_type: plan.input_type,
+                                address: addr,
+                                slots,
+                            }
+                        }
+                    }
+                };
+                return InputInspection {
+                    index,
+                    prevout,
+                    amount: input.prev_amount,
+                    sighash,
+                    status,
+                };
+            }
+
+            if input.has_explicit_unlock() {
+                return InputInspection {
+                    index,
+                    prevout,
+                    amount: input.prev_amount,
+                    sighash,
+                    status: InputMatchStatus::Satisfied,
+                };
+            }
+
             let status = match &input.prev_script_pub_key {
                 None => InputMatchStatus::Satisfied,
                 Some(hex_spk) => match parse_hex(hex_spk) {
@@ -268,18 +842,22 @@ pub fn inspect_inputs(
                         let spk = ScriptBuf::from_bytes(bytes);
                         if let Some((key_index, input_type)) = classify_any(spk.as_script(), keys) {
                             let address = match input_type {
-                                InputType::P2wpkh => {
-                                    keys[key_index].p2wpkh_address().expect("compressed").to_string()
-                                }
-                                InputType::P2tr => {
-                                    keys[key_index].p2tr_address().expect("compressed").to_string()
-                                }
+                                InputType::P2wpkh => keys[key_index]
+                                    .p2wpkh_address()
+                                    .expect("compressed")
+                                    .to_string(),
+                                InputType::P2tr => keys[key_index]
+                                    .p2tr_address()
+                                    .expect("compressed")
+                                    .to_string(),
                                 InputType::P2pkh => keys[key_index].p2pkh_address().to_string(),
+                                _ => unreachable!(),
                             };
                             InputMatchStatus::Signable {
                                 input_type,
                                 key_index,
                                 address,
+                                slots: Vec::new(),
                             }
                         } else {
                             let addr = Address::from_script(spk.as_script(), network)
@@ -289,14 +867,17 @@ pub fn inspect_inputs(
                                 ScriptKind::P2wpkh => InputMatchStatus::MissingKey {
                                     input_type: InputType::P2wpkh,
                                     address: addr,
+                                    slots: Vec::new(),
                                 },
                                 ScriptKind::P2pkh => InputMatchStatus::MissingKey {
                                     input_type: InputType::P2pkh,
                                     address: addr,
+                                    slots: Vec::new(),
                                 },
                                 ScriptKind::P2tr => InputMatchStatus::MissingKey {
                                     input_type: InputType::P2tr,
                                     address: addr,
+                                    slots: Vec::new(),
                                 },
                                 other => InputMatchStatus::Unsupported {
                                     script_kind: other,
@@ -307,7 +888,7 @@ pub fn inspect_inputs(
                     }
                 },
             };
-            let sighash = resolve_input_sighash_code(input, None).unwrap_or(0x01);
+
             InputInspection {
                 index,
                 prevout,
@@ -319,31 +900,25 @@ pub fn inspect_inputs(
         .collect()
 }
 
-/// Sign every input that carries a `prevScriptPubKey`, in place.
-/// Each input uses its own `input.sighash` if set in JSON; otherwise when `default_sighash` is
-/// `EcdsaSighashType::All`, P2TR defaults to `SIGHASH_DEFAULT (0x00)` and ECDSA to `SIGHASH_ALL (0x01)`.
+/// Sign every signable input (auto-sign or `@sig:` template) in place.
+/// Each input uses its own `input.sighash` (and per-slot `@sig:...:<sym>`) if set;
+/// otherwise when `default_sighash` is `EcdsaSighashType::All`, P2TR defaults to `0x00`
+/// and ECDSA to `0x01`.
 pub fn sign_all(
     tx_json: &TxJson,
     tx: &mut Transaction,
     keys: &[LoadedKey],
     default_sighash: EcdsaSighashType,
 ) -> Result<SignOutcome> {
-    let forced_default = if default_sighash == EcdsaSighashType::All {
-        None
+    if default_sighash == EcdsaSighashType::All {
+        sign_all_with_sighash_codes(tx_json, tx, keys, &[])
     } else {
-        Some(default_sighash.to_u32())
-    };
-    let mut codes = Vec::with_capacity(tx_json.input.len());
-    for (idx, input) in tx_json.input.iter().enumerate() {
-        let code = resolve_input_sighash_code(input, forced_default)
-            .map_err(|e| Error::owned(format!("input #{idx}: {e}")))?;
-        codes.push(code);
+        let codes = vec![default_sighash.to_u32(); tx_json.input.len()];
+        sign_all_with_sighash_codes(tx_json, tx, keys, &codes)
     }
-    sign_all_with_sighash_codes(tx_json, tx, keys, &codes)
 }
 
-/// Sign every input that carries a `prevScriptPubKey`, in place, allowing an explicit
-/// `EcdsaSighashType` slice to override per-input sighashes.
+/// Sign every signable input in place with an explicit `EcdsaSighashType` override per input.
 pub fn sign_all_with_sighashes(
     tx_json: &TxJson,
     tx: &mut Transaction,
@@ -354,10 +929,16 @@ pub fn sign_all_with_sighashes(
     sign_all_with_sighash_codes(tx_json, tx, keys, &codes)
 }
 
-/// Sign every input that carries a `prevScriptPubKey`, in place, allowing explicit raw consensus
-/// sighash codes (`0x00` for P2TR default, plus `0x01/0x02/0x03/0x81/0x82/0x83`).
-/// If `sighash_codes` is shorter than the input list, remaining inputs fall back to
-/// `input.sighash` or the per-script default (`0x00` for P2TR, `0x01` for ECDSA).
+struct PendingInputWrite {
+    index: usize,
+    script_sig: ScriptBuf,
+    witness: Witness,
+    result: SignResult,
+}
+
+/// Sign every signable input in place, allowing explicit raw consensus sighash code overrides.
+///
+/// Computes all signatures against the unmodified `tx` first, then applies all writes atomically.
 pub fn sign_all_with_sighash_codes(
     tx_json: &TxJson,
     tx: &mut Transaction,
@@ -365,19 +946,91 @@ pub fn sign_all_with_sighash_codes(
     sighash_codes: &[u32],
 ) -> Result<SignOutcome> {
     let mut outcome = SignOutcome::default();
+    let mut pending: Vec<PendingInputWrite> = Vec::new();
+    let network = keys.first().map(|k| k.network).unwrap_or(Network::Bitcoin);
+
     for (index, input) in tx_json.input.iter().enumerate() {
-        let sighash_code = match sighash_codes.get(index).copied() {
-            Some(c) => parse_sighash_code(c)
-                .map_err(|e| Error::owned(format!("input #{index}: {e}")))?,
-            None => resolve_input_sighash_code(input, None)
-                .map_err(|e| Error::owned(format!("input #{index}: {e}")))?,
+        let forced_code = match sighash_codes.get(index).copied() {
+            Some(c) => Some(
+                parse_sighash_code(c)
+                    .map_err(|e| Error::owned(format!("input #{index}: {e}")))?,
+            ),
+            None => None,
         };
+
+        if input.has_placeholders() {
+            let plan = analyze_template_input(input, forced_code)
+                .map_err(|e| Error::owned(format!("input #{index}: {e}")))?;
+
+            // All slots must have a matching key for full transaction signing.
+            let mut slot_keys = Vec::with_capacity(plan.slots.len());
+            let mut missing_any = false;
+            for slot in &plan.slots {
+                match find_key_for_pubkey(&slot.placeholder.pubkey_bytes, keys) {
+                    Some(ki) => slot_keys.push(ki),
+                    None => {
+                        missing_any = true;
+                        break;
+                    }
+                }
+            }
+            if missing_any {
+                outcome.unrecognized.push(index);
+                continue;
+            }
+
+            let (script_sig, witness, signed_slots) = compute_template_unlock(
+                tx,
+                index,
+                input,
+                &plan,
+                &slot_keys,
+                keys,
+            )?;
+
+            let address = Address::from_script(plan.prev_script.as_script(), network)
+                .ok()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            let first_sh = signed_slots
+                .first()
+                .map(|s| s.sighash)
+                .unwrap_or(EcdsaSighashType::All.to_u32());
+            let first_ki = slot_keys[0];
+
+            pending.push(PendingInputWrite {
+                index,
+                script_sig,
+                witness,
+                result: SignResult {
+                    index,
+                    key_index: first_ki,
+                    input_type: plan.input_type,
+                    address,
+                    amount: input.prev_amount,
+                    sighash_type: first_sh,
+                    slots_signed: signed_slots,
+                },
+            });
+            continue;
+        }
+
+        if input.has_explicit_unlock() {
+            outcome.kept.push(index);
+            continue;
+        }
+
         match &input.prev_script_pub_key {
             Some(hex_spk) => {
+                let sighash_code = match forced_code {
+                    Some(c) => c,
+                    None => resolve_input_sighash_code(input, None)
+                        .map_err(|e| Error::owned(format!("input #{index}: {e}")))?,
+                };
                 let prev_script = ScriptBuf::from_bytes(parse_hex(hex_spk)?);
                 match classify_any(&prev_script, keys) {
                     Some((key_index, input_type)) => {
-                        let r = sign_input(
+                        let pw = compute_standard_unlock(
                             tx_json,
                             tx,
                             index,
@@ -388,7 +1041,7 @@ pub fn sign_all_with_sighash_codes(
                             sighash_code,
                             key_index,
                         )?;
-                        outcome.signed.push(r);
+                        pending.push(pw);
                     }
                     None => outcome.unrecognized.push(index),
                 }
@@ -396,13 +1049,269 @@ pub fn sign_all_with_sighash_codes(
             None => outcome.kept.push(index),
         }
     }
+
+    for pw in pending {
+        tx.input[pw.index].script_sig = pw.script_sig;
+        tx.input[pw.index].witness = pw.witness;
+        outcome.signed.push(pw.result);
+    }
+
     Ok(outcome)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sign_input(
+/// Perform partial (or complete) signing directly on a `TxJson`, returning an updated `TxJson`
+/// where all matched `@sig:` slots (and matched auto-sign inputs) are replaced with concrete
+/// signatures while unmatched `@sig:` slots remain intact for subsequent cosigners.
+pub fn sign_partial_json(
     tx_json: &TxJson,
-    tx: &mut Transaction,
+    keys: &[LoadedKey],
+    sighash_codes: &[u32],
+) -> Result<PartialSignOutcome> {
+    let base_tx = tx_json.to_transaction()?;
+    let mut updated = tx_json.clone();
+    let mut signed_slots = 0usize;
+    let mut remaining_slots = 0usize;
+    let mut signed_inputs = 0usize;
+    let mut remaining_inputs = 0usize;
+
+    for (index, input) in tx_json.input.iter().enumerate() {
+        let forced_code = match sighash_codes.get(index).copied() {
+            Some(c) => Some(
+                parse_sighash_code(c)
+                    .map_err(|e| Error::owned(format!("input #{index}: {e}")))?,
+            ),
+            None => None,
+        };
+
+        if input.has_placeholders() {
+            let plan = analyze_template_input(input, forced_code)
+                .map_err(|e| Error::owned(format!("input #{index}: {e}")))?;
+
+            let mut input_signed_any = false;
+            let mut input_remaining = 0usize;
+
+            for slot in &plan.slots {
+                if let Some(ki) = find_key_for_pubkey(&slot.placeholder.pubkey_bytes, keys) {
+                    let sig = compute_template_slot_sig(&base_tx, index, input.prev_amount, &plan, slot, &keys[ki])?;
+                    let sig_hex = encode_hex(&sig);
+                    match slot.location {
+                        SlotLocation::Witness => {
+                            updated.input[index].witness[slot.slot_index] = sig_hex;
+                        }
+                        SlotLocation::ScriptSig => {
+                            updated.input[index].script_sig_items[slot.slot_index] = sig_hex;
+                        }
+                    }
+                    signed_slots += 1;
+                    input_signed_any = true;
+                } else {
+                    remaining_slots += 1;
+                    input_remaining += 1;
+                }
+            }
+
+            // Ensure P2SH-SegWit auto-derived redeemScript is persisted into scriptSigItems
+            // so downstream cosigners or to_transaction() always have the exact redeemScript.
+            match &plan.kind {
+                TemplateKind::P2shP2wsh { redeem_script, .. }
+                | TemplateKind::P2shP2wpkh { redeem_script } => {
+                    if updated.input[index].script_sig.trim().is_empty()
+                        && updated.input[index].script_sig_items.is_empty()
+                    {
+                        updated.input[index].script_sig_items =
+                            vec![encode_hex(redeem_script.as_bytes())];
+                    }
+                }
+                _ => {}
+            }
+
+            if input_signed_any {
+                signed_inputs += 1;
+            }
+            if input_remaining > 0 {
+                remaining_inputs += 1;
+            }
+            continue;
+        }
+
+        if input.has_explicit_unlock() {
+            continue;
+        }
+
+        if let Some(hex_spk) = &input.prev_script_pub_key {
+            let sighash_code = match forced_code {
+                Some(c) => c,
+                None => resolve_input_sighash_code(input, None)
+                    .map_err(|e| Error::owned(format!("input #{index}: {e}")))?,
+            };
+            let prev_script = ScriptBuf::from_bytes(parse_hex(hex_spk)?);
+            match classify_any(&prev_script, keys) {
+                Some((key_index, input_type)) => {
+                    let pw = compute_standard_unlock(
+                        tx_json,
+                        &base_tx,
+                        index,
+                        &prev_script,
+                        input.prev_amount,
+                        &keys[key_index],
+                        input_type,
+                        sighash_code,
+                        key_index,
+                    )?;
+                    updated.input[index].script_sig = encode_hex(pw.script_sig.as_bytes());
+                    updated.input[index].script_sig_items.clear();
+                    updated.input[index].witness = pw.witness.iter().map(encode_hex).collect();
+                    signed_slots += 1;
+                    signed_inputs += 1;
+                }
+                None => {
+                    remaining_inputs += 1;
+                }
+            }
+        }
+    }
+
+    let complete = remaining_slots == 0 && remaining_inputs == 0;
+    Ok(PartialSignOutcome {
+        tx_json: updated,
+        signed_slots,
+        remaining_slots,
+        signed_inputs,
+        remaining_inputs,
+        complete,
+    })
+}
+
+fn compute_template_slot_sig(
+    tx: &Transaction,
+    index: usize,
+    amount: Option<u64>,
+    plan: &TemplatePlan,
+    slot: &TemplateSlot,
+    key: &LoadedKey,
+) -> Result<Vec<u8>> {
+    let mut cache = SighashCache::new(tx);
+    let sighash_bytes = match &plan.kind {
+        TemplateKind::P2wsh { witness_script }
+        | TemplateKind::P2shP2wsh { witness_script, .. } => {
+            let amt = Amount::from_sat(amount.ok_or_else(|| {
+                Error::owned(format!("input #{index}: SegWit script signing requires prevAmount"))
+            })?);
+            let sc_bytes = match slot.placeholder.codesep {
+                Some(cs) => &witness_script.as_bytes()[cs..],
+                None => witness_script.as_bytes(),
+            };
+            let sc = Script::from_bytes(sc_bytes);
+            let h = cache
+                .p2wsh_signature_hash(index, sc, amt, slot.sighash)
+                .map_err(|_| Error::msg("p2wsh sighash failed"))?;
+            h.to_byte_array()
+        }
+        TemplateKind::P2shP2wpkh { redeem_script } => {
+            let amt = Amount::from_sat(amount.ok_or_else(|| {
+                Error::owned(format!("input #{index}: P2SH-P2WPKH signing requires prevAmount"))
+            })?);
+            let h = cache
+                .p2wpkh_signature_hash(index, redeem_script.as_script(), amt, slot.sighash)
+                .map_err(|_| Error::msg("p2sh-p2wpkh sighash failed"))?;
+            h.to_byte_array()
+        }
+        TemplateKind::P2sh { redeem_script } => {
+            let sc_bytes = match slot.placeholder.codesep {
+                Some(cs) => &redeem_script.as_bytes()[cs..],
+                None => redeem_script.as_bytes(),
+            };
+            let sc = Script::from_bytes(sc_bytes);
+            let h = cache
+                .legacy_signature_hash(index, sc, slot.sighash.to_u32())
+                .map_err(|_| Error::msg("p2sh legacy sighash failed"))?;
+            h.to_byte_array()
+        }
+    };
+
+    Ok(sign_ecdsa_sighash(&sighash_bytes, &key.secret(), slot.sighash))
+}
+
+fn compute_template_unlock(
+    tx: &Transaction,
+    index: usize,
+    input: &TxInJson,
+    plan: &TemplatePlan,
+    slot_keys: &[usize],
+    keys: &[LoadedKey],
+) -> Result<(ScriptBuf, Witness, Vec<SigSlotInspection>)> {
+    let mut sigs_by_slot: Vec<Vec<u8>> = Vec::with_capacity(plan.slots.len());
+    let mut inspections: Vec<SigSlotInspection> = Vec::with_capacity(plan.slots.len());
+
+    for (slot, &ki) in plan.slots.iter().zip(slot_keys.iter()) {
+        let sig = compute_template_slot_sig(tx, index, input.prev_amount, plan, slot, &keys[ki])?;
+        sigs_by_slot.push(sig);
+        inspections.push(SigSlotInspection {
+            slot_index: slot.slot_index,
+            location: slot.location,
+            pubkey: slot.placeholder.pubkey_hex.clone(),
+            sighash: slot.sighash.to_u32(),
+            sighash_symbol: ecdsa_sighash_symbol(slot.sighash).to_string(),
+            key_index: Some(ki),
+        });
+    }
+
+    match &plan.kind {
+        TemplateKind::P2wsh { .. } => {
+            let mut witness = Witness::new();
+            for (wi, item) in input.witness.iter().enumerate() {
+                if let Some(pos) = plan
+                    .slots
+                    .iter()
+                    .position(|s| s.location == SlotLocation::Witness && s.slot_index == wi)
+                {
+                    witness.push(&sigs_by_slot[pos]);
+                } else {
+                    witness.push(parse_hex(item)?);
+                }
+            }
+            Ok((ScriptBuf::new(), witness, inspections))
+        }
+        TemplateKind::P2shP2wsh { redeem_script, .. }
+        | TemplateKind::P2shP2wpkh { redeem_script } => {
+            let script_sig = encode_minimal_script_sig(&[redeem_script.as_bytes().to_vec()]);
+            let mut witness = Witness::new();
+            for (wi, item) in input.witness.iter().enumerate() {
+                if let Some(pos) = plan
+                    .slots
+                    .iter()
+                    .position(|s| s.location == SlotLocation::Witness && s.slot_index == wi)
+                {
+                    witness.push(&sigs_by_slot[pos]);
+                } else {
+                    witness.push(parse_hex(item)?);
+                }
+            }
+            Ok((script_sig, witness, inspections))
+        }
+        TemplateKind::P2sh { .. } => {
+            let mut items: Vec<Vec<u8>> = Vec::with_capacity(input.script_sig_items.len());
+            for (si, item) in input.script_sig_items.iter().enumerate() {
+                if let Some(pos) = plan
+                    .slots
+                    .iter()
+                    .position(|s| s.location == SlotLocation::ScriptSig && s.slot_index == si)
+                {
+                    items.push(sigs_by_slot[pos].clone());
+                } else {
+                    items.push(parse_hex(item)?);
+                }
+            }
+            let script_sig = encode_minimal_script_sig(&items);
+            Ok((script_sig, Witness::new(), inspections))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_standard_unlock(
+    tx_json: &TxJson,
+    tx: &Transaction,
     index: usize,
     prev_script: &Script,
     amount: Option<u64>,
@@ -410,8 +1319,8 @@ fn sign_input(
     input_type: InputType,
     sighash_code: u32,
     key_index: usize,
-) -> Result<SignResult> {
-    match input_type {
+) -> Result<PendingInputWrite> {
+    let (script_sig, witness) = match input_type {
         InputType::P2wpkh | InputType::P2pkh => {
             let sighash_type = parse_sighash(sighash_code)
                 .map_err(|e| Error::owned(format!("input #{index}: {e}")))?;
@@ -430,44 +1339,50 @@ fn sign_input(
                     let mut witness = Witness::new();
                     witness.push(&signature);
                     witness.push(key.compressed_pubkey_bytes());
-                    tx.input[index].script_sig = ScriptBuf::new();
-                    tx.input[index].witness = witness;
+                    (ScriptBuf::new(), witness)
                 }
                 InputType::P2pkh => {
-                    let mut script_sig = op_push_bytes(&signature);
-                    script_sig.extend(op_push_bytes(&key.pubkey_bytes()));
-                    tx.input[index].script_sig = ScriptBuf::from_bytes(script_sig);
-                    tx.input[index].witness = Witness::new();
+                    let mut ss = op_push_bytes(&signature);
+                    ss.extend(op_push_bytes(&key.pubkey_bytes()));
+                    (ScriptBuf::from_bytes(ss), Witness::new())
                 }
-                InputType::P2tr => unreachable!(),
+                _ => unreachable!(),
             }
         }
         InputType::P2tr => {
             let tap_sh = parse_tap_sighash(sighash_code)
                 .map_err(|e| Error::owned(format!("input #{index}: {e}")))?;
-            let sighash = compute_taproot_key_sighash(tx_json, tx, index, prev_script, amount, tap_sh)?;
+            let sighash =
+                compute_taproot_key_sighash(tx_json, tx, index, prev_script, amount, tap_sh)?;
             let sig_bytes = sign_taproot_key_sighash(&sighash, &key.secret(), tap_sh);
 
             let mut witness = Witness::new();
             witness.push(sig_bytes);
-            tx.input[index].script_sig = ScriptBuf::new();
-            tx.input[index].witness = witness;
+            (ScriptBuf::new(), witness)
         }
-    }
+        _ => unreachable!(),
+    };
 
     let address = match input_type {
         InputType::P2wpkh => key.p2wpkh_address().expect("compressed key").to_string(),
         InputType::P2tr => key.p2tr_address().expect("compressed key").to_string(),
         InputType::P2pkh => key.p2pkh_address().to_string(),
+        _ => unreachable!(),
     };
 
-    Ok(SignResult {
+    Ok(PendingInputWrite {
         index,
-        key_index,
-        input_type,
-        address,
-        amount,
-        sighash_type: sighash_code,
+        script_sig,
+        witness,
+        result: SignResult {
+            index,
+            key_index,
+            input_type,
+            address,
+            amount,
+            sighash_type: sighash_code,
+            slots_signed: Vec::new(),
+        },
     })
 }
 
@@ -496,7 +1411,7 @@ fn compute_ecdsa_sighash(
                 .map_err(|_| Error::msg("legacy sighash failed"))?;
             Ok(h.to_byte_array())
         }
-        InputType::P2tr => unreachable!(),
+        _ => unreachable!(),
     }
 }
 
@@ -556,7 +1471,11 @@ fn compute_taproot_key_sighash(
     }
 }
 
-fn sign_ecdsa_sighash(sighash: &[u8; 32], secret: &SecretKey, sighash_type: EcdsaSighashType) -> Vec<u8> {
+fn sign_ecdsa_sighash(
+    sighash: &[u8; 32],
+    secret: &SecretKey,
+    sighash_type: EcdsaSighashType,
+) -> Vec<u8> {
     let msg = Message::from_digest(*sighash);
     let secp = Secp256k1::signing_only();
     let raw = secp.sign_ecdsa(&msg, secret);

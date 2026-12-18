@@ -95,6 +95,82 @@ pub fn op_push_bytes(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Push-encode `data` following Bitcoin's BIP 62 `SCRIPT_VERIFY_MINIMALDATA` rule:
+/// - `[]` -> `OP_0` (`0x00`)
+/// - `[0x81]` -> `OP_1NEGATE` (`0x4f`)
+/// - `[1..=16]` -> `OP_1..OP_16` (`0x51..0x60`)
+/// - otherwise canonical `OP_PUSHBYTES` / `OP_PUSHDATA1/2/4`.
+pub fn encode_minimal_push(data: &[u8]) -> Vec<u8> {
+    match data {
+        [] => alloc::vec![0x00],
+        [0x81] => alloc::vec![0x4f],
+        [n] if (1..=16).contains(n) => alloc::vec![0x50 + *n],
+        _ => op_push_bytes(data),
+    }
+}
+
+/// Assemble a push-only Legacy `scriptSig` from stack items using BIP 62 MINIMALDATA encoding.
+pub fn encode_minimal_script_sig(items: &[Vec<u8>]) -> ScriptBuf {
+    let mut out = Vec::new();
+    for item in items {
+        out.extend_from_slice(&encode_minimal_push(item));
+    }
+    ScriptBuf::from_bytes(out)
+}
+
+/// If `script` consists of exactly one push-data operation, return the pushed bytes.
+pub fn extract_single_push(script: &Script) -> Option<Vec<u8>> {
+    let b = script.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let op = b[0];
+    match op {
+        0x00 if b.len() == 1 => Some(Vec::new()),
+        0x4f if b.len() == 1 => Some(alloc::vec![0x81]),
+        0x51..=0x60 if b.len() == 1 => Some(alloc::vec![op - 0x50]),
+        0x01..=0x4b => {
+            let n = op as usize;
+            if b.len() == 1 + n {
+                Some(b[1..].to_vec())
+            } else {
+                None
+            }
+        }
+        0x4c => {
+            let n = *b.get(1)? as usize;
+            if b.len() == 2 + n {
+                Some(b[2..].to_vec())
+            } else {
+                None
+            }
+        }
+        0x4d => {
+            if b.len() < 3 {
+                return None;
+            }
+            let n = u16::from_le_bytes([b[1], b[2]]) as usize;
+            if b.len() == 3 + n {
+                Some(b[3..].to_vec())
+            } else {
+                None
+            }
+        }
+        0x4e => {
+            if b.len() < 5 {
+                return None;
+            }
+            let n = u32::from_le_bytes([b[1], b[2], b[3], b[4]]) as usize;
+            if b.len() == 5 + n {
+                Some(b[5..].to_vec())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Construct a canonical `OP_RETURN` script carrying `data`.
 /// If `data` is empty, returns bare `OP_RETURN` (`0x6a`).
 pub fn build_op_return(data: &[u8]) -> ScriptBuf {

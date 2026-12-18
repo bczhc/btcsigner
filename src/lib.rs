@@ -10,5 +10,5 @@ pub mod summary;
 pub use anyhow::{anyhow, Result};
 pub use btcsigner_core::{
     decode, encode_hex, extract_op_return, fee, fmt_btc, key, model, network_name, op_push_bytes,
-    parse_hex, parse_network, script, sha256_hex, sign,
+    parse_hex, parse_network, placeholder, script, sha256_hex, sign,
 };

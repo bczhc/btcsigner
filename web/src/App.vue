@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import type {
   EstimateReport,
+  LoadedPubkeyOption,
   NetworkId,
   TxInJson,
   TxJson,
@@ -30,6 +31,7 @@ import {
   evalSatExpression,
   formatSats,
   isNonAllSighash,
+  isSigPlaceholder,
   newId,
   parseU32,
   parseUInt,
@@ -109,6 +111,7 @@ const showPrettyJson = ref(false)
 const showJsonQr = ref(false)
 const showImportModal = ref(false)
 const showScriptAddrModal = ref(false)
+const loadedPubkeys = ref<LoadedPubkeyOption[]>([])
 
 // Script inspector modal
 const scriptModal = ref({ open: false, title: '', hex: '' })
@@ -248,7 +251,7 @@ const built = computed<BuiltState>(() => {
           }
           if (info.kind !== 'P2WPKH' && info.kind !== 'P2PKH' && info.kind !== 'P2TR') {
             warnings.push(
-              `Input #${i}: 脚本类型为 ${info.kindName}，不支持自动签名（如需透传请切换为「已满足 / 透传」）`,
+              `Input #${i}: 脚本类型为 ${info.kindName}，不支持自动签名（请切换为「自定义脚本」）`,
             )
           }
         } catch {
@@ -275,25 +278,86 @@ const built = computed<BuiltState>(() => {
         sighash: effSh !== defSh ? effSh : undefined,
       })
     } else {
-      const scriptSig = inp.scriptSig.replace(/\s+/g, '').toLowerCase()
-      if (scriptSig && !/^[0-9a-f]*$/.test(scriptSig)) {
+      const spkHex = inp.prevScriptPubKey.replace(/\s+/g, '').toLowerCase()
+      const useRawScriptSig = inp.scriptSigMode === 'raw'
+      const rawScriptSig = useRawScriptSig ? inp.scriptSig.replace(/\s+/g, '').toLowerCase() : ''
+      if (rawScriptSig && (!/^[0-9a-f]*$/.test(rawScriptSig) || rawScriptSig.length % 2 !== 0)) {
         blockingErrors.push(`Input #${i}: scriptSig hex 无效`)
       }
+
+      const scriptSigItems = useRawScriptSig
+        ? []
+        : inp.scriptSigItems.map((item, si) => {
+            const trimmed = item.trim()
+            if (isSigPlaceholder(trimmed)) return trimmed
+            const clean = trimmed.replace(/\s+/g, '').toLowerCase()
+            if (clean && (!/^[0-9a-f]*$/.test(clean) || clean.length % 2 !== 0)) {
+              blockingErrors.push(`Input #${i} scriptSigItems[${si}]: hex 无效`)
+            }
+            return clean
+          })
+
       const witness = inp.witness.map((w, wi) => {
-        const clean = w.replace(/\s+/g, '').toLowerCase()
+        const trimmed = w.trim()
+        if (isSigPlaceholder(trimmed)) return trimmed
+        const clean = trimmed.replace(/\s+/g, '').toLowerCase()
         if (clean && (!/^[0-9a-f]*$/.test(clean) || clean.length % 2 !== 0)) {
-          blockingErrors.push(`Input #${i} witness #${wi}: hex 无效`)
+          blockingErrors.push(`Input #${i} witness[${wi}]: hex 无效`)
         }
         return clean
       })
+
+      const hasSlots =
+        witness.some((w) => isSigPlaceholder(w)) ||
+        scriptSigItems.some((s) => isSigPlaceholder(s))
+      const hasExplicitUnlock =
+        rawScriptSig.length > 0 || scriptSigItems.length > 0 || witness.length > 0
+
+      let spkKind: string | null = null
+      if (hasSlots) {
+        if (!spkHex) {
+          blockingErrors.push(`Input #${i}: 含 @sig 占位符时必须提供 prevScriptPubKey`)
+        } else {
+          try {
+            const info = inspectScriptHex(spkHex, network.value)
+            spkKind = info.kind
+            if (info.kind !== 'P2WSH' && info.kind !== 'P2SH') {
+              blockingErrors.push(
+                `Input #${i}: @sig 占位符仅支持 P2WSH / P2SH / P2SH-P2WSH / P2SH-P2WPKH（当前为 ${info.kindName}）`,
+              )
+            }
+            if (info.kind === 'P2WSH' && prevAmt === undefined) {
+              blockingErrors.push(`Input #${i}: P2WSH 签名必须填写 prevAmount`)
+            }
+          } catch {
+            blockingErrors.push(`Input #${i}: prevScriptPubKey hex 无效`)
+          }
+        }
+      } else if (spkHex && (!/^[0-9a-f]*$/.test(spkHex) || spkHex.length % 2 !== 0)) {
+        blockingErrors.push(`Input #${i}: prevScriptPubKey hex 无效`)
+      }
+
+      const effSh = hasSlots ? effectiveSighash(inp.sighash, spkKind) : 0x01
+      if (hasSlots && isNonAllSighash(effSh)) {
+        warnings.push(
+          `Input #${i}: 默认 SigHash 使用非 SIGHASH_ALL（${sighashShortName(effSh)} / 0x${effSh.toString(16).padStart(2, '0')}）`,
+        )
+      }
+
+      // When custom mode has no @sig AND no explicit unlock items (e.g. empty-unlock P2A),
+      // omit prevScriptPubKey so core treats it as already-satisfied passthrough.
+      const exportedSpk = hasSlots || hasExplicitUnlock ? spkHex || undefined : undefined
 
       txIns.push({
         outpointTxId: txid,
         outpointIndex: vout ?? 0,
         sequence: seq ?? 0xfffffffd,
-        scriptSig,
+        scriptSig: rawScriptSig,
+        scriptSigItems: scriptSigItems.length > 0 ? scriptSigItems : undefined,
         witness,
+        prevScriptPubKey: exportedSpk,
         prevAmount: prevAmt ?? undefined,
+        sighash: hasSlots && effSh !== 0x01 ? effSh : undefined,
       })
     }
   }
@@ -301,7 +365,7 @@ const built = computed<BuiltState>(() => {
   // BIP341: non-ANYONECANPAY P2TR signing commits to prevScriptPubKey + prevAmount of ALL inputs
   for (let i = 0; i < txIns.length; i++) {
     const ti = txIns[i]
-    if (!ti.prevScriptPubKey) continue
+    if (inputs.value[i]?.mode !== 'sign' || !ti.prevScriptPubKey) continue
     try {
       const info = inspectScriptHex(ti.prevScriptPubKey, network.value)
       if (info.kind === 'P2TR') {
@@ -450,6 +514,15 @@ const built = computed<BuiltState>(() => {
         warnings.push(`Output #${oc.index} 低于 ${oc.kindName} Dust 阈值（${oc.dustLimit} sat）`)
       }
     }
+    for (const ic of report.inputs) {
+      if (ic.templateSlots > 0) {
+        for (const shCode of ic.nonAllSighashes) {
+          warnings.push(
+            `Input #${ic.index}: @sig 槽使用非 SIGHASH_ALL（${sighashShortName(shCode)} / 0x${shCode.toString(16).padStart(2, '0')}）`,
+          )
+        }
+      }
+    }
     if (est.hasUnknownInputWeight) {
       warnings.push('含非标准待签输入，预估 vsize 仅供参考')
     }
@@ -540,19 +613,29 @@ function downloadJson() {
 }
 
 function convertImportedInputs(txJson: TxJson): UiInput[] {
-  return txJson.in.map((i) => ({
-    id: newId(),
-    mode: i.prevScriptPubKey ? 'sign' : 'passthrough',
-    outpointTxId: i.outpointTxId,
-    outpointIndex: String(i.outpointIndex),
-    sequence: String(i.sequence),
-    prevScriptPubKey: i.prevScriptPubKey ?? '',
-    prevAmount: i.prevAmount !== undefined ? String(i.prevAmount) : '',
-    sighash: i.sighash ?? null,
-    scriptSig: i.scriptSig,
-    witness: [...i.witness],
-    showAdvanced: false,
-  }))
+  return txJson.in.map((i) => {
+    const items = i.scriptSigItems ?? []
+    const hasRawScriptSig = Boolean(i.scriptSig?.trim())
+    const hasPh =
+      i.witness.some((w) => isSigPlaceholder(w)) || items.some((s) => isSigPlaceholder(s))
+    const hasUnlock = hasRawScriptSig || items.length > 0 || i.witness.length > 0
+    const mode: UiInput['mode'] = hasPh || hasUnlock || !i.prevScriptPubKey ? 'custom' : 'sign'
+    return {
+      id: newId(),
+      mode,
+      outpointTxId: i.outpointTxId,
+      outpointIndex: String(i.outpointIndex),
+      sequence: String(i.sequence),
+      prevScriptPubKey: i.prevScriptPubKey ?? '',
+      prevAmount: i.prevAmount !== undefined ? String(i.prevAmount) : '',
+      sighash: i.sighash ?? null,
+      scriptSig: i.scriptSig ?? '',
+      scriptSigItems: [...items],
+      scriptSigMode: hasRawScriptSig && items.length === 0 ? 'raw' : 'items',
+      witness: [...i.witness],
+      showAdvanced: false,
+    }
+  })
 }
 
 function convertImportedOutputs(txJson: TxJson): UiOutput[] {
@@ -627,6 +710,11 @@ function onUpdateInputSighash(payload: { index: number; sighash: number | null }
   inputs.value = inputs.value.map((inp, idx) =>
     idx === payload.index ? { ...inp, sighash: payload.sighash } : inp,
   )
+}
+
+function onLoadPartialJson(txJson: TxJson) {
+  onImportJson({ txJson, append: false })
+  notify('已将半签名 JSON 载入编辑器')
 }
 
 function onUseScriptAddress(payload: {
@@ -764,6 +852,7 @@ function resetTx() {
           v-model:lock-time="lockTime"
           :network="network"
           :api-base-url="apiBaseUrl"
+          :loaded-pubkeys="loadedPubkeys"
           @inspect="openScriptInspector"
           @notify="notify"
         />
@@ -865,6 +954,8 @@ function resetTx() {
                 :blocking-errors="built.blockingErrors"
                 @signed="(hex) => (signedHex = hex)"
                 @update-sighash="onUpdateInputSighash"
+                @update-keys="(ks) => (loadedPubkeys = ks)"
+                @load-partial-json="onLoadPartialJson"
                 @notify="notify"
               />
             </template>

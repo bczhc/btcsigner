@@ -19,6 +19,58 @@ export const SIGHASH_OPTIONS_P2TR = [
   ...SIGHASH_OPTIONS,
 ] as const
 
+export const SIG_SYMBOL_OPTIONS = [
+  { value: '', label: '默认 (继承)' },
+  { value: 'all', label: 'all (ALL)' },
+  { value: 'none', label: 'none (NONE)' },
+  { value: 'single', label: 'single (SINGLE)' },
+  { value: 'allacp', label: 'allacp (ALL|ACP)' },
+  { value: 'noneacp', label: 'noneacp (NONE|ACP)' },
+  { value: 'singleacp', label: 'singleacp (SINGLE|ACP)' },
+] as const
+
+export function isSigPlaceholder(raw: string): boolean {
+  return raw.trim().toLowerCase().startsWith('@sig:')
+}
+
+export interface ParsedSigSlotUi {
+  pubkey: string
+  sighashSym: string
+  codesep: string
+}
+
+export function parseSigPlaceholderUi(raw: string): ParsedSigSlotUi | null {
+  const t = raw.trim()
+  if (!t.toLowerCase().startsWith('@sig:')) return null
+  const parts = t.slice(5).split(':')
+  const pubkey = (parts[0] ?? '').trim()
+  let sighashSym = ''
+  let codesep = ''
+  for (let i = 1; i < parts.length; i++) {
+    const p = parts[i].trim()
+    if (!p) continue
+    if (p.toLowerCase().startsWith('cs=')) {
+      codesep = p.slice(3).trim()
+    } else {
+      sighashSym = p.toLowerCase()
+    }
+  }
+  return { pubkey, sighashSym, codesep }
+}
+
+export function formatSigPlaceholderUi(
+  pubkey: string,
+  sighashSym: string,
+  codesep = '',
+): string {
+  let out = `@sig:${pubkey.trim().toLowerCase()}`
+  const sym = sighashSym.trim().toLowerCase()
+  if (sym) out += `:${sym}`
+  const cs = codesep.trim()
+  if (cs) out += `:cs=${cs}`
+  return out
+}
+
 export function defaultSighashForKind(kind?: string | null): number {
   return kind === 'P2TR' ? 0x00 : 0x01
 }

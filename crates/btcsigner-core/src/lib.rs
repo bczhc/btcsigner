@@ -12,6 +12,7 @@ pub mod fee;
 pub mod hex_util;
 pub mod key;
 pub mod model;
+pub mod placeholder;
 pub mod script;
 pub mod sign;
 
@@ -184,6 +185,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
                     prev_amount: Some(50_000),
@@ -196,6 +198,7 @@ mod tests {
                     outpoint_index: 1,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec!["deadbeef".to_string()],
                     prev_script_pub_key: None,
                     prev_amount: Some(10_000),
@@ -208,6 +211,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(other_spk.as_bytes())),
                     prev_amount: Some(20_000),
@@ -360,6 +364,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(p2tr_spk.as_bytes())),
                     prev_amount: Some(50_000),
@@ -373,6 +378,7 @@ mod tests {
                     outpoint_index: 1,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(p2tr_spk.as_bytes())),
                     prev_amount: Some(30_000),
@@ -386,6 +392,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(p2wpkh_spk.as_bytes())),
                     prev_amount: Some(20_000),
@@ -484,6 +491,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(p2tr_spk.as_bytes())),
                     prev_amount: Some(50_000),
@@ -496,6 +504,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec!["deadbeef".to_string()],
                     prev_script_pub_key: None,
                     prev_amount: None,
@@ -544,6 +553,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(spk_k.as_bytes())),
                     prev_amount: Some(10_000),
@@ -616,6 +626,7 @@ mod tests {
                         outpoint_index: 0,
                         sequence: 0xffff_fffd,
                         script_sig: String::new(),
+                        script_sig_items: vec![],
                         witness: vec![],
                         prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
                         prev_amount: Some(50_000),
@@ -628,6 +639,7 @@ mod tests {
                         outpoint_index: 1,
                         sequence: 0xffff_fffd,
                         script_sig: String::new(),
+                        script_sig_items: vec![],
                         witness: vec![],
                         prev_script_pub_key: Some(encode_hex(spk2.as_bytes())),
                         prev_amount: Some(25_000),
@@ -747,6 +759,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(spk2.as_bytes())),
                     prev_amount: Some(10_000),
@@ -759,6 +772,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
                     prev_amount: Some(50_000),
@@ -786,6 +800,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
                     prev_amount: Some(50_000),
@@ -798,6 +813,7 @@ mod tests {
                     outpoint_index: 0,
                     sequence: 0xffff_fffd,
                     script_sig: String::new(),
+                    script_sig_items: vec![],
                     witness: vec!["deadbeef".to_string()],
                     prev_script_pub_key: None,
                     prev_amount: Some(10_000),
@@ -831,6 +847,7 @@ mod tests {
                 outpoint_index: 0,
                 sequence: 0xffff_fffd,
                 script_sig: String::new(),
+                script_sig_items: vec![],
                 witness: vec![],
                 prev_script_pub_key: Some(encode_hex(spk2.as_bytes())),
                 prev_amount: Some(20_000),
@@ -869,6 +886,7 @@ mod tests {
                 outpoint_index: 0,
                 sequence: 0xffff_fffd,
                 script_sig: String::new(),
+                script_sig_items: vec![],
                 witness: vec![],
                 prev_script_pub_key: Some(encode_hex(script_path_spk.as_bytes())),
                 prev_amount: Some(50_000),
@@ -904,6 +922,7 @@ mod tests {
                 outpoint_index: 0,
                 sequence: 0xffff_fffd,
                 script_sig: String::new(),
+                script_sig_items: vec![],
                 witness: vec![],
                 prev_script_pub_key: Some(encode_hex(spk_t4.as_bytes())),
                 prev_amount: Some(50_000),
@@ -919,5 +938,574 @@ mod tests {
         assert_eq!(out_t4.signed.len(), 1);
         assert_eq!(out_t4.signed[0].address, addr_t4);
         assert_eq!(t4_tx.input[0].witness.nth(0).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn placeholder_syntax_and_minimaldata() {
+        use crate::placeholder::{
+            ecdsa_sighash_symbol, format_sig_placeholder, parse_ecdsa_sighash_symbol,
+            parse_sig_placeholder, parse_sighash_code_or_symbol,
+        };
+        use crate::script::{encode_minimal_push, extract_single_push};
+
+        let key = test_key(Network::Bitcoin);
+        let pk_hex = key.compressed_pubkey_hex();
+
+        // Symbolic sighash parsing (canonical + aliases + case-insensitive)
+        assert_eq!(parse_ecdsa_sighash_symbol("all").unwrap(), EcdsaSighashType::All);
+        assert_eq!(parse_ecdsa_sighash_symbol("NONE").unwrap(), EcdsaSighashType::None);
+        assert_eq!(parse_ecdsa_sighash_symbol("single").unwrap(), EcdsaSighashType::Single);
+        assert_eq!(
+            parse_ecdsa_sighash_symbol("allacp").unwrap(),
+            EcdsaSighashType::AllPlusAnyoneCanPay
+        );
+        assert_eq!(
+            parse_ecdsa_sighash_symbol("ALL_ACP").unwrap(),
+            EcdsaSighashType::AllPlusAnyoneCanPay
+        );
+        assert_eq!(
+            parse_ecdsa_sighash_symbol("noneacp").unwrap(),
+            EcdsaSighashType::NonePlusAnyoneCanPay
+        );
+        assert_eq!(
+            parse_ecdsa_sighash_symbol("single|acp").unwrap(),
+            EcdsaSighashType::SinglePlusAnyoneCanPay
+        );
+        assert!(parse_ecdsa_sighash_symbol("default").is_err());
+        assert!(parse_ecdsa_sighash_symbol("0x81").is_err());
+
+        assert_eq!(ecdsa_sighash_symbol(EcdsaSighashType::AllPlusAnyoneCanPay), "allacp");
+        assert_eq!(parse_sighash_code_or_symbol("default").unwrap(), 0x00);
+        assert_eq!(parse_sighash_code_or_symbol("allacp").unwrap(), 0x81);
+        assert_eq!(parse_sighash_code_or_symbol("0x82").unwrap(), 0x82);
+        assert_eq!(parse_sighash_code_or_symbol("3").unwrap(), 0x03);
+
+        // Placeholder parse + canonical format
+        let ph1 = parse_sig_placeholder(&alloc::format!("@sig:{pk_hex}")).unwrap();
+        assert_eq!(ph1.pubkey_hex, pk_hex);
+        assert_eq!(ph1.sighash, None);
+        assert_eq!(ph1.codesep, None);
+
+        let ph2 = parse_sig_placeholder(&alloc::format!("@SIG:{pk_hex}:ALLACP:cs=12")).unwrap();
+        assert_eq!(ph2.sighash, Some(EcdsaSighashType::AllPlusAnyoneCanPay));
+        assert_eq!(ph2.codesep, Some(12));
+        assert_eq!(
+            format_sig_placeholder(&pk_hex, ph2.sighash, ph2.codesep),
+            alloc::format!("@sig:{pk_hex}:allacp:cs=12")
+        );
+
+        // Invalid placeholders rejected
+        assert!(parse_sig_placeholder("@sig:").is_err());
+        assert!(parse_sig_placeholder("@sig:deadbeef").is_err());
+        assert!(parse_sig_placeholder(&alloc::format!("@sig:{pk_hex}:default")).is_err());
+        assert!(parse_sig_placeholder(&alloc::format!("@sig:{pk_hex}:all:none")).is_err());
+
+        // BIP62 MINIMALDATA push encoding + single-push extraction
+        assert_eq!(encode_minimal_push(&[]), vec![0x00]);
+        assert_eq!(encode_minimal_push(&[0x81]), vec![0x4f]);
+        assert_eq!(encode_minimal_push(&[0x01]), vec![0x51]);
+        assert_eq!(encode_minimal_push(&[0x10]), vec![0x60]);
+        assert_eq!(encode_minimal_push(&[0x00]), vec![0x01, 0x00]);
+        assert_eq!(encode_minimal_push(&[0x11]), vec![0x01, 0x11]);
+
+        let pushed = bitcoin::ScriptBuf::from_bytes(encode_minimal_push(&[0xab; 34]));
+        assert_eq!(extract_single_push(pushed.as_script()), Some(vec![0xab; 34]));
+    }
+
+    #[test]
+    fn template_p2wsh_p2sh_nested_and_partial_signing() {
+        use crate::sign::{collect_non_all_sighashes, sign_partial_json};
+
+        let verify_secp = secp256k1::Secp256k1::verification_only();
+        let key_a = LoadedKey::from_secret([0x11; 32], Network::Bitcoin).unwrap();
+        let key_b = LoadedKey::from_secret([0x22; 32], Network::Bitcoin).unwrap();
+        let key_c = LoadedKey::from_secret([0x33; 32], Network::Bitcoin).unwrap();
+        let pk_a = key_a.compressed_pubkey_hex();
+        let pk_b = key_b.compressed_pubkey_hex();
+        let pk_c = key_c.compressed_pubkey_hex();
+
+        // 1. P2WSH 2-of-3 multisig: OP_2 <pkA> <pkB> <pkC> OP_3 OP_CHECKMULTISIG
+        let mut ws_2of3 = vec![0x52]; // OP_2
+        ws_2of3.extend(crate::op_push_bytes(&key_a.compressed_pubkey_bytes()));
+        ws_2of3.extend(crate::op_push_bytes(&key_b.compressed_pubkey_bytes()));
+        ws_2of3.extend(crate::op_push_bytes(&key_c.compressed_pubkey_bytes()));
+        ws_2of3.push(0x53); // OP_3
+        ws_2of3.push(0xae); // OP_CHECKMULTISIG
+        let ws_2of3_script = bitcoin::ScriptBuf::from_bytes(ws_2of3);
+        let p2wsh_spk = bitcoin::ScriptBuf::new_p2wsh(&ws_2of3_script.wscript_hash());
+
+        // 2. Legacy P2SH 2-of-2 multisig: OP_2 <pkA> <pkB> OP_2 OP_CHECKMULTISIG
+        let mut rs_2of2 = vec![0x52];
+        rs_2of2.extend(crate::op_push_bytes(&key_a.compressed_pubkey_bytes()));
+        rs_2of2.extend(crate::op_push_bytes(&key_b.compressed_pubkey_bytes()));
+        rs_2of2.push(0x52);
+        rs_2of2.push(0xae);
+        let rs_2of2_script = bitcoin::ScriptBuf::from_bytes(rs_2of2);
+        let p2sh_spk = bitcoin::ScriptBuf::new_p2sh(&rs_2of2_script.script_hash());
+
+        // 3. P2SH-P2WSH (auto-derived redeemScript: empty scriptSig & scriptSigItems!)
+        let mut ws_htlc = vec![0x63]; // OP_IF
+        ws_htlc.extend(crate::op_push_bytes(&key_b.compressed_pubkey_bytes()));
+        ws_htlc.push(0xac); // OP_CHECKSIG
+        ws_htlc.push(0x67); // OP_ELSE
+        ws_htlc.extend(crate::op_push_bytes(&key_c.compressed_pubkey_bytes()));
+        ws_htlc.push(0xac); // OP_CHECKSIG
+        ws_htlc.push(0x68); // OP_ENDIF
+        let ws_htlc_script = bitcoin::ScriptBuf::from_bytes(ws_htlc);
+        let p2sh_p2wsh_redeem = bitcoin::ScriptBuf::new_p2wsh(&ws_htlc_script.wscript_hash());
+        let p2sh_p2wsh_spk = bitcoin::ScriptBuf::new_p2sh(&p2sh_p2wsh_redeem.script_hash());
+
+        // 4. P2SH-P2WPKH (auto-derived redeemScript)
+        let p2sh_p2wpkh_redeem = key_c.p2wpkh_script();
+        let p2sh_p2wpkh_spk = bitcoin::ScriptBuf::new_p2sh(&p2sh_p2wpkh_redeem.script_hash());
+
+        // 5. P2TR key-path + Passthrough WITH prevScriptPubKey (tests BIP341 Prevouts::All coexistence!)
+        let p2tr_spk = key_a.p2tr_script();
+        let op_true_ws = bitcoin::ScriptBuf::from_bytes(vec![0x51]); // OP_TRUE
+        let op_true_p2wsh = bitcoin::ScriptBuf::new_p2wsh(&op_true_ws.wscript_hash());
+
+        let tx_json = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![
+                // Input #0: P2WSH 2-of-3 with A (default ALL) + C (symbolic allacp)
+                TxInJson {
+                    outpoint_tx_id:
+                        "1111111111111111111111111111111111111111111111111111111111111111"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    script_sig_items: vec![],
+                    witness: vec![
+                        String::new(),
+                        alloc::format!("@sig:{pk_a}"),
+                        alloc::format!("@sig:{pk_c}:allacp"),
+                        encode_hex(ws_2of3_script.as_bytes()),
+                    ],
+                    prev_script_pub_key: Some(encode_hex(p2wsh_spk.as_bytes())),
+                    prev_amount: Some(100_000),
+                    sighash: None,
+                },
+                // Input #1: Legacy P2SH 2-of-2 with scriptSigItems
+                TxInJson {
+                    outpoint_tx_id:
+                        "2222222222222222222222222222222222222222222222222222222222222222"
+                            .to_string(),
+                    outpoint_index: 1,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    script_sig_items: vec![
+                        String::new(),
+                        alloc::format!("@sig:{pk_a}"),
+                        alloc::format!("@sig:{pk_b}:noneacp"),
+                        encode_hex(rs_2of2_script.as_bytes()),
+                    ],
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(p2sh_spk.as_bytes())),
+                    prev_amount: Some(50_000),
+                    sighash: None,
+                },
+                // Input #2: P2SH-P2WSH (OP_IF branch = "01", auto-derived redeemScript)
+                TxInJson {
+                    outpoint_tx_id:
+                        "3333333333333333333333333333333333333333333333333333333333333333"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    script_sig_items: vec![],
+                    witness: vec![
+                        alloc::format!("@sig:{pk_b}"),
+                        "01".to_string(),
+                        encode_hex(ws_htlc_script.as_bytes()),
+                    ],
+                    prev_script_pub_key: Some(encode_hex(p2sh_p2wsh_spk.as_bytes())),
+                    prev_amount: Some(40_000),
+                    sighash: None,
+                },
+                // Input #3: P2SH-P2WPKH (auto-derived redeemScript)
+                TxInJson {
+                    outpoint_tx_id:
+                        "4444444444444444444444444444444444444444444444444444444444444444"
+                            .to_string(),
+                    outpoint_index: 2,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    script_sig_items: vec![],
+                    witness: vec![alloc::format!("@sig:{pk_c}"), pk_c.clone()],
+                    prev_script_pub_key: Some(encode_hex(p2sh_p2wpkh_spk.as_bytes())),
+                    prev_amount: Some(30_000),
+                    sighash: None,
+                },
+                // Input #4: P2TR key-path (non-ACP, requires all prevouts!)
+                TxInJson {
+                    outpoint_tx_id:
+                        "5555555555555555555555555555555555555555555555555555555555555555"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    script_sig_items: vec![],
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(p2tr_spk.as_bytes())),
+                    prev_amount: Some(25_000),
+                    sighash: None,
+                },
+                // Input #5: Passthrough WITH prevScriptPubKey & prevAmount (satisfies BIP341 Prevouts::All!)
+                TxInJson {
+                    outpoint_tx_id:
+                        "6666666666666666666666666666666666666666666666666666666666666666"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    script_sig_items: vec![],
+                    witness: vec![encode_hex(op_true_ws.as_bytes())],
+                    prev_script_pub_key: Some(encode_hex(op_true_p2wsh.as_bytes())),
+                    prev_amount: Some(5_000),
+                    sighash: None,
+                },
+            ],
+            out: vec![TxOutJson {
+                amount: 245_000,
+                script_pub_key: encode_hex(p2tr_spk.as_bytes()),
+            }],
+        };
+
+        // Check non-ALL sighash detection across template slots
+        let non_all = collect_non_all_sighashes(&tx_json).unwrap();
+        assert_eq!(non_all, vec![(0, 0x81), (1, 0x82)]);
+
+        // Dry-run with only Key A -> Input #0 & #1 PartialKey, #4 Signable, #5 Satisfied
+        let insp_a = inspect_inputs(&tx_json, &[key_a], Network::Bitcoin);
+        assert!(matches!(
+            insp_a[0].status,
+            InputMatchStatus::PartialKey {
+                input_type: InputType::P2wsh,
+                ..
+            }
+        ));
+        assert!(matches!(
+            insp_a[1].status,
+            InputMatchStatus::PartialKey {
+                input_type: InputType::P2sh,
+                ..
+            }
+        ));
+        assert!(matches!(
+            insp_a[2].status,
+            InputMatchStatus::MissingKey {
+                input_type: InputType::P2shP2wsh,
+                ..
+            }
+        ));
+        assert!(matches!(
+            insp_a[3].status,
+            InputMatchStatus::MissingKey {
+                input_type: InputType::P2shP2wpkh,
+                ..
+            }
+        ));
+        assert!(matches!(
+            insp_a[4].status,
+            InputMatchStatus::Signable {
+                input_type: InputType::P2tr,
+                ..
+            }
+        ));
+        assert_eq!(insp_a[5].status, InputMatchStatus::Satisfied);
+
+        // Estimate vsize before signing
+        let est = estimate_tx(&tx_json).unwrap();
+        assert!(!est.has_unknown_input_weight);
+
+        // Multi-party partial signing: Party A -> Party B -> Party C!
+        let key_a = LoadedKey::from_secret([0x11; 32], Network::Bitcoin).unwrap();
+        let part_a = sign_partial_json(&tx_json, &[key_a], &[]).unwrap();
+        assert!(!part_a.complete);
+        assert_eq!(part_a.signed_slots, 3); // #0[1], #1[1], #4(P2TR)
+        assert_eq!(part_a.remaining_slots, 4); // #0[2], #1[2], #2[0], #3[0]
+
+        let part_b = sign_partial_json(&part_a.tx_json, &[key_b], &[]).unwrap();
+        assert!(!part_b.complete);
+        assert_eq!(part_b.signed_slots, 2); // #1[2], #2[0]
+        assert_eq!(part_b.remaining_slots, 2); // #0[2], #3[0]
+
+        // Final signer (Party C) uses sign_all directly (just like Pico / CLI!)
+        let mut tx = part_b.tx_json.to_transaction().unwrap();
+        let out_c = sign_all(&part_b.tx_json, &mut tx, &[key_c], EcdsaSighashType::All).unwrap();
+        assert_eq!(out_c.signed.len(), 2); // #0 and #3
+        assert_eq!(out_c.kept, vec![1, 2, 4, 5]);
+        assert!(out_c.unrecognized.is_empty());
+
+        // Verify ALL signatures in the final transaction cryptographically!
+        let key_a = LoadedKey::from_secret([0x11; 32], Network::Bitcoin).unwrap();
+        let key_b = LoadedKey::from_secret([0x22; 32], Network::Bitcoin).unwrap();
+        let key_c = LoadedKey::from_secret([0x33; 32], Network::Bitcoin).unwrap();
+
+        let mut cache = SighashCache::new(&tx);
+
+        // Input #0 (P2WSH): sigA (ALL) + sigC (ALL|ACP)
+        let w0: alloc::vec::Vec<&[u8]> = tx.input[0].witness.iter().collect();
+        assert_eq!(w0.len(), 4);
+        assert!(w0[0].is_empty());
+        assert_eq!(w0[3], ws_2of3_script.as_bytes());
+        assert_eq!(*w0[1].last().unwrap(), 0x01);
+        assert_eq!(*w0[2].last().unwrap(), 0x81);
+        let sh0_a = cache
+            .p2wsh_signature_hash(0, ws_2of3_script.as_script(), Amount::from_sat(100_000), EcdsaSighashType::All)
+            .unwrap();
+        let sig0_a = secp256k1::ecdsa::Signature::from_der(&w0[1][..w0[1].len() - 1]).unwrap();
+        verify_secp
+            .verify_ecdsa(&Message::from_digest(sh0_a.to_byte_array()), &sig0_a, &key_a.public.inner)
+            .unwrap();
+        let sh0_c = cache
+            .p2wsh_signature_hash(
+                0,
+                ws_2of3_script.as_script(),
+                Amount::from_sat(100_000),
+                EcdsaSighashType::AllPlusAnyoneCanPay,
+            )
+            .unwrap();
+        let sig0_c = secp256k1::ecdsa::Signature::from_der(&w0[2][..w0[2].len() - 1]).unwrap();
+        verify_secp
+            .verify_ecdsa(&Message::from_digest(sh0_c.to_byte_array()), &sig0_c, &key_c.public.inner)
+            .unwrap();
+
+        // Input #1 (Legacy P2SH): scriptSig starts with OP_0 (0x00), verify both ECDSA sigs
+        let ss1 = tx.input[1].script_sig.as_bytes();
+        assert_eq!(ss1[0], 0x00); // OP_0 NULLDUMMY
+        let mut cursor = 1usize;
+        let len1_a = ss1[cursor] as usize;
+        let raw1_a = &ss1[cursor + 1..cursor + 1 + len1_a];
+        cursor += 1 + len1_a;
+        let len1_b = ss1[cursor] as usize;
+        let raw1_b = &ss1[cursor + 1..cursor + 1 + len1_b];
+        assert_eq!(*raw1_a.last().unwrap(), 0x01);
+        assert_eq!(*raw1_b.last().unwrap(), 0x82);
+        let sh1_a = cache.legacy_signature_hash(1, rs_2of2_script.as_script(), 0x01).unwrap();
+        let sig1_a = secp256k1::ecdsa::Signature::from_der(&raw1_a[..raw1_a.len() - 1]).unwrap();
+        verify_secp
+            .verify_ecdsa(&Message::from_digest(sh1_a.to_byte_array()), &sig1_a, &key_a.public.inner)
+            .unwrap();
+        let sh1_b = cache.legacy_signature_hash(1, rs_2of2_script.as_script(), 0x82).unwrap();
+        let sig1_b = secp256k1::ecdsa::Signature::from_der(&raw1_b[..raw1_b.len() - 1]).unwrap();
+        verify_secp
+            .verify_ecdsa(&Message::from_digest(sh1_b.to_byte_array()), &sig1_b, &key_b.public.inner)
+            .unwrap();
+
+        // Input #2 (P2SH-P2WSH): scriptSig is 35B push of 0020<sha256(ws)>
+        assert_eq!(tx.input[2].script_sig.len(), 35);
+        assert_eq!(tx.input[2].script_sig.as_bytes()[0], 0x22);
+        assert_eq!(&tx.input[2].script_sig.as_bytes()[1..], p2sh_p2wsh_redeem.as_bytes());
+        let w2: alloc::vec::Vec<&[u8]> = tx.input[2].witness.iter().collect();
+        assert_eq!(w2.len(), 3);
+        assert_eq!(w2[1], &[0x01]);
+        let sh2_b = cache
+            .p2wsh_signature_hash(2, ws_htlc_script.as_script(), Amount::from_sat(40_000), EcdsaSighashType::All)
+            .unwrap();
+        let sig2_b = secp256k1::ecdsa::Signature::from_der(&w2[0][..w2[0].len() - 1]).unwrap();
+        verify_secp
+            .verify_ecdsa(&Message::from_digest(sh2_b.to_byte_array()), &sig2_b, &key_b.public.inner)
+            .unwrap();
+
+        // Input #3 (P2SH-P2WPKH): scriptSig is 23B push of 0014<hash160(pk)>
+        assert_eq!(tx.input[3].script_sig.len(), 23);
+        assert_eq!(tx.input[3].script_sig.as_bytes()[0], 0x16);
+        assert_eq!(&tx.input[3].script_sig.as_bytes()[1..], p2sh_p2wpkh_redeem.as_bytes());
+        let w3: alloc::vec::Vec<&[u8]> = tx.input[3].witness.iter().collect();
+        assert_eq!(w3.len(), 2);
+        let sh3_c = cache
+            .p2wpkh_signature_hash(3, p2sh_p2wpkh_redeem.as_script(), Amount::from_sat(30_000), EcdsaSighashType::All)
+            .unwrap();
+        let sig3_c = secp256k1::ecdsa::Signature::from_der(&w3[0][..w3[0].len() - 1]).unwrap();
+        verify_secp
+            .verify_ecdsa(&Message::from_digest(sh3_c.to_byte_array()), &sig3_c, &key_c.public.inner)
+            .unwrap();
+
+        // Input #4 (P2TR key-path): Schnorr verified against ALL 6 prevouts!
+        let prevouts = [
+            bitcoin::TxOut { value: Amount::from_sat(100_000), script_pubkey: p2wsh_spk.clone() },
+            bitcoin::TxOut { value: Amount::from_sat(50_000), script_pubkey: p2sh_spk.clone() },
+            bitcoin::TxOut { value: Amount::from_sat(40_000), script_pubkey: p2sh_p2wsh_spk.clone() },
+            bitcoin::TxOut { value: Amount::from_sat(30_000), script_pubkey: p2sh_p2wpkh_spk.clone() },
+            bitcoin::TxOut { value: Amount::from_sat(25_000), script_pubkey: p2tr_spk.clone() },
+            bitcoin::TxOut { value: Amount::from_sat(5_000), script_pubkey: op_true_p2wsh.clone() },
+        ];
+        let sh4 = cache
+            .taproot_key_spend_signature_hash(
+                4,
+                &bitcoin::sighash::Prevouts::All(&prevouts),
+                bitcoin::sighash::TapSighashType::Default,
+            )
+            .unwrap();
+        let sig4 = secp256k1::schnorr::Signature::from_slice(tx.input[4].witness.nth(0).unwrap()).unwrap();
+        verify_secp
+            .verify_schnorr(
+                &sig4,
+                &Message::from_digest(sh4.to_byte_array()),
+                &key_a.p2tr_tweaked_pubkey().to_x_only_public_key(),
+            )
+            .unwrap();
+
+        // Input #5 (Passthrough): witness preserved untouched
+        assert_eq!(tx.input[5].witness.nth(0).unwrap(), op_true_ws.as_bytes());
+
+        // Verify vsize estimation accuracy across all 6 mixed inputs
+        let decoded = decode_tx_hex(&encode_hex(&serialize(&tx)), Network::Bitcoin).unwrap();
+        assert!(
+            (est.vsize as i64 - decoded.vsize as i64).abs() <= 6,
+            "estimated vsize {} too far from actual {}",
+            est.vsize,
+            decoded.vsize
+        );
+
+        // Also check single-shot sign_all with all 3 keys produces identical tx!
+        let mut tx_oneshot = tx_json.to_transaction().unwrap();
+        let out_all = sign_all(&tx_json, &mut tx_oneshot, &[key_a, key_b, key_c], EcdsaSighashType::All).unwrap();
+        assert_eq!(out_all.signed.len(), 5);
+        assert_eq!(out_all.kept, vec![5]);
+        assert_eq!(serialize(&tx), serialize(&tx_oneshot));
+    }
+
+    #[test]
+    fn template_rejects_bare_script_p2tr_and_mismatches() {
+        let key = test_key(Network::Bitcoin);
+        let pk_hex = key.compressed_pubkey_hex();
+        let uncomp_hex = encode_hex(&key.uncompressed_pubkey_bytes());
+
+        // 1. Bare P2PK with @sig MUST be rejected
+        let p2pk_spk = bitcoin::ScriptBuf::new_p2pk(&key.public);
+        let bare_json = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: String::new(),
+                script_sig_items: vec![alloc::format!("@sig:{pk_hex}")],
+                witness: vec![],
+                prev_script_pub_key: Some(encode_hex(p2pk_spk.as_bytes())),
+                prev_amount: Some(50_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 49_000,
+                script_pub_key: encode_hex(key.p2wpkh_script().as_bytes()),
+            }],
+        };
+        assert!(crate::sign::validate_tx_sighashes(&bare_json).is_err());
+
+        // 2. P2TR script-path with @sig MUST be rejected
+        let p2tr_script_json = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: String::new(),
+                script_sig_items: vec![],
+                witness: vec![
+                    alloc::format!("@sig:{pk_hex}"),
+                    "51".to_string(),
+                    "c0".to_string(),
+                ],
+                prev_script_pub_key: Some(encode_hex(key.p2tr_script().as_bytes())),
+                prev_amount: Some(50_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 49_000,
+                script_pub_key: encode_hex(key.p2wpkh_script().as_bytes()),
+            }],
+        };
+        assert!(crate::sign::validate_tx_sighashes(&p2tr_script_json).is_err());
+
+        // 3. P2WSH witnessScript SHA256 mismatch MUST be rejected
+        let ws = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+        let wrong_ws = bitcoin::ScriptBuf::from_bytes(vec![0x52]);
+        let p2wsh_spk = bitcoin::ScriptBuf::new_p2wsh(&ws.wscript_hash());
+        let bad_p2wsh = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: String::new(),
+                script_sig_items: vec![],
+                witness: vec![
+                    alloc::format!("@sig:{pk_hex}"),
+                    encode_hex(wrong_ws.as_bytes()),
+                ],
+                prev_script_pub_key: Some(encode_hex(p2wsh_spk.as_bytes())),
+                prev_amount: Some(50_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 49_000,
+                script_pub_key: encode_hex(key.p2wpkh_script().as_bytes()),
+            }],
+        };
+        assert!(crate::sign::validate_tx_sighashes(&bad_p2wsh).is_err());
+
+        // 4. P2WSH with 65-byte uncompressed pubkey MUST be rejected (BIP143 standardness)
+        let uncomp_p2wsh = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: String::new(),
+                script_sig_items: vec![],
+                witness: vec![
+                    alloc::format!("@sig:{uncomp_hex}"),
+                    encode_hex(ws.as_bytes()),
+                ],
+                prev_script_pub_key: Some(encode_hex(p2wsh_spk.as_bytes())),
+                prev_amount: Some(50_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 49_000,
+                script_pub_key: encode_hex(key.p2wpkh_script().as_bytes()),
+            }],
+        };
+        assert!(crate::sign::validate_tx_sighashes(&uncomp_p2wsh).is_err());
+
+        // 5. P2SH redeemScript HASH160 mismatch MUST be rejected
+        let p2sh_spk = bitcoin::ScriptBuf::new_p2sh(&ws.script_hash());
+        let bad_p2sh = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: String::new(),
+                script_sig_items: vec![
+                    alloc::format!("@sig:{pk_hex}"),
+                    encode_hex(wrong_ws.as_bytes()),
+                ],
+                witness: vec![],
+                prev_script_pub_key: Some(encode_hex(p2sh_spk.as_bytes())),
+                prev_amount: Some(50_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 49_000,
+                script_pub_key: encode_hex(key.p2wpkh_script().as_bytes()),
+            }],
+        };
+        assert!(crate::sign::validate_tx_sighashes(&bad_p2sh).is_err());
     }
 }

@@ -24,7 +24,7 @@ extern crate alloc;
 use core::fmt::Write as _;
 
 use bitcoin::consensus::encode::serialize;
-use bitcoin::{EcdsaSighashType, Network, ScriptBuf};
+use bitcoin::{EcdsaSighashType, Network};
 use defmt::{info, unwrap};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
@@ -53,7 +53,6 @@ use btcsigner_pico::display::{draw, I2cBus, Oled};
 use btcsigner_pico::error::{Error, Result};
 use btcsigner_pico::frame_rx::{FrameRx, Verify};
 use btcsigner_pico::key::LoadedKey;
-use btcsigner_pico::parse_hex;
 use btcsigner_pico::keyer::{KeyEvent, Keyer, KeyerMode};
 use btcsigner_pico::model::TxJson;
 use btcsigner_pico::morse;
@@ -146,6 +145,7 @@ struct App {
     review_in_count: usize,
     review_out_count: usize,
     review_sign: usize,
+    review_script: usize,
     review_keep: usize,
     review_unrec: usize,
     review_non_all_sh: usize,
@@ -181,6 +181,7 @@ impl App {
             review_in_count: 0,
             review_out_count: 0,
             review_sign: 0,
+            review_script: 0,
             review_keep: 0,
             review_unrec: 0,
             review_non_all_sh: 0,
@@ -270,6 +271,7 @@ impl App {
                         self.review_in_count = r.in_count;
                         self.review_out_count = r.out_count;
                         self.review_sign = r.sign_count;
+                        self.review_script = r.script_count;
                         self.review_keep = r.keep_count;
                         self.review_unrec = r.unrec_count;
                         self.review_non_all_sh = r.non_all_sh_count;
@@ -832,9 +834,14 @@ impl App {
         let mut l0 = String::<32>::new();
         write!(&mut l0, "in {}  out {}", self.review_in_count, self.review_out_count).unwrap();
         let mut l1 = String::<32>::new();
-        write!(&mut l1, "sign {}  keep {}", self.review_sign, self.review_keep).unwrap();
         let mut l2 = String::<32>::new();
-        write!(&mut l2, "no-key {}", self.review_unrec).unwrap();
+        if self.review_script > 0 {
+            write!(&mut l1, "sign {} ({} scr)", self.review_sign, self.review_script).unwrap();
+            write!(&mut l2, "keep {}  no-key {}", self.review_keep, self.review_unrec).unwrap();
+        } else {
+            write!(&mut l1, "sign {}  keep {}", self.review_sign, self.review_keep).unwrap();
+            write!(&mut l2, "no-key {}", self.review_unrec).unwrap();
+        }
         let l3 = if self.review_non_all_sh > 0 {
             "NEXT=!sighash  BACK"
         } else {
@@ -1173,6 +1180,7 @@ struct ReviewInfo {
     in_count: usize,
     out_count: usize,
     sign_count: usize,
+    script_count: usize,
     keep_count: usize,
     unrec_count: usize,
     non_all_sh_count: usize,
@@ -1244,24 +1252,39 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
                 .expect("loaded vec full");
         }
     }
-    let (sign_count, keep_count, unrec_count) = classify_inputs(&tx_json, &loaded)?;
+    let inspections = sign::inspect_inputs(&tx_json, &loaded, network);
+    let mut sign_count = 0usize;
+    let mut script_count = 0usize;
+    let mut keep_count = 0usize;
+    let mut unrec_count = 0usize;
+    for insp in &inspections {
+        match &insp.status {
+            sign::InputMatchStatus::Signable { input_type, .. } => {
+                sign_count += 1;
+                if input_type.is_template() {
+                    script_count += 1;
+                }
+            }
+            sign::InputMatchStatus::Satisfied => keep_count += 1,
+            sign::InputMatchStatus::MissingKey { .. }
+            | sign::InputMatchStatus::PartialKey { .. }
+            | sign::InputMatchStatus::Unsupported { .. } => unrec_count += 1,
+            sign::InputMatchStatus::InvalidScript { error } => {
+                return Err(Error::owned(error.clone()));
+            }
+        }
+    }
 
-    let mut non_all_sh_count = 0usize;
+    let non_all_list = sign::collect_non_all_sighashes(&tx_json)?;
+    let non_all_sh_count = non_all_list.len();
     let mut sh_l1 = String::<32>::new();
     let mut sh_l2 = String::<32>::new();
-    for (idx, input) in tx_json.input.iter().enumerate() {
-        if input.prev_script_pub_key.is_none() {
-            continue;
-        }
-        let sh_code = sign::resolve_input_sighash_code(input, None)?;
-        if sign::is_non_all_sighash(sh_code) {
-            non_all_sh_count += 1;
-            let name = sign::sighash_code_short_name(sh_code);
-            if non_all_sh_count == 1 {
-                write!(&mut sh_l1, "#{idx}:{name}").unwrap();
-            } else if non_all_sh_count == 2 {
-                write!(&mut sh_l2, "#{idx}:{name}").unwrap();
-            }
+    for (i, &(idx, sh_code)) in non_all_list.iter().enumerate() {
+        let name = sign::sighash_code_short_name(sh_code);
+        if i == 0 {
+            write!(&mut sh_l1, "#{idx}:{name}").unwrap();
+        } else if i == 1 {
+            write!(&mut sh_l2, "#{idx}:{name}").unwrap();
         }
     }
     if non_all_sh_count > 2 {
@@ -1277,31 +1300,13 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
         in_count,
         out_count,
         sign_count,
+        script_count,
         keep_count,
         unrec_count,
         non_all_sh_count,
         sh_l1,
         sh_l2,
     })
-}
-
-fn classify_inputs(tx_json: &TxJson, keys: &[LoadedKey]) -> Result<(usize, usize, usize)> {
-    let mut sign = 0;
-    let mut keep = 0;
-    let mut unrec = 0;
-    for input in &tx_json.input {
-        match &input.prev_script_pub_key {
-            Some(hex) => {
-                let spk = ScriptBuf::from_bytes(parse_hex(hex)?);
-                match sign::classify_any(spk.as_script(), keys) {
-                    Some(_) => sign += 1,
-                    None => unrec += 1,
-                }
-            }
-            None => keep += 1,
-        }
-    }
-    Ok((sign, keep, unrec))
 }
 
 async fn draw_idle(display: &mut Oled, network: Network, key_count: usize, unlocked: usize) {

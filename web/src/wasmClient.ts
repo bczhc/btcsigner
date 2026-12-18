@@ -9,6 +9,7 @@ import init, {
   inspect_wifs_and_tx,
   render_qr_svg,
   script_to_p2sh_p2wsh,
+  sign_partial_tx_json,
   sign_tx_json,
   validate_tx_json,
 } from './wasm/btcsigner_wasm'
@@ -20,6 +21,7 @@ import type {
   HotSignResult,
   NetworkId,
   OpReturnResult,
+  PartialSignResult,
   PrevoutResult,
   ScriptAddressResult,
   ScriptInspectResult,
@@ -89,6 +91,22 @@ export function signTxJson(
       network,
       JSON.stringify(sighashCodes),
       allowPartial,
+    ),
+  )
+}
+
+export function signPartialTxJson(
+  txJson: TxJson,
+  wifs: string[],
+  network: NetworkId,
+  sighashCodes: number[],
+): PartialSignResult {
+  return JSON.parse(
+    sign_partial_tx_json(
+      JSON.stringify(txJson),
+      JSON.stringify(wifs),
+      network,
+      JSON.stringify(sighashCodes),
     ),
   )
 }

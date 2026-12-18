@@ -78,9 +78,33 @@ impl LoadedKey {
         }
     }
 
-    /// Always the 33-byte compressed form (needed for P2WPKH).
+    /// Always the 33-byte compressed form (needed for P2WPKH / SegWit v0).
     pub fn compressed_pubkey_bytes(&self) -> Vec<u8> {
         self.public.inner.serialize().to_vec()
+    }
+
+    /// Always the 65-byte uncompressed form.
+    pub fn uncompressed_pubkey_bytes(&self) -> Vec<u8> {
+        self.public.inner.serialize_uncompressed().to_vec()
+    }
+
+    /// Hex-encoded public key matching the WIF compression (66 or 130 chars).
+    pub fn pubkey_hex(&self) -> alloc::string::String {
+        crate::hex_util::encode_hex(&self.pubkey_bytes())
+    }
+
+    /// Hex-encoded 33-byte compressed public key (66 chars).
+    pub fn compressed_pubkey_hex(&self) -> alloc::string::String {
+        crate::hex_util::encode_hex(&self.compressed_pubkey_bytes())
+    }
+
+    /// Returns `true` if `pubkey_bytes` (33B compressed or 65B uncompressed) matches this key.
+    pub fn matches_pubkey_bytes(&self, pubkey_bytes: &[u8]) -> bool {
+        match pubkey_bytes.len() {
+            33 => pubkey_bytes == self.public.inner.serialize(),
+            65 => pubkey_bytes == self.public.inner.serialize_uncompressed(),
+            _ => false,
+        }
     }
 
     pub fn p2wpkh_script(&self) -> ScriptBuf {

@@ -20,17 +20,14 @@ struct Args {
     key_files: Vec<String>,
     network: Option<Network>,
     sighash: Option<u32>,
+    partial: bool,
     yes: bool,
     out: Option<String>,
 }
 
-fn parse_u32_flag(raw: &str) -> Result<u32> {
-    let s = raw.trim();
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).map_err(|e| anyhow!("invalid --sighash hex: {e}"))
-    } else {
-        s.parse::<u32>().map_err(|e| anyhow!("invalid --sighash value: {e}"))
-    }
+fn parse_sighash_flag(raw: &str) -> Result<u32> {
+    btcsigner::placeholder::parse_sighash_code_or_symbol(raw)
+        .map_err(|e| anyhow!("invalid --sighash: {e}"))
 }
 
 fn parse_args() -> Result<Args> {
@@ -41,6 +38,7 @@ fn parse_args() -> Result<Args> {
         key_files: Vec::new(),
         network: None,
         sighash: None,
+        partial: false,
         yes: false,
         out: None,
     };
@@ -56,8 +54,9 @@ fn parse_args() -> Result<Args> {
             }
             "--sighash" => {
                 let v = it.next().ok_or_else(|| anyhow!("--sighash needs a value"))?;
-                a.sighash = Some(parse_u32_flag(&v)?);
+                a.sighash = Some(parse_sighash_flag(&v)?);
             }
+            "--partial" => a.partial = true,
             "--yes" => a.yes = true,
             "--out" => a.out = Some(it.next().ok_or_else(|| anyhow!("--out needs a value"))?),
             "-h" | "--help" => {
@@ -117,6 +116,26 @@ fn run() -> Result<()> {
         }
     }
 
+    if args.partial {
+        let overrides = match forced_sighash {
+            Some(code) => vec![code; tx_json.input.len()],
+            None => Vec::new(),
+        };
+        let partial = sign::sign_partial_json(&tx_json, &keys, &overrides)?;
+        let out_json = partial.tx_json.to_pretty_json()?;
+        match &args.out {
+            Some(path) => {
+                std::fs::write(path, &out_json)?;
+                println!(
+                    "wrote partially-signed JSON to {path} (signed {} slot(s), {} remaining)",
+                    partial.signed_slots, partial.remaining_slots
+                );
+            }
+            None => println!("\n--- partially-signed transaction (JSON) ---\n{out_json}"),
+        }
+        return Ok(());
+    }
+
     let outcome = match forced_sighash {
         Some(code) => {
             let overrides = vec![code; tx_json.input.len()];
@@ -125,6 +144,15 @@ fn run() -> Result<()> {
         None => sign::sign_all(&tx_json, &mut tx, &keys, EcdsaSighashType::All)?,
     };
     for r in &outcome.signed {
+        if !r.slots_signed.is_empty() {
+            println!(
+                "signed input #{} ({}, {} @sig slot(s))",
+                r.index,
+                r.input_type.name(),
+                r.slots_signed.len()
+            );
+            continue;
+        }
         let is_default = matches!(
             (r.input_type, r.sighash_type),
             (sign::InputType::P2tr, 0x00) | (sign::InputType::P2wpkh | sign::InputType::P2pkh, 0x01)
@@ -189,7 +217,7 @@ fn parse_network(s: &str) -> Result<Network> {
 
 fn print_help() {
     println!(
-        "btcsigner — minimal offline Bitcoin signer (P2WPKH / P2PKH / P2TR key-path)
+        "btcsigner — minimal offline Bitcoin signer (P2WPKH / P2PKH / P2TR / P2WSH / P2SH)
 
 Usage:
   btcsigner <tx.json> --key <WIF> [options]
@@ -202,23 +230,24 @@ Options:
                      controlled by different keys.
   --key-file <path>  Read WIF(s) from a file — one per line. May be repeated.
   --network <net>    Network: mainnet (default) or testnet4.
-  --sighash <int>    Override sighash type for all inputs (decimal or 0x hex;
-                     allowed: 0x00 [P2TR], 0x01, 0x02, 0x03, 0x81, 0x82, 0x83).
-                     If omitted, uses per-input JSON `sighash` (default 0x00 for
-                     P2TR, 0x01 for P2WPKH/P2PKH).
+  --sighash <val>    Override sighash type for all inputs (symbolic: default, all,
+                     none, single, allacp, noneacp, singleacp; or decimal / 0x hex).
+                     If omitted, uses per-slot/per-input JSON sighash.
+  --partial          Output partially-signed JSON (filling matched @sig: slots and
+                     preserving remaining @sig: placeholders for cosigners).
   --yes              Sign without the interactive confirmation prompt.
-  --out <file>       Write signed tx hex to <file> (default: stdout).
+  --out <file>       Write signed tx hex (or partial JSON) to <file>.
   -h, --help         Show this help.
 
 Input JSON:
   Same shape as bitcoin-tx-builder's transaction JSON, plus optional per-input
   fields:
-    prevScriptPubKey (hex)  — present => sign this input
-    prevAmount       (sats) — prevout amount (required for P2WPKH & P2TR; also for fee)
+    prevScriptPubKey (hex)  — present => sign this input / verify script hash
+    prevAmount       (sats) — prevout amount (required for SegWit & P2TR; also for fee)
     sighash          (int)  — optional sighash flag (default 0x00 P2TR / 0x01 ECDSA)
-  Each signable input is matched against the provided keys (in order); the
-  first key whose P2WPKH/P2TR/P2PKH script matches signs it. Inputs without
-  prevScriptPubKey are treated as already-satisfied and kept.
+    scriptSigItems   (list) — optional Legacy scriptSig stack items (hex or @sig:...)
+  Custom scripts (P2WSH, P2SH, P2SH-P2WSH, P2SH-P2WPKH) use @sig:<pubkey>[:<sym>]
+  placeholders inside witness or scriptSigItems (sym: all/none/single/allacp/noneacp/singleacp).
 "
     );
 }

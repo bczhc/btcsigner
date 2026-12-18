@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import type { EsploraUtxo, NetworkId, ScriptInspectResult, UiInput } from '../types'
+import type {
+  EsploraUtxo,
+  InputMode,
+  LoadedPubkeyOption,
+  NetworkId,
+  ScriptInspectResult,
+  UiInput,
+} from '../types'
 import { addressToScript, extractPrevoutFromTxHex, inspectScriptHex } from '../wasmClient'
 import { fetchAddressUtxos, fetchTxHex } from '../mempoolApi'
 import {
@@ -11,12 +18,16 @@ import {
   formatBtc,
   formatHexU32,
   formatSats,
+  formatSigPlaceholderUi,
   isArithmeticExpr,
+  isSigPlaceholder,
   newId,
   parseOutpointLines,
+  parseSigPlaceholderUi,
   parseU32,
   parseUInt,
   shortHex,
+  SIG_SYMBOL_OPTIONS,
   SIGHASH_OPTIONS,
   SIGHASH_OPTIONS_P2TR,
   sighashShortName,
@@ -30,6 +41,7 @@ const props = defineProps<{
   rbfEnabled: boolean
   version: string
   lockTime: string
+  loadedPubkeys: LoadedPubkeyOption[]
 }>()
 
 const emit = defineEmits<{
@@ -93,7 +105,7 @@ function toggleGlobalRbf() {
   emit('update:inputs', updated)
 }
 
-function addManualInput(mode: 'sign' | 'passthrough' = 'sign') {
+function addManualInput(mode: InputMode = 'sign') {
   emit('update:inputs', [
     ...props.inputs,
     {
@@ -106,6 +118,8 @@ function addManualInput(mode: 'sign' | 'passthrough' = 'sign') {
       prevAmount: '',
       sighash: null,
       scriptSig: '',
+      scriptSigItems: [],
+      scriptSigMode: 'items',
       witness: [],
       showAdvanced: false,
     },
@@ -126,11 +140,16 @@ function updateField<K extends keyof UiInput>(id: string, key: K, val: UiInput[K
   )
 }
 
-function addWitnessItem(id: string) {
+function addWitnessItem(id: string, initial = '') {
   emit(
     'update:inputs',
-    props.inputs.map((i) => (i.id === id ? { ...i, witness: [...i.witness, ''] } : i)),
+    props.inputs.map((i) => (i.id === id ? { ...i, witness: [...i.witness, initial] } : i)),
   )
+}
+
+function addWitnessSigSlot(id: string) {
+  const defaultPk = props.loadedPubkeys[0]?.compressedPubkeyHex ?? ''
+  addWitnessItem(id, formatSigPlaceholderUi(defaultPk, ''))
 }
 
 function updateWitnessItem(id: string, idx: number, val: string) {
@@ -153,6 +172,75 @@ function removeWitnessItem(id: string, idx: number) {
       return { ...i, witness: i.witness.filter((_, k) => k !== idx) }
     }),
   )
+}
+
+function addScriptSigItem(id: string, initial = '') {
+  emit(
+    'update:inputs',
+    props.inputs.map((i) =>
+      i.id === id ? { ...i, scriptSigItems: [...i.scriptSigItems, initial] } : i,
+    ),
+  )
+}
+
+function addScriptSigSlot(id: string) {
+  const defaultPk = props.loadedPubkeys[0]?.pubkeyHex ?? ''
+  addScriptSigItem(id, formatSigPlaceholderUi(defaultPk, ''))
+}
+
+function updateScriptSigItem(id: string, idx: number, val: string) {
+  emit(
+    'update:inputs',
+    props.inputs.map((i) => {
+      if (i.id !== id) return i
+      const items = [...i.scriptSigItems]
+      items[idx] = val
+      return { ...i, scriptSigItems: items }
+    }),
+  )
+}
+
+function removeScriptSigItem(id: string, idx: number) {
+  emit(
+    'update:inputs',
+    props.inputs.map((i) => {
+      if (i.id !== id) return i
+      return { ...i, scriptSigItems: i.scriptSigItems.filter((_, k) => k !== idx) }
+    }),
+  )
+}
+
+function updateSigSlotPart(
+  id: string,
+  target: 'witness' | 'scriptSigItems',
+  idx: number,
+  raw: string,
+  patch: { pubkey?: string; sighashSym?: string },
+) {
+  const parsed = parseSigPlaceholderUi(raw) ?? { pubkey: '', sighashSym: '', codesep: '' }
+  const next = formatSigPlaceholderUi(
+    patch.pubkey !== undefined ? patch.pubkey : parsed.pubkey,
+    patch.sighashSym !== undefined ? patch.sighashSym : parsed.sighashSym,
+    parsed.codesep,
+  )
+  if (target === 'witness') {
+    updateWitnessItem(id, idx, next)
+  } else {
+    updateScriptSigItem(id, idx, next)
+  }
+}
+
+function isTemplateSupportedKind(kind?: string | null): boolean {
+  return kind === 'P2WSH' || kind === 'P2SH'
+}
+
+function countTemplateSlots(inp: UiInput): number {
+  const witSlots = inp.witness.filter((w) => isSigPlaceholder(w)).length
+  const sigSlots =
+    inp.scriptSigMode === 'items'
+      ? inp.scriptSigItems.filter((s) => isSigPlaceholder(s)).length
+      : 0
+  return witSlots + sigSlots
 }
 
 async function fetchSingleInput(inp: UiInput) {
@@ -246,6 +334,8 @@ async function runBatchAppend() {
         prevAmount: String(prev.amount),
         sighash: null,
         scriptSig: '',
+        scriptSigItems: [],
+        scriptSigMode: 'items',
         witness: [],
         showAdvanced: false,
       })
@@ -326,6 +416,8 @@ function appendSelectedAddressUtxos() {
       prevAmount: String(u.value),
       sighash: null,
       scriptSig: '',
+      scriptSigItems: [],
+      scriptSigMode: 'items',
       witness: [],
       showAdvanced: false,
     })
@@ -402,13 +494,13 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                 :class="{ active: inp.mode === 'sign' }"
                 @click="updateField(inp.id, 'mode', 'sign')"
               >
-                待签名
+                自动签名
               </button>
               <button
-                :class="{ active: inp.mode === 'passthrough' }"
-                @click="updateField(inp.id, 'mode', 'passthrough')"
+                :class="{ active: inp.mode === 'custom' }"
+                @click="updateField(inp.id, 'mode', 'custom')"
               >
-                已满足 / 透传
+                自定义脚本
               </button>
             </div>
             <template v-if="inp.mode === 'sign' && inp.prevScriptPubKey.trim()">
@@ -423,10 +515,31 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                 <span v-if="res.err" class="badge badge-red">脚本无效</span>
               </template>
             </template>
-            <span v-else-if="inp.mode === 'passthrough'" class="badge">透传</span>
+            <template v-else-if="inp.mode === 'custom'">
+              <template v-if="inp.prevScriptPubKey.trim()">
+                <template v-for="res in [inspectPrevScript(inp.prevScriptPubKey)]" :key="inp.id">
+                  <span
+                    v-if="res.info"
+                    class="badge"
+                    :class="
+                      countTemplateSlots(inp) === 0 || isTemplateSupportedKind(res.info.kind)
+                        ? 'badge-blue'
+                        : 'badge-red'
+                    "
+                  >
+                    {{ res.info.kindName }}
+                  </span>
+                  <span v-else-if="res.err" class="badge badge-red">脚本无效</span>
+                </template>
+              </template>
+              <span v-if="countTemplateSlots(inp) > 0" class="badge badge-green">
+                @sig×{{ countTemplateSlots(inp) }}
+              </span>
+              <span v-else class="badge">透传</span>
+            </template>
             <span
               v-if="
-                inp.mode === 'sign' &&
+                (inp.mode === 'sign' || (inp.mode === 'custom' && countTemplateSlots(inp) > 0)) &&
                 effectiveSighash(inp.sighash, inputScriptKind(inp)) !==
                   defaultSighashForKind(inputScriptKind(inp))
               "
@@ -471,7 +584,11 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
         <div class="grid-2">
           <div class="field">
             <label class="field-label">
-              <span>PrevAmount (sat){{ inp.mode === 'passthrough' ? '（仅计费参考）' : '' }}</span>
+              <span>
+                PrevAmount (sat){{
+                  inp.mode === 'custom' && countTemplateSlots(inp) === 0 ? '（计费参考）' : ''
+                }}
+              </span>
               <span v-if="(parseUInt(inp.prevAmount) ?? evalSatExpression(inp.prevAmount)) !== null" class="muted">
                 <template v-if="isArithmeticExpr(inp.prevAmount)">
                   = {{ evalSatExpression(inp.prevAmount) }} sat ·
@@ -488,10 +605,14 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
             />
           </div>
 
-          <div v-if="inp.mode === 'sign'" class="field">
+          <div class="field">
             <label class="field-label">
               <span class="label-inline">
-                <span>PrevScriptPubKey (hex)</span>
+                <span>
+                  PrevScriptPubKey (hex){{
+                    inp.mode === 'custom' && countTemplateSlots(inp) === 0 ? '（可选）' : ''
+                  }}
+                </span>
                 <IconBtn
                   v-if="inp.prevScriptPubKey.trim()"
                   title="查看 prevScriptPubKey 脚本"
@@ -513,58 +634,245 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
         </div>
 
         <!-- Decoded prevout source address (plain red line) -->
-        <template v-if="inp.mode === 'sign' && inp.prevScriptPubKey.trim()">
+        <template v-if="inp.prevScriptPubKey.trim()">
           <template v-for="res in [inspectPrevScript(inp.prevScriptPubKey)]" :key="inp.id">
             <div v-if="res.info?.address" class="addr-in mono">
               来源地址：{{ res.info.address }}
             </div>
             <div
-              v-if="res.info && !isAutoSignableKind(res.info.kind)"
+              v-if="inp.mode === 'sign' && res.info && !isAutoSignableKind(res.info.kind)"
               class="alert alert-warning"
             >
-              该脚本类型为 {{ res.info.kindName }}，btcsigner 仅自动签名 P2WPKH / P2PKH / P2TR (Key-Path)。若是刻链或非标脚本，请切换为「已满足 / 透传」。
+              <div class="row" style="justify-content: space-between; align-items: center">
+                <span>
+                  该脚本类型为 {{ res.info.kindName }}，自动签名仅支持 P2WPKH / P2PKH / P2TR (Key-Path)。
+                </span>
+                <button
+                  class="btn btn-sm btn-primary"
+                  @click="updateField(inp.id, 'mode', 'custom')"
+                >
+                  切换为「自定义脚本」
+                </button>
+              </div>
+            </div>
+            <div
+              v-if="
+                inp.mode === 'custom' &&
+                countTemplateSlots(inp) > 0 &&
+                res.info &&
+                !isTemplateSupportedKind(res.info.kind)
+              "
+              class="alert alert-danger"
+            >
+              @sig 占位符仅支持 P2WSH / P2SH / P2SH-P2WSH / P2SH-P2WPKH（不支持裸脚本与 P2TR script-path）。
             </div>
           </template>
         </template>
 
-        <!-- Passthrough manual scriptSig & witness -->
-        <template v-if="inp.mode === 'passthrough'">
-          <div class="field">
+        <!-- Unified custom script / passthrough editor -->
+        <template v-if="inp.mode === 'custom'">
+          <!-- scriptSig (stack items or raw hex escape hatch; hidden for pure P2WSH unless non-empty) -->
+          <div
+            v-if="
+              inputScriptKind(inp) !== 'P2WSH' ||
+              inp.scriptSig.trim() !== '' ||
+              inp.scriptSigItems.length > 0
+            "
+            class="field"
+          >
             <label class="field-label">
-              <span class="label-inline">
-                <span>scriptSig (hex)</span>
+              <span class="label-inline" style="gap: 8px">
+                <span>
+                  {{
+                    inp.scriptSigMode === 'items'
+                      ? `scriptSigItems (${inp.scriptSigItems.length})`
+                      : 'scriptSig (hex)'
+                  }}
+                </span>
+                <div class="segmented">
+                  <button
+                    :class="{ active: inp.scriptSigMode === 'items' }"
+                    @click="updateField(inp.id, 'scriptSigMode', 'items')"
+                  >
+                    栈项
+                  </button>
+                  <button
+                    :class="{ active: inp.scriptSigMode === 'raw' }"
+                    @click="updateField(inp.id, 'scriptSigMode', 'raw')"
+                  >
+                    原始 Hex
+                  </button>
+                </div>
                 <IconBtn
-                  v-if="inp.scriptSig.trim()"
+                  v-if="inp.scriptSigMode === 'raw' && inp.scriptSig.trim()"
                   title="查看 scriptSig 脚本"
                   @click="emit('inspect', { title: `Input #${idx} scriptSig`, hex: inp.scriptSig })"
                 />
               </span>
+              <span v-if="inp.scriptSigMode === 'items'" class="row" style="gap: 6px">
+                <button class="btn btn-sm" @click="addScriptSigItem(inp.id)">+ Hex 项</button>
+                <button class="btn btn-sm btn-primary" @click="addScriptSigSlot(inp.id)">
+                  + @sig
+                </button>
+              </span>
             </label>
-            <input
-              class="input mono"
-              :value="inp.scriptSig"
-              @input="updateField(inp.id, 'scriptSig', ($event.target as HTMLInputElement).value)"
-            />
+
+            <template v-if="inp.scriptSigMode === 'raw'">
+              <input
+                class="input mono"
+                :value="inp.scriptSig"
+                @input="updateField(inp.id, 'scriptSig', ($event.target as HTMLInputElement).value)"
+              />
+            </template>
+
+            <template v-else>
+              <div v-if="inp.scriptSigItems.length === 0" class="muted" style="font-size: 13px">
+                Legacy P2SH 请添加解锁项并以 redeemScript 结尾；SegWit / P2SH-SegWit 可留空。
+              </div>
+              <div v-for="(item, si) in inp.scriptSigItems" :key="si" class="mini-row" style="gap: 6px">
+                <template v-if="isSigPlaceholder(item)">
+                  <div class="row" style="flex-wrap: nowrap; align-items: center; gap: 6px">
+                    <span class="muted mono" style="width: 26px">#{{ si }}</span>
+                    <span class="badge badge-green">@sig</span>
+                    <input
+                      class="input input-sm mono"
+                      style="flex: 1; min-width: 0"
+                      :value="parseSigPlaceholderUi(item)?.pubkey ?? ''"
+                      @input="
+                        updateSigSlotPart(inp.id, 'scriptSigItems', si, item, {
+                          pubkey: ($event.target as HTMLInputElement).value,
+                        })
+                      "
+                    />
+                    <select
+                      class="select input-sm"
+                      style="width: auto"
+                      :value="parseSigPlaceholderUi(item)?.sighashSym ?? ''"
+                      @change="
+                        updateSigSlotPart(inp.id, 'scriptSigItems', si, item, {
+                          sighashSym: ($event.target as HTMLSelectElement).value,
+                        })
+                      "
+                    >
+                      <option v-for="opt in SIG_SYMBOL_OPTIONS" :key="opt.value" :value="opt.value">
+                        {{ opt.label }}
+                      </option>
+                    </select>
+                    <button class="btn btn-sm btn-danger" @click="removeScriptSigItem(inp.id, si)">×</button>
+                  </div>
+                  <div v-if="loadedPubkeys.length > 0" class="row" style="gap: 6px; padding-left: 32px">
+                    <span class="muted" style="font-size: 12.5px">快速选 Key：</span>
+                    <button
+                      v-for="kp in loadedPubkeys"
+                      :key="kp.keyIndex"
+                      class="btn btn-sm"
+                      @click="
+                        updateSigSlotPart(inp.id, 'scriptSigItems', si, item, {
+                          pubkey: kp.pubkeyHex,
+                        })
+                      "
+                    >
+                      Key #{{ kp.keyIndex }} ({{ shortHex(kp.pubkeyHex, 6, 4) }})
+                    </button>
+                  </div>
+                </template>
+                <template v-else>
+                  <div class="row" style="flex-wrap: nowrap; align-items: center">
+                    <span class="muted mono" style="width: 26px">#{{ si }}</span>
+                    <input
+                      class="input input-sm mono"
+                      :value="item"
+                      @input="updateScriptSigItem(inp.id, si, ($event.target as HTMLInputElement).value)"
+                    />
+                    <IconBtn
+                      v-if="item.trim()"
+                      title="查看 scriptSigItems 项脚本"
+                      @click="emit('inspect', { title: `Input #${idx} scriptSigItems[${si}]`, hex: item })"
+                    />
+                    <button class="btn btn-sm btn-danger" @click="removeScriptSigItem(inp.id, si)">×</button>
+                  </div>
+                </template>
+              </div>
+            </template>
           </div>
+
+          <!-- Witness (supports both @sig placeholders and raw passthrough hex items) -->
           <div class="field">
             <label class="field-label">
               <span>Witness ({{ inp.witness.length }})</span>
-              <button class="btn btn-sm" @click="addWitnessItem(inp.id)">+ 添加 Witness 项</button>
+              <span class="row" style="gap: 6px">
+                <button class="btn btn-sm" @click="addWitnessItem(inp.id)">+ Hex 项</button>
+                <button class="btn btn-sm btn-primary" @click="addWitnessSigSlot(inp.id)">
+                  + @sig
+                </button>
+              </span>
             </label>
-            <div v-if="inp.witness.length === 0" class="muted">暂无 witness 项</div>
-            <div v-for="(w, wi) in inp.witness" :key="wi" class="row" style="flex-wrap: nowrap">
-              <span class="muted mono" style="width: 28px">#{{ wi }}</span>
-              <input
-                class="input input-sm mono"
-                :value="w"
-                @input="updateWitnessItem(inp.id, wi, ($event.target as HTMLInputElement).value)"
-              />
-              <IconBtn
-                v-if="w.trim()"
-                title="查看 Witness 项"
-                @click="emit('inspect', { title: `Input #${idx} witness[${wi}]`, hex: w })"
-              />
-              <button class="btn btn-sm btn-danger" @click="removeWitnessItem(inp.id, wi)">×</button>
+            <div v-if="inp.witness.length === 0" class="muted" style="font-size: 13px">
+              暂无 witness 项（P2WSH / P2SH-P2WSH 请以 witnessScript 结尾；纯 Legacy 请留空）。
+            </div>
+            <div v-for="(w, wi) in inp.witness" :key="wi" class="mini-row" style="gap: 6px">
+              <template v-if="isSigPlaceholder(w)">
+                <div class="row" style="flex-wrap: nowrap; align-items: center; gap: 6px">
+                  <span class="muted mono" style="width: 26px">#{{ wi }}</span>
+                  <span class="badge badge-green">@sig</span>
+                  <input
+                    class="input input-sm mono"
+                    style="flex: 1; min-width: 0"
+                    :value="parseSigPlaceholderUi(w)?.pubkey ?? ''"
+                    @input="
+                      updateSigSlotPart(inp.id, 'witness', wi, w, {
+                        pubkey: ($event.target as HTMLInputElement).value,
+                      })
+                    "
+                  />
+                  <select
+                    class="select input-sm"
+                    style="width: auto"
+                    :value="parseSigPlaceholderUi(w)?.sighashSym ?? ''"
+                    @change="
+                      updateSigSlotPart(inp.id, 'witness', wi, w, {
+                        sighashSym: ($event.target as HTMLSelectElement).value,
+                      })
+                    "
+                  >
+                    <option v-for="opt in SIG_SYMBOL_OPTIONS" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                  <button class="btn btn-sm btn-danger" @click="removeWitnessItem(inp.id, wi)">×</button>
+                </div>
+                <div v-if="loadedPubkeys.length > 0" class="row" style="gap: 6px; padding-left: 32px">
+                  <span class="muted" style="font-size: 12.5px">快速选 Key：</span>
+                  <button
+                    v-for="kp in loadedPubkeys"
+                    :key="kp.keyIndex"
+                    class="btn btn-sm"
+                    @click="
+                      updateSigSlotPart(inp.id, 'witness', wi, w, {
+                        pubkey: kp.compressedPubkeyHex,
+                      })
+                    "
+                  >
+                    Key #{{ kp.keyIndex }} ({{ shortHex(kp.compressedPubkeyHex, 6, 4) }})
+                  </button>
+                </div>
+              </template>
+              <template v-else>
+                <div class="row" style="flex-wrap: nowrap; align-items: center">
+                  <span class="muted mono" style="width: 26px">#{{ wi }}</span>
+                  <input
+                    class="input input-sm mono"
+                    :value="w"
+                    @input="updateWitnessItem(inp.id, wi, ($event.target as HTMLInputElement).value)"
+                  />
+                  <IconBtn
+                    v-if="w.trim()"
+                    title="查看 Witness 项脚本"
+                    @click="emit('inspect', { title: `Input #${idx} witness[${wi}]`, hex: w })"
+                  />
+                  <button class="btn btn-sm btn-danger" @click="removeWitnessItem(inp.id, wi)">×</button>
+                </div>
+              </template>
             </div>
           </div>
         </template>
@@ -596,9 +904,12 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
             </div>
           </div>
 
-          <div v-if="inp.mode === 'sign'" class="field">
+          <div
+            v-if="inp.mode === 'sign' || (inp.mode === 'custom' && countTemplateSlots(inp) > 0)"
+            class="field"
+          >
             <label class="field-label">
-              <span>SigHash Type</span>
+              <span>SigHash Type{{ inp.mode === 'custom' ? '（@sig 默认继承）' : '' }}</span>
               <span
                 v-if="
                   effectiveSighash(inp.sighash, inputScriptKind(inp)) !==
