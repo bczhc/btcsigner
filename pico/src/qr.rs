@@ -88,13 +88,28 @@ pub async fn draw(display: &mut Oled, payload: &str, label: &str) -> Result<()> 
 /// Encode `payload` and draw it on the left 64x64 area, with up to 5 short
 /// status lines (<=10 chars each) drawn on the right half of the 128x64 OLED.
 pub async fn draw_lines(display: &mut Oled, payload: &str, lines: &[&str]) -> Result<()> {
+    draw_lines_ecc(display, payload, lines, QrCodeEcc::Medium).await
+}
+
+/// Same as [`draw_lines`] but uses `QrCodeEcc::Low` so exact-case P2WPKH/P2PKH
+/// fit in Version 3 (29x29, 2x2 px/module) and P2TR/PubKey fit in Version 4 (33x33).
+pub async fn draw_lines_low(display: &mut Oled, payload: &str, lines: &[&str]) -> Result<()> {
+    draw_lines_ecc(display, payload, lines, QrCodeEcc::Low).await
+}
+
+async fn draw_lines_ecc(
+    display: &mut Oled,
+    payload: &str,
+    lines: &[&str],
+    ecc: QrCodeEcc,
+) -> Result<()> {
     let mut temp = [0u8; BUF_LEN];
     let mut out = [0u8; BUF_LEN];
     let qr = QrCode::encode_text(
         payload,
         &mut temp,
         &mut out,
-        QrCodeEcc::Medium,
+        ecc,
         Version::new(1),
         Version::new(QR_VERSION_MAX),
         None,

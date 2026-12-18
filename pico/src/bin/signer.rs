@@ -55,7 +55,6 @@ use btcsigner_pico::qr;
 use embassy_rp::flash::Flash;
 use btcsigner_pico::sign;
 use btcsigner_pico::storage::{self, BlockingFlash, MAX_KEYS};
-use btcsigner_pico::wif2addr;
 use btcsigner_pico::wordlist;
 
 const WPM: f64 = 20.0;
@@ -83,16 +82,42 @@ enum Ui {
     Qr,
     Keys,
     KeyDetail,
-    KeyQr,
+    KeyInfo,
     UnlockKey,
     KeyConfirm,
     AddingKey,
     BadMnemonic,
 }
 
+const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, delete
+
 struct DerivedKey {
     secret: [u8; 32],
-    addr: String<64>,
+    p2wpkh: String<64>,
+    p2tr: String<64>,
+    p2pkh: String<40>,
+    pubkey: String<68>,
+}
+
+impl DerivedKey {
+    fn from_secret(secret: [u8; 32], network: Network) -> Result<Self> {
+        let lk = LoadedKey::from_secret(secret, network)?;
+        let mut p2wpkh = String::<64>::new();
+        write!(&mut p2wpkh, "{}", lk.p2wpkh_address().expect("compressed")).unwrap();
+        let mut p2tr = String::<64>::new();
+        write!(&mut p2tr, "{}", lk.p2tr_address().expect("compressed")).unwrap();
+        let mut p2pkh = String::<40>::new();
+        write!(&mut p2pkh, "{}", lk.p2pkh_address()).unwrap();
+        let mut pubkey = String::<68>::new();
+        pubkey.push_str(lk.compressed_pubkey_hex().as_str()).unwrap();
+        Ok(Self {
+            secret,
+            p2wpkh,
+            p2tr,
+            p2pkh,
+            pubkey,
+        })
+    }
 }
 
 struct KeyEntry {
@@ -128,6 +153,9 @@ struct App {
     rx: FrameRx,
     keys: Vec<KeyEntry, MAX_KEYS>,
     key_cursor: usize,
+    key_menu_cursor: usize,
+    key_info_kind: u8,
+    key_info_qr: bool,
     confirm_count: u8,
     network: Network,
     review_in: String<32>,
@@ -164,6 +192,9 @@ impl App {
             rx: FrameRx::new(),
             keys: Vec::new(),
             key_cursor: 0,
+            key_menu_cursor: 0,
+            key_info_kind: 0,
+            key_info_qr: false,
             confirm_count: 0,
             network: Network::Bitcoin,
             review_in: String::new(),
@@ -231,8 +262,8 @@ impl App {
         let net = self.network;
         for k in self.keys.iter_mut() {
             if let Some(d) = k.derived.as_mut() {
-                if let Ok(addr) = wif2addr::secret_to_p2wpkh(&d.secret, net) {
-                    d.addr = addr;
+                if let Ok(updated) = DerivedKey::from_secret(d.secret, net) {
+                    *d = updated;
                 }
             }
         }
@@ -327,18 +358,41 @@ impl App {
                         self.draw_adding(display).await;
                     }
                 } else {
+                    self.key_menu_cursor = 0;
                     self.ui = Ui::KeyDetail;
                     self.draw_key_detail(display).await;
                 }
             }
             Ui::KeyDetail => {
-                self.reset_passphrase();
-                self.ui = Ui::UnlockKey;
-                self.draw_unlock(display).await;
+                if self.keys[self.key_cursor].derived.is_none() {
+                    self.reset_passphrase();
+                    self.ui = Ui::UnlockKey;
+                    self.draw_unlock(display).await;
+                } else {
+                    match self.key_menu_cursor {
+                        0..=3 => {
+                            self.key_info_kind = self.key_menu_cursor as u8;
+                            self.key_info_qr = false;
+                            self.ui = Ui::KeyInfo;
+                            self.draw_key_info(display).await;
+                        }
+                        4 => {
+                            self.reset_passphrase();
+                            self.ui = Ui::UnlockKey;
+                            self.draw_unlock(display).await;
+                        }
+                        5 => {
+                            self.confirm_count = 3;
+                            self.ui = Ui::KeyConfirm;
+                            self.draw_confirm_delete(display).await;
+                        }
+                        _ => {}
+                    }
+                }
             }
-            Ui::KeyQr => {
-                self.ui = Ui::KeyDetail;
-                self.draw_key_detail(display).await;
+            Ui::KeyInfo => {
+                self.key_info_qr = !self.key_info_qr;
+                self.draw_key_info(display).await;
             }
             Ui::UnlockKey => {
                 // Commit any pending Morse character before deriving? No — only
@@ -361,10 +415,11 @@ impl App {
                 secret.copy_from_slice(&seed[..32]);
                 zeroize_bytes(&mut seed);
 
-                match wif2addr::secret_to_p2wpkh(&secret, self.network) {
-                    Ok(addr) => {
+                match DerivedKey::from_secret(secret, self.network) {
+                    Ok(derived) => {
                         self.keys[self.key_cursor].clear_derived();
-                        self.keys[self.key_cursor].derived = Some(DerivedKey { secret, addr });
+                        self.keys[self.key_cursor].derived = Some(derived);
+                        self.key_menu_cursor = 0;
                         self.ui = Ui::KeyDetail;
                         self.draw_key_detail(display).await;
                     }
@@ -449,10 +504,15 @@ impl App {
                 }
             }
             Ui::KeyDetail => {
-                self.ui = Ui::Keys;
-                self.draw_keys(display).await;
+                if self.keys[self.key_cursor].derived.is_some() && self.key_menu_cursor > 0 {
+                    self.key_menu_cursor -= 1;
+                    self.draw_key_detail(display).await;
+                } else {
+                    self.ui = Ui::Keys;
+                    self.draw_keys(display).await;
+                }
             }
-            Ui::KeyQr => {
+            Ui::KeyInfo => {
                 self.ui = Ui::KeyDetail;
                 self.draw_key_detail(display).await;
             }
@@ -511,18 +571,20 @@ impl App {
             }
             Ui::KeyDetail => {
                 if self.keys[self.key_cursor].derived.is_some() {
-                    self.ui = Ui::KeyQr;
-                    self.draw_key_qr(display).await;
+                    if self.key_menu_cursor + 1 < KEY_MENU_ITEMS {
+                        self.key_menu_cursor += 1;
+                    }
+                    self.draw_key_detail(display).await;
                 } else {
                     self.confirm_count = 3;
                     self.ui = Ui::KeyConfirm;
                     self.draw_confirm_delete(display).await;
                 }
             }
-            Ui::KeyQr => {
-                self.confirm_count = 3;
-                self.ui = Ui::KeyConfirm;
-                self.draw_confirm_delete(display).await;
+            Ui::KeyInfo => {
+                self.key_info_kind = (self.key_info_kind + 1) % 4;
+                self.key_menu_cursor = self.key_info_kind as usize;
+                self.draw_key_info(display).await;
             }
             Ui::KeyConfirm => {
                 self.confirm_count -= 1;
@@ -907,10 +969,24 @@ impl App {
         let mut l0: String<24> = String::new();
         match &entry.derived {
             Some(d) => {
-                write!(&mut l0, "key {}/{} [ready]", self.key_cursor + 1, self.keys.len()).unwrap();
-                let a = d.addr.as_str();
-                let (l1, l2) = if a.len() > 21 { (&a[..21], &a[21..]) } else { (a, "") };
-                draw(display, &[l0.as_str(), l1, l2, "NEXT=QR  OK=rekey"]).await;
+                if self.network == Network::Bitcoin {
+                    write!(&mut l0, "key {}/{} [ready]", self.key_cursor + 1, self.keys.len())
+                        .unwrap();
+                } else {
+                    write!(&mut l0, "key {}/{} [t4]", self.key_cursor + 1, self.keys.len())
+                        .unwrap();
+                }
+                let start = if self.key_menu_cursor >= 4 {
+                    self.key_menu_cursor - 3
+                } else {
+                    0
+                };
+                let l1 = key_menu_line(start, self.key_menu_cursor, d);
+                let l2 = key_menu_line(start + 1, self.key_menu_cursor, d);
+                let l3 = key_menu_line(start + 2, self.key_menu_cursor, d);
+                let l4 = key_menu_line(start + 3, self.key_menu_cursor, d);
+                draw(display, &[l0.as_str(), l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str()])
+                    .await;
             }
             None => {
                 write!(&mut l0, "key {}/{} [locked]", self.key_cursor + 1, self.keys.len()).unwrap();
@@ -921,25 +997,55 @@ impl App {
         }
     }
 
-    async fn draw_key_qr(&self, display: &mut Oled) {
+    async fn draw_key_info(&self, display: &mut Oled) {
         let Some(d) = self.keys[self.key_cursor].derived.as_ref() else {
             return;
         };
-        // Uppercase Bech32 (BIP173) uses QR Alphanumeric mode -> Version 3 (29x29, 2x2 px/module).
-        let mut upper = String::<64>::new();
-        for c in d.addr.chars() {
-            upper.push(c.to_ascii_uppercase()).unwrap();
+        let (title, val): (&str, &str) = match self.key_info_kind {
+            0 => ("P2WPKH", d.p2wpkh.as_str()),
+            1 => ("P2TR", d.p2tr.as_str()),
+            2 => ("P2PKH", d.p2pkh.as_str()),
+            _ => ("PubKey", d.pubkey.as_str()),
+        };
+
+        if self.key_info_qr {
+            let mut r0 = String::<16>::new();
+            write!(&mut r0, "key {}/{}", self.key_cursor + 1, self.keys.len()).unwrap();
+            let mut r2 = String::<16>::new();
+            write!(&mut r2, "{}/4", self.key_info_kind + 1).unwrap();
+            if let Err(e) = qr::draw_lines_low(
+                display,
+                val,
+                &[r0.as_str(), title, r2.as_str(), "OK=text", "NEXT BACK"],
+            )
+            .await
+            {
+                draw(display, &["qr failed", e.as_str(), "", "BACK=back"]).await;
+            }
+            return;
         }
-        let mut l0 = String::<16>::new();
-        write!(&mut l0, "key {}/{}", self.key_cursor + 1, self.keys.len()).unwrap();
-        if let Err(e) = qr::draw_lines(
-            display,
-            upper.as_str(),
-            &[l0.as_str(), "P2WPKH", "", "NEXT=del", "BACK=back"],
-        )
-        .await
-        {
-            draw(display, &["qr failed", e.as_str(), "", "BACK=back"]).await;
+
+        // Full-text view (5 lines x 21 chars; fits P2WPKH/P2TR/P2PKH/PubKey completely).
+        let mut l0 = String::<24>::new();
+        if val.len() > 63 {
+            // 66-char PubKey uses 3 full lines + 3 chars on line 4.
+            write!(&mut l0, "{} ({}/4)  OK=QR", title, self.key_info_kind + 1).unwrap();
+            let l1 = &val[..21];
+            let l2 = &val[21..42];
+            let l3 = &val[42..63];
+            let mut l4 = String::<24>::new();
+            write!(&mut l4, "{}   NEXT  BACK", &val[63..]).unwrap();
+            draw(display, &[l0.as_str(), l1, l2, l3, l4.as_str()]).await;
+        } else {
+            write!(&mut l0, "{} ({}/4)", title, self.key_info_kind + 1).unwrap();
+            let l1 = &val[..21.min(val.len())];
+            let l2 = if val.len() > 21 {
+                &val[21..42.min(val.len())]
+            } else {
+                ""
+            };
+            let l3 = if val.len() > 42 { &val[42..] } else { "" };
+            draw(display, &[l0.as_str(), l1, l2, l3, "OK=QR  NEXT  BACK"]).await;
         }
     }
 
@@ -950,19 +1056,48 @@ impl App {
     }
 }
 
+fn key_menu_line(idx: usize, cursor: usize, d: &DerivedKey) -> String<24> {
+    let mut s: String<24> = String::new();
+    let mark = if idx == cursor { ">" } else { " " };
+    match idx {
+        0 => {
+            let v = d.p2wpkh.as_str();
+            write!(&mut s, "{} P2WPKH {}", mark, &v[..12.min(v.len())]).unwrap();
+        }
+        1 => {
+            let v = d.p2tr.as_str();
+            write!(&mut s, "{} P2TR   {}", mark, &v[..12.min(v.len())]).unwrap();
+        }
+        2 => {
+            let v = d.p2pkh.as_str();
+            write!(&mut s, "{} P2PKH  {}", mark, &v[..12.min(v.len())]).unwrap();
+        }
+        3 => {
+            let v = d.pubkey.as_str();
+            write!(&mut s, "{} PubKey {}", mark, &v[..12.min(v.len())]).unwrap();
+        }
+        4 => {
+            write!(&mut s, "{} rekey", mark).unwrap();
+        }
+        5 => {
+            write!(&mut s, "{} delete", mark).unwrap();
+        }
+        _ => {}
+    }
+    s
+}
+
 fn key_entry_line(entry: usize, num: usize, cursor: usize, keys: &[KeyEntry]) -> String<24> {
     let mut s: String<24> = String::new();
     let mark = if entry == cursor { ">" } else { " " };
     if entry < num {
-        match &keys[entry].derived {
-            Some(d) => {
-                let a = d.addr.as_str();
-                write!(&mut s, "{} {}: *{}", mark, entry + 1, &a[..14.min(a.len())]).unwrap();
-            }
-            None => {
-                let lbl = keys[entry].label.as_str();
-                write!(&mut s, "{} {}: {}", mark, entry + 1, &lbl[..16.min(lbl.len())]).unwrap();
-            }
+        let lbl = keys[entry].label.as_str();
+        let max_len = if entry + 1 >= 10 { 14 } else { 15 };
+        if keys[entry].derived.is_some() {
+            write!(&mut s, "{} {}: *{}", mark, entry + 1, &lbl[..max_len.min(lbl.len())]).unwrap();
+        } else {
+            write!(&mut s, "{} {}: {}", mark, entry + 1, &lbl[..(max_len + 1).min(lbl.len())])
+                .unwrap();
         }
     } else {
         write!(&mut s, "{} add key", mark).unwrap();
