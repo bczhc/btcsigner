@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { EstimateReport, UiOutput } from '../types'
-import { formatBtc, formatSats, shortHex } from '../utils/format'
+import { formatBtc, formatSats, shortHex, sighashShortName } from '../utils/format'
 import IconBtn from './IconBtn.vue'
 
 const props = defineProps<{
@@ -78,6 +78,12 @@ const feeDeltaSat = computed<number | null>(() => {
                 <strong>#{{ inp.index }}</strong>
                 <span v-if="inp.passthrough" class="badge">透传</span>
                 <span v-else-if="inp.kindName" class="badge badge-blue">{{ inp.kindName }}</span>
+                <span
+                  v-if="!inp.passthrough && inp.sighash && inp.sighash !== 0x01"
+                  class="badge badge-amber"
+                >
+                  {{ sighashShortName(inp.sighash) }}
+                </span>
                 <IconBtn
                   v-if="inp.scriptPubKey"
                   title="查看 prevScriptPubKey 脚本"

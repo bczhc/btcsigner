@@ -6,11 +6,11 @@
 
 use std::fmt::Write;
 
-use bitcoin::{Address, Network, ScriptBuf, Transaction};
+use bitcoin::{Address, EcdsaSighashType, Network, ScriptBuf, Transaction};
 
 use crate::key::LoadedKey;
 use crate::model::TxJson;
-use crate::sign::{self, InputType};
+use crate::sign::{self, sighash_short_name, InputType};
 
 pub struct Summary {
     pub network: Network,
@@ -35,6 +35,7 @@ pub struct InputLine {
     pub address: Option<String>,
     pub amount: Option<u64>,
     pub key_index: Option<usize>,
+    pub sighash: Option<EcdsaSighashType>,
 }
 
 #[derive(Clone, Copy)]
@@ -57,7 +58,12 @@ pub enum FeeInfo {
     Unknown,
 }
 
-pub fn build(tx_json: &TxJson, tx: &Transaction, keys: &[LoadedKey]) -> Summary {
+pub fn build(
+    tx_json: &TxJson,
+    tx: &Transaction,
+    keys: &[LoadedKey],
+    forced_sighash: Option<EcdsaSighashType>,
+) -> Summary {
     let network = keys.first().map(|k| k.network).unwrap_or(Network::Bitcoin);
 
     let inputs = tx_json
@@ -65,8 +71,12 @@ pub fn build(tx_json: &TxJson, tx: &Transaction, keys: &[LoadedKey]) -> Summary 
         .iter()
         .enumerate()
         .map(|(i, x)| {
-            let (status, address, key_index) = match &x.prev_script_pub_key {
+            let (status, address, key_index, sighash) = match &x.prev_script_pub_key {
                 Some(hex) => {
+                    let sh = forced_sighash.unwrap_or_else(|| {
+                        sign::resolve_input_sighash(x, EcdsaSighashType::All)
+                            .unwrap_or(EcdsaSighashType::All)
+                    });
                     let spk = ScriptBuf::from_bytes(crate::parse_hex(hex).unwrap_or_default());
                     match sign::classify_any(&spk, keys) {
                         Some((ki, t)) => {
@@ -74,12 +84,12 @@ pub fn build(tx_json: &TxJson, tx: &Transaction, keys: &[LoadedKey]) -> Summary 
                                 InputType::P2wpkh => keys[ki].p2wpkh_address().map(|a| a.to_string()),
                                 InputType::P2pkh => Some(keys[ki].p2pkh_address().to_string()),
                             };
-                            (Status::Sign(t), addr, Some(ki))
+                            (Status::Sign(t), addr, Some(ki), Some(sh))
                         }
-                        None => (Status::Unrecognized, None, None),
+                        None => (Status::Unrecognized, None, None, Some(sh)),
                     }
                 }
-                None => (Status::Kept, None, None),
+                None => (Status::Kept, None, None, None),
             };
             InputLine {
                 index: i,
@@ -88,6 +98,7 @@ pub fn build(tx_json: &TxJson, tx: &Transaction, keys: &[LoadedKey]) -> Summary 
                 address,
                 amount: x.prev_amount,
                 key_index,
+                sighash,
             }
         })
         .collect();
@@ -163,15 +174,23 @@ impl Summary {
         }
         let _ = writeln!(s);
 
+        let mut has_non_all_sighash = false;
         let _ = writeln!(s, "Inputs ({}):", self.inputs.len());
         for i in &self.inputs {
+            let sh_note = match i.sighash {
+                Some(sh) if sh != EcdsaSighashType::All => {
+                    has_non_all_sighash = true;
+                    format!(" !! SIGHASH={} (0x{:02x})", sighash_short_name(sh), sh.to_u32())
+                }
+                _ => String::new(),
+            };
             let status = match i.status {
                 Status::Sign(t) => match i.key_index {
-                    Some(ki) => format!("SIGN {} (key #{ki})", t.name()),
-                    None => format!("SIGN {}", t.name()),
+                    Some(ki) => format!("SIGN {} (key #{ki}){sh_note}", t.name()),
+                    None => format!("SIGN {}{sh_note}", t.name()),
                 },
                 Status::Kept => "keep (already satisfied)".to_string(),
-                Status::Unrecognized => "!! NO KEY MATCHES".to_string(),
+                Status::Unrecognized => format!("!! NO KEY MATCHES{sh_note}"),
             };
             let addr = i.address.clone().unwrap_or_else(|| "?".to_string());
             let amt = i.amount.map(crate::fmt_btc).unwrap_or_else(|| "?".to_string());
@@ -205,6 +224,12 @@ impl Summary {
             FeeInfo::Unknown => {
                 let _ = writeln!(s, "Fee:       unknown");
             }
+        }
+        if has_non_all_sighash {
+            let _ = writeln!(
+                s,
+                "\nWARNING: one or more inputs use a non-SIGHASH_ALL flag (verify carefully before signing)!"
+            );
         }
         s
     }

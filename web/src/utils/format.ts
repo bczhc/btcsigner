@@ -5,6 +5,20 @@ export function newId(): string {
   return `id_${Date.now().toString(36)}_${counter}`
 }
 
+export const SIGHASH_OPTIONS = [
+  { code: 0x01, short: 'ALL', label: 'ALL (0x01)' },
+  { code: 0x02, short: 'NONE', label: 'NONE (0x02)' },
+  { code: 0x03, short: 'SINGLE', label: 'SINGLE (0x03)' },
+  { code: 0x81, short: 'ALL|ACP', label: 'ALL|ANYONECANPAY (0x81)' },
+  { code: 0x82, short: 'NONE|ACP', label: 'NONE|ANYONECANPAY (0x82)' },
+  { code: 0x83, short: 'SINGLE|ACP', label: 'SINGLE|ANYONECANPAY (0x83)' },
+] as const
+
+export function sighashShortName(code: number): string {
+  const found = SIGHASH_OPTIONS.find((o) => o.code === code)
+  return found ? found.short : `0x${code.toString(16).padStart(2, '0')}`
+}
+
 export function formatBtc(sats: number): string {
   const neg = sats < 0
   const abs = Math.abs(Math.trunc(sats))

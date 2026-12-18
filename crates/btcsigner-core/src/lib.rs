@@ -187,6 +187,7 @@ mod tests {
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
                     prev_amount: Some(50_000),
+                    sighash: None,
                 },
                 TxInJson {
                     outpoint_tx_id:
@@ -198,6 +199,7 @@ mod tests {
                     witness: vec!["deadbeef".to_string()],
                     prev_script_pub_key: None,
                     prev_amount: Some(10_000),
+                    sighash: None,
                 },
                 TxInJson {
                     outpoint_tx_id:
@@ -209,6 +211,7 @@ mod tests {
                     witness: vec![],
                     prev_script_pub_key: Some(encode_hex(other_spk.as_bytes())),
                     prev_amount: Some(20_000),
+                    sighash: Some(0x81),
                 },
             ],
             out: vec![
@@ -250,13 +253,46 @@ mod tests {
         assert_eq!(est.fee, Some(2_000));
         assert!(est.vsize > 150);
 
-        // Sign with both keys and verify P2WPKH + passthrough preservation
+        // Sign with both keys and verify P2WPKH + passthrough preservation + per-input sighash
         let key = test_key(Network::Bitcoin);
         let mut tx = tx_json.to_transaction().unwrap();
         let outcome = sign_all(&tx_json, &mut tx, &[key, other_key], EcdsaSighashType::All).unwrap();
         assert_eq!(outcome.signed.len(), 2);
+        assert_eq!(outcome.signed[0].sighash_type, 0x01);
+        assert_eq!(outcome.signed[1].sighash_type, 0x81);
         assert_eq!(outcome.kept, vec![1]);
         assert!(outcome.unrecognized.is_empty());
+
+        // Verify input #2 signature used SIGHASH_ALL|ANYONECANPAY (0x81)
+        let items2: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+            tx.input[2].witness.iter().map(|x| x.to_vec()).collect();
+        let sig2_with_flag = &items2[0];
+        assert_eq!(*sig2_with_flag.last().unwrap(), 0x81);
+        let sig2 = secp256k1::ecdsa::Signature::from_der(&sig2_with_flag[..sig2_with_flag.len() - 1])
+            .unwrap();
+        let mut cache2 = SighashCache::new(&tx);
+        let sh2 = cache2
+            .p2wpkh_signature_hash(
+                2,
+                other_spk.as_script(),
+                Amount::from_sat(20_000),
+                EcdsaSighashType::AllPlusAnyoneCanPay,
+            )
+            .unwrap();
+        let pk2 = secp256k1::PublicKey::from_slice(&items2[1]).unwrap();
+        secp256k1::Secp256k1::verification_only()
+            .verify_ecdsa(&Message::from_digest(sh2.to_byte_array()), &sig2, &pk2)
+            .unwrap();
+
+        // JSON omits `sighash` when None and serializes it when Some
+        let json_str = tx_json.to_minified_json().unwrap();
+        assert!(json_str.contains("\"sighash\":129"));
+        assert!(crate::sign::parse_sighash(0x00).is_err());
+        assert!(crate::sign::parse_sighash(0x80).is_err());
+        assert_eq!(
+            crate::sign::parse_sighash(0x83).unwrap(),
+            EcdsaSighashType::SinglePlusAnyoneCanPay
+        );
 
         // Passthrough witness untouched
         assert_eq!(tx.input[1].witness.len(), 1);

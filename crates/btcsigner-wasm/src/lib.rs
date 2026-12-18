@@ -11,7 +11,8 @@ use btcsigner_core::script::{
     inspect_script, script_to_p2sh, script_to_p2wsh, ScriptKind,
 };
 use btcsigner_core::sign::{
-    inspect_inputs, sign_all_with_sighashes, InputInspection, InputMatchStatus, SignOutcome,
+    inspect_inputs, parse_sighash, sign_all, sign_all_with_sighashes, validate_tx_sighashes,
+    InputInspection, InputMatchStatus, SignOutcome,
 };
 use btcsigner_core::{encode_hex, parse_hex, parse_network, sha256_hex};
 use qrcode::render::svg;
@@ -218,6 +219,7 @@ struct InputOverview {
     address: Option<String>,
     amount: Option<u64>,
     script_pub_key: Option<String>,
+    sighash: Option<u32>,
     weight: u64,
 }
 
@@ -254,6 +256,7 @@ struct EstimateReport {
 pub fn estimate_tx_json(tx_json_str: &str, network: &str) -> Result<String, JsValue> {
     let net = parse_network(network).map_err(err_js)?;
     let tx_json: TxJson = serde_json::from_str(tx_json_str).map_err(err_js)?;
+    validate_tx_sighashes(&tx_json).map_err(err_js)?;
     let estimate = estimate_tx(&tx_json).map_err(err_js)?;
 
     let mut inputs = Vec::with_capacity(tx_json.input.len());
@@ -274,6 +277,7 @@ pub fn estimate_tx_json(tx_json_str: &str, network: &str) -> Result<String, JsVa
                     address: info.address,
                     amount: inp.prev_amount,
                     script_pub_key: Some(spk_hex.clone()),
+                    sighash: Some(inp.sighash.unwrap_or(EcdsaSighashType::All.to_u32())),
                     weight,
                 });
             }
@@ -287,6 +291,7 @@ pub fn estimate_tx_json(tx_json_str: &str, network: &str) -> Result<String, JsVa
                     address: None,
                     amount: inp.prev_amount,
                     script_pub_key: None,
+                    sighash: None,
                     weight,
                 });
             }
@@ -477,12 +482,16 @@ pub fn sign_tx_json(
     }
 
     let mut tx = tx_json.to_transaction().map_err(err_js)?;
-    let sighash_types: Vec<EcdsaSighashType> = sighash_codes
-        .into_iter()
-        .map(EcdsaSighashType::from_consensus)
-        .collect();
-    let outcome =
-        sign_all_with_sighashes(&tx_json, &mut tx, &keys, &sighash_types).map_err(err_js)?;
+    let outcome = if sighash_codes.is_empty() {
+        sign_all(&tx_json, &mut tx, &keys, EcdsaSighashType::All).map_err(err_js)?
+    } else {
+        let sighash_types: Vec<EcdsaSighashType> = sighash_codes
+            .into_iter()
+            .map(parse_sighash)
+            .collect::<btcsigner_core::Result<_>>()
+            .map_err(err_js)?;
+        sign_all_with_sighashes(&tx_json, &mut tx, &keys, &sighash_types).map_err(err_js)?
+    };
 
     if !allow_partial && !outcome.unrecognized.is_empty() {
         return Err(err_js(format!(
@@ -523,6 +532,7 @@ pub fn decode_raw_tx_hex(tx_hex: &str, network: &str) -> Result<String, JsValue>
 #[wasm_bindgen]
 pub fn validate_tx_json(tx_json_str: &str) -> Result<String, JsValue> {
     let tx_json: TxJson = serde_json::from_str(tx_json_str).map_err(err_js)?;
+    validate_tx_sighashes(&tx_json).map_err(err_js)?;
     let _ = tx_json.to_transaction().map_err(err_js)?;
     tx_json.to_minified_json().map_err(err_js)
 }

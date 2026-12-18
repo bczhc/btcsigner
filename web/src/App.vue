@@ -30,6 +30,7 @@ import {
   newId,
   parseU32,
   parseUInt,
+  sighashShortName,
 } from './utils/format'
 import InputsSection from './components/InputsSection.vue'
 import OutputsSection from './components/OutputsSection.vue'
@@ -250,6 +251,12 @@ const built = computed<BuiltState>(() => {
         }
       }
 
+      if (inp.sighash !== 0x01) {
+        warnings.push(
+          `Input #${i}: 使用非 SIGHASH_ALL（${sighashShortName(inp.sighash)} / 0x${inp.sighash.toString(16).padStart(2, '0')}）`,
+        )
+      }
+
       txIns.push({
         outpointTxId: txid,
         outpointIndex: vout ?? 0,
@@ -258,6 +265,7 @@ const built = computed<BuiltState>(() => {
         witness: [],
         prevScriptPubKey: spkHex || undefined,
         prevAmount: prevAmt ?? undefined,
+        sighash: inp.sighash !== 0x01 ? inp.sighash : undefined,
       })
     } else {
       const scriptSig = inp.scriptSig.replace(/\s+/g, '').toLowerCase()
@@ -508,6 +516,7 @@ function convertImportedInputs(txJson: TxJson): UiInput[] {
     sequence: String(i.sequence),
     prevScriptPubKey: i.prevScriptPubKey ?? '',
     prevAmount: i.prevAmount !== undefined ? String(i.prevAmount) : '',
+    sighash: i.sighash ?? 0x01,
     scriptSig: i.scriptSig,
     witness: [...i.witness],
     showAdvanced: false,
@@ -580,6 +589,12 @@ function onImportJson(payload: { txJson: TxJson; append: boolean }) {
 function onImportSignedHexForVerify(hex: string) {
   signedHex.value = hex
   notify('已载入至「回填核对与广播」')
+}
+
+function onUpdateInputSighash(payload: { index: number; sighash: number }) {
+  inputs.value = inputs.value.map((inp, idx) =>
+    idx === payload.index ? { ...inp, sighash: payload.sighash } : inp,
+  )
 }
 
 function onUseScriptAddress(payload: {
@@ -817,6 +832,7 @@ function resetTx() {
                 :network="network"
                 :blocking-errors="built.blockingErrors"
                 @signed="(hex) => (signedHex = hex)"
+                @update-sighash="onUpdateInputSighash"
                 @notify="notify"
               />
             </template>

@@ -16,8 +16,58 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::hex_util::parse_hex;
 use crate::key::LoadedKey;
-use crate::model::TxJson;
+use crate::model::{TxInJson, TxJson};
 use crate::script::{classify_script, op_push_bytes, ScriptKind};
+
+/// Parse and strictly validate a standard ECDSA sighash type consensus value.
+/// Only the 6 standard flags are accepted (`0x01`, `0x02`, `0x03`, `0x81`, `0x82`, `0x83`).
+pub fn parse_sighash(code: u32) -> Result<EcdsaSighashType> {
+    match code {
+        0x01 => Ok(EcdsaSighashType::All),
+        0x02 => Ok(EcdsaSighashType::None),
+        0x03 => Ok(EcdsaSighashType::Single),
+        0x81 => Ok(EcdsaSighashType::AllPlusAnyoneCanPay),
+        0x82 => Ok(EcdsaSighashType::NonePlusAnyoneCanPay),
+        0x83 => Ok(EcdsaSighashType::SinglePlusAnyoneCanPay),
+        _ => Err(Error::owned(format!(
+            "unsupported sighash 0x{code:02x} (allowed: 0x01, 0x02, 0x03, 0x81, 0x82, 0x83)"
+        ))),
+    }
+}
+
+/// Concise human-readable label for a standard ECDSA sighash type.
+pub fn sighash_short_name(sh: EcdsaSighashType) -> &'static str {
+    match sh {
+        EcdsaSighashType::All => "ALL",
+        EcdsaSighashType::None => "NONE",
+        EcdsaSighashType::Single => "SINGLE",
+        EcdsaSighashType::AllPlusAnyoneCanPay => "ALL|ACP",
+        EcdsaSighashType::NonePlusAnyoneCanPay => "NONE|ACP",
+        EcdsaSighashType::SinglePlusAnyoneCanPay => "SINGLE|ACP",
+    }
+}
+
+/// Resolve an input's effective sighash type (`input.sighash` if set, otherwise `default`).
+pub fn resolve_input_sighash(
+    input: &TxInJson,
+    default: EcdsaSighashType,
+) -> Result<EcdsaSighashType> {
+    match input.sighash {
+        Some(code) => parse_sighash(code),
+        None => Ok(default),
+    }
+}
+
+/// Validate all optional `sighash` fields in `tx_json`.
+pub fn validate_tx_sighashes(tx_json: &TxJson) -> Result<()> {
+    for (idx, input) in tx_json.input.iter().enumerate() {
+        if let Some(code) = input.sighash {
+            parse_sighash(code)
+                .map_err(|e| Error::owned(format!("input #{idx}: {e}")))?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -43,6 +93,7 @@ pub struct SignResult {
     pub input_type: InputType,
     pub address: String,
     pub amount: Option<u64>,
+    pub sighash_type: u32,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -87,6 +138,7 @@ pub struct InputInspection {
     pub index: usize,
     pub prevout: String,
     pub amount: Option<u64>,
+    pub sighash: u32,
     pub status: InputMatchStatus,
 }
 
@@ -173,25 +225,33 @@ pub fn inspect_inputs(
                 index,
                 prevout,
                 amount: input.prev_amount,
+                sighash: input.sighash.unwrap_or(EcdsaSighashType::All.to_u32()),
                 status,
             }
         })
         .collect()
 }
 
-/// Sign every input that carries a `prevScriptPubKey`, in place, using a single sighash type.
+/// Sign every input that carries a `prevScriptPubKey`, in place.
+/// Each input uses its own `input.sighash` if set in JSON, otherwise `default_sighash`.
 pub fn sign_all(
     tx_json: &TxJson,
     tx: &mut Transaction,
     keys: &[LoadedKey],
-    sighash_type: EcdsaSighashType,
+    default_sighash: EcdsaSighashType,
 ) -> Result<SignOutcome> {
-    let sighashes = alloc::vec![sighash_type; tx_json.input.len()];
+    let mut sighashes = Vec::with_capacity(tx_json.input.len());
+    for (idx, input) in tx_json.input.iter().enumerate() {
+        let sh = resolve_input_sighash(input, default_sighash)
+            .map_err(|e| Error::owned(format!("input #{idx}: {e}")))?;
+        sighashes.push(sh);
+    }
     sign_all_with_sighashes(tx_json, tx, keys, &sighashes)
 }
 
-/// Sign every input that carries a `prevScriptPubKey`, in place, allowing a distinct
-/// `EcdsaSighashType` per input (defaults to `SIGHASH_ALL` if `sighash_types` is shorter).
+/// Sign every input that carries a `prevScriptPubKey`, in place, allowing an explicit
+/// `EcdsaSighashType` slice to override per-input sighashes. If `sighash_types` is shorter
+/// than the input list, remaining inputs fall back to `input.sighash` or `SIGHASH_ALL`.
 pub fn sign_all_with_sighashes(
     tx_json: &TxJson,
     tx: &mut Transaction,
@@ -200,10 +260,11 @@ pub fn sign_all_with_sighashes(
 ) -> Result<SignOutcome> {
     let mut outcome = SignOutcome::default();
     for (index, input) in tx_json.input.iter().enumerate() {
-        let sighash_type = sighash_types
-            .get(index)
-            .copied()
-            .unwrap_or(EcdsaSighashType::All);
+        let sighash_type = match sighash_types.get(index).copied() {
+            Some(sh) => sh,
+            None => resolve_input_sighash(input, EcdsaSighashType::All)
+                .map_err(|e| Error::owned(format!("input #{index}: {e}")))?,
+        };
         match &input.prev_script_pub_key {
             Some(hex_spk) => {
                 let prev_script = ScriptBuf::from_bytes(parse_hex(hex_spk)?);
@@ -271,6 +332,7 @@ fn sign_input(
         input_type,
         address,
         amount,
+        sighash_type: sighash_type.to_u32(),
     })
 }
 

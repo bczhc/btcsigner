@@ -31,6 +31,7 @@ fn json_sign_serialize_verify_roundtrip() {
             witness: vec![],
             prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
             prev_amount: Some(amount),
+            sighash: None,
         }],
         out: vec![TxOutJson {
             amount: amount - 1_000,

@@ -23,6 +23,7 @@ export interface TxInJson {
   witness: string[]
   prevScriptPubKey?: string
   prevAmount?: number
+  sighash?: number
 }
 
 export interface TxOutJson {
@@ -45,6 +46,7 @@ export interface UiInput {
   sequence: string
   prevScriptPubKey: string
   prevAmount: string
+  sighash: number
   scriptSig: string
   witness: string[]
   showAdvanced: boolean
@@ -137,6 +139,7 @@ export interface InputOverview {
   address: string | null
   amount: number | null
   scriptPubKey: string | null
+  sighash: number | null
   weight: number
 }
 
@@ -186,6 +189,7 @@ export interface InputInspection {
   index: number
   prevout: string
   amount: number | null
+  sighash: number
   status: InputMatchStatus
 }
 
@@ -254,6 +258,7 @@ export interface SignResultItem {
   inputType: 'P2WPKH' | 'P2PKH'
   address: string
   amount: number | null
+  sighashType: number
 }
 
 export interface SignOutcome {

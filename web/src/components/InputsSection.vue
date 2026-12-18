@@ -15,6 +15,8 @@ import {
   parseU32,
   parseUInt,
   shortHex,
+  SIGHASH_OPTIONS,
+  sighashShortName,
 } from '../utils/format'
 import IconBtn from './IconBtn.vue'
 
@@ -99,6 +101,7 @@ function addManualInput(mode: 'sign' | 'passthrough' = 'sign') {
       sequence: defaultSequence(),
       prevScriptPubKey: '',
       prevAmount: '',
+      sighash: 0x01,
       scriptSig: '',
       witness: [],
       showAdvanced: false,
@@ -238,6 +241,7 @@ async function runBatchAppend() {
         sequence: defaultSequence(),
         prevScriptPubKey: prev.scriptPubKey,
         prevAmount: String(prev.amount),
+        sighash: 0x01,
         scriptSig: '',
         witness: [],
         showAdvanced: false,
@@ -317,6 +321,7 @@ function appendSelectedAddressUtxos() {
       sequence: defaultSequence(),
       prevScriptPubKey: lookupScriptPubKey.value,
       prevAmount: String(u.value),
+      sighash: 0x01,
       scriptSig: '',
       witness: [],
       showAdvanced: false,
@@ -407,6 +412,9 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               </template>
             </template>
             <span v-else-if="inp.mode === 'passthrough'" class="badge">透传</span>
+            <span v-if="inp.mode === 'sign' && inp.sighash !== 0x01" class="badge badge-amber">
+              {{ sighashShortName(inp.sighash) }}
+            </span>
           </div>
           <div class="row">
             <button class="btn btn-sm" :disabled="inp.fetching" @click="fetchSingleInput(inp)">
@@ -542,31 +550,51 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           </div>
         </template>
 
-        <!-- Per-input advanced sequence -->
-        <div v-if="inp.showAdvanced" class="field">
-          <label class="field-label">
-            <span>Sequence (u32 / 0x hex)</span>
-            <span v-if="parseU32(inp.sequence) !== null" class="muted mono" style="font-size: 12.5px">
-              {{ formatHexU32(parseU32(inp.sequence)!) }} · {{ describeSequence(parseU32(inp.sequence)!) }}
-            </span>
-          </label>
-          <input
-            class="input input-sm mono"
-            :value="inp.sequence"
-            @input="updateField(inp.id, 'sequence', ($event.target as HTMLInputElement).value)"
-          />
-          <div class="row" style="gap: 6px; margin-top: 2px">
-            <button
-              v-for="preset in SEQUENCE_PRESETS"
-              :key="preset.value"
-              class="btn btn-sm"
-              :class="parseU32(inp.sequence) === preset.value ? 'btn-primary' : ''"
-              @click="updateField(inp.id, 'sequence', String(preset.value))"
-            >
-              {{ preset.label }}
-            </button>
+        <!-- Per-input advanced sequence & sighash -->
+        <template v-if="inp.showAdvanced">
+          <div class="field">
+            <label class="field-label">
+              <span>Sequence (u32 / 0x hex)</span>
+              <span v-if="parseU32(inp.sequence) !== null" class="muted mono" style="font-size: 12.5px">
+                {{ formatHexU32(parseU32(inp.sequence)!) }} · {{ describeSequence(parseU32(inp.sequence)!) }}
+              </span>
+            </label>
+            <input
+              class="input input-sm mono"
+              :value="inp.sequence"
+              @input="updateField(inp.id, 'sequence', ($event.target as HTMLInputElement).value)"
+            />
+            <div class="row" style="gap: 6px; margin-top: 2px">
+              <button
+                v-for="preset in SEQUENCE_PRESETS"
+                :key="preset.value"
+                class="btn btn-sm"
+                :class="parseU32(inp.sequence) === preset.value ? 'btn-primary' : ''"
+                @click="updateField(inp.id, 'sequence', String(preset.value))"
+              >
+                {{ preset.label }}
+              </button>
+            </div>
           </div>
-        </div>
+
+          <div v-if="inp.mode === 'sign'" class="field">
+            <label class="field-label">
+              <span>SigHash Type</span>
+              <span v-if="inp.sighash !== 0x01" style="color: var(--warning); font-weight: 600">
+                非 SIGHASH_ALL（将写入未签名 JSON）
+              </span>
+            </label>
+            <select
+              class="select input-sm"
+              :value="inp.sighash"
+              @change="updateField(inp.id, 'sighash', Number(($event.target as HTMLSelectElement).value))"
+            >
+              <option v-for="opt in SIGHASH_OPTIONS" :key="opt.code" :value="opt.code">
+                {{ opt.label }}
+              </option>
+            </select>
+          </div>
+        </template>
       </div>
 
       <!-- Global TX advanced fields -->

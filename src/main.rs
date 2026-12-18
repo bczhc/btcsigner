@@ -19,9 +19,18 @@ struct Args {
     wifs: Vec<String>,
     key_files: Vec<String>,
     network: Option<Network>,
-    sighash: u32,
+    sighash: Option<u32>,
     yes: bool,
     out: Option<String>,
+}
+
+fn parse_u32_flag(raw: &str) -> Result<u32> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|e| anyhow!("invalid --sighash hex: {e}"))
+    } else {
+        s.parse::<u32>().map_err(|e| anyhow!("invalid --sighash value: {e}"))
+    }
 }
 
 fn parse_args() -> Result<Args> {
@@ -31,7 +40,7 @@ fn parse_args() -> Result<Args> {
         wifs: Vec::new(),
         key_files: Vec::new(),
         network: None,
-        sighash: 1,
+        sighash: None,
         yes: false,
         out: None,
     };
@@ -46,10 +55,8 @@ fn parse_args() -> Result<Args> {
                 a.network = Some(parse_network(&v)?);
             }
             "--sighash" => {
-                a.sighash = it
-                    .next()
-                    .ok_or_else(|| anyhow!("--sighash needs a value"))?
-                    .parse()?
+                let v = it.next().ok_or_else(|| anyhow!("--sighash needs a value"))?;
+                a.sighash = Some(parse_u32_flag(&v)?);
             }
             "--yes" => a.yes = true,
             "--out" => a.out = Some(it.next().ok_or_else(|| anyhow!("--out needs a value"))?),
@@ -89,11 +96,15 @@ fn run() -> Result<()> {
 
     let input_text = read_input(&args.input)?;
     let tx_json: TxJson = serde_json::from_str(&input_text)?;
+    sign::validate_tx_sighashes(&tx_json)?;
     let mut tx = tx_json.to_transaction()?;
 
-    let sighash_type = EcdsaSighashType::from_consensus(args.sighash);
+    let forced_sighash = match args.sighash {
+        Some(code) => Some(sign::parse_sighash(code)?),
+        None => None,
+    };
 
-    print!("{}", summary::build(&tx_json, &tx, &keys).render());
+    print!("{}", summary::build(&tx_json, &tx, &keys, forced_sighash).render());
 
     if !args.yes {
         print!("Sign this transaction? [y/N] ");
@@ -106,9 +117,32 @@ fn run() -> Result<()> {
         }
     }
 
-    let outcome = sign::sign_all(&tx_json, &mut tx, &keys, sighash_type)?;
+    let outcome = match forced_sighash {
+        Some(sh) => {
+            let overrides = vec![sh; tx_json.input.len()];
+            sign::sign_all_with_sighashes(&tx_json, &mut tx, &keys, &overrides)?
+        }
+        None => sign::sign_all(&tx_json, &mut tx, &keys, EcdsaSighashType::All)?,
+    };
     for r in &outcome.signed {
-        println!("signed input #{} with key #{} ({})", r.index, r.key_index, r.input_type.name());
+        let sh = sign::parse_sighash(r.sighash_type).unwrap_or(EcdsaSighashType::All);
+        if sh == EcdsaSighashType::All {
+            println!(
+                "signed input #{} with key #{} ({})",
+                r.index,
+                r.key_index,
+                r.input_type.name()
+            );
+        } else {
+            println!(
+                "signed input #{} with key #{} ({}, sighash={} 0x{:02x})",
+                r.index,
+                r.key_index,
+                r.input_type.name(),
+                sign::sighash_short_name(sh),
+                r.sighash_type
+            );
+        }
     }
     if !outcome.unrecognized.is_empty() {
         eprintln!(
@@ -165,16 +199,19 @@ Options:
                      controlled by different keys.
   --key-file <path>  Read WIF(s) from a file — one per line. May be repeated.
   --network <net>    Network: mainnet (default) or testnet4.
-  --sighash <int>    Sighash type as consensus value. Default 1 = SIGHASH_ALL.
+  --sighash <int>    Override sighash type for all inputs (decimal or 0x hex;
+                     allowed: 0x01, 0x02, 0x03, 0x81, 0x82, 0x83). If omitted,
+                     uses per-input JSON `sighash` (default 1 = SIGHASH_ALL).
   --yes              Sign without the interactive confirmation prompt.
   --out <file>       Write signed tx hex to <file> (default: stdout).
   -h, --help         Show this help.
 
 Input JSON:
-  Same shape as bitcoin-tx-builder's transaction JSON, plus two optional
-  per-input fields:
+  Same shape as bitcoin-tx-builder's transaction JSON, plus optional per-input
+  fields:
     prevScriptPubKey (hex)  — present => sign this input
     prevAmount       (sats) — prevout amount (required for P2WPKH; also for fee)
+    sighash          (int)  — optional ECDSA sighash flag (default 1 = ALL)
   Each signable input is matched against the provided keys (in order); the
   first key whose P2WPKH/P2PKH script matches signs it. Inputs without
   prevScriptPubKey are treated as already-satisfied and kept.

@@ -41,6 +41,10 @@ pub struct TxInJson {
     /// Optional: prevout amount in satoshis (required for P2WPKH signing; also used for fee display).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_amount: Option<u64>,
+    /// Optional: per-input ECDSA sighash type (consensus value: 0x01, 0x02, 0x03, 0x81, 0x82, 0x83).
+    /// Omitted => default `SIGHASH_ALL` (0x01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sighash: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +113,7 @@ impl TxJson {
                 witness: inp.witness.iter().map(encode_hex).collect(),
                 prev_script_pub_key: None,
                 prev_amount: None,
+                sighash: None,
             })
             .collect();
 

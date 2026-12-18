@@ -85,6 +85,7 @@ enum Ui {
     Receiving,
     Review,
     Summary,
+    SighashWarn,
     Confirm,
     Done,
     Signed,
@@ -147,6 +148,9 @@ struct App {
     review_sign: usize,
     review_keep: usize,
     review_unrec: usize,
+    review_non_all_sh: usize,
+    review_sh_l1: String<32>,
+    review_sh_l2: String<32>,
     signed_raw: AVec<u8>,
     signed_sha: String<16>,
     txid: String<64>,
@@ -179,6 +183,9 @@ impl App {
             review_sign: 0,
             review_keep: 0,
             review_unrec: 0,
+            review_non_all_sh: 0,
+            review_sh_l1: String::new(),
+            review_sh_l2: String::new(),
             signed_raw: AVec::new(),
             signed_sha: String::new(),
             txid: String::new(),
@@ -252,6 +259,7 @@ impl App {
             Ui::Idle => {}
             Ui::Review => {}
             Ui::Summary => {}
+            Ui::SighashWarn => {}
             Ui::Receiving => match self.rx.verify() {
                 Verify::Ok { .. } => match build_review(&self.rx, &self.keys, self.network) {
                     Ok(r) => {
@@ -264,6 +272,9 @@ impl App {
                         self.review_sign = r.sign_count;
                         self.review_keep = r.keep_count;
                         self.review_unrec = r.unrec_count;
+                        self.review_non_all_sh = r.non_all_sh_count;
+                        self.review_sh_l1 = r.sh_l1;
+                        self.review_sh_l2 = r.sh_l2;
                         self.ui = Ui::Review;
                         self.draw_review(display).await;
                     }
@@ -388,9 +399,18 @@ impl App {
                 self.ui = Ui::Review;
                 self.draw_review(display).await;
             }
-            Ui::Confirm => {
+            Ui::SighashWarn => {
                 self.ui = Ui::Summary;
                 self.draw_summary(display).await;
+            }
+            Ui::Confirm => {
+                if self.review_non_all_sh > 0 {
+                    self.ui = Ui::SighashWarn;
+                    self.draw_sighash_warn(display).await;
+                } else {
+                    self.ui = Ui::Summary;
+                    self.draw_summary(display).await;
+                }
             }
             Ui::Signed => {
                 self.rx.reset();
@@ -467,6 +487,15 @@ impl App {
                 self.draw_summary(display).await;
             }
             Ui::Summary => {
+                if self.review_non_all_sh > 0 {
+                    self.ui = Ui::SighashWarn;
+                    self.draw_sighash_warn(display).await;
+                } else {
+                    self.ui = Ui::Confirm;
+                    self.draw_confirm(display).await;
+                }
+            }
+            Ui::SighashWarn => {
                 self.ui = Ui::Confirm;
                 self.draw_confirm(display).await;
             }
@@ -806,7 +835,21 @@ impl App {
         write!(&mut l1, "sign {}  keep {}", self.review_sign, self.review_keep).unwrap();
         let mut l2 = String::<32>::new();
         write!(&mut l2, "no-key {}", self.review_unrec).unwrap();
-        draw(display, &[l0.as_str(), l1.as_str(), l2.as_str(), "NEXT=amounts  BACK"]).await;
+        let l3 = if self.review_non_all_sh > 0 {
+            "NEXT=!sighash  BACK"
+        } else {
+            "NEXT=amounts  BACK"
+        };
+        draw(display, &[l0.as_str(), l1.as_str(), l2.as_str(), l3]).await;
+    }
+
+    async fn draw_sighash_warn(&self, display: &mut Oled) {
+        draw(display, &[
+            "! NON-ALL SIGHASH !",
+            self.review_sh_l1.as_str(),
+            self.review_sh_l2.as_str(),
+            "NEXT=amounts  BACK",
+        ]).await;
     }
 
     async fn draw_confirm(&self, display: &mut Oled) {
@@ -1132,11 +1175,15 @@ struct ReviewInfo {
     sign_count: usize,
     keep_count: usize,
     unrec_count: usize,
+    non_all_sh_count: usize,
+    sh_l1: String<32>,
+    sh_l2: String<32>,
 }
 
 fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<ReviewInfo> {
     let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
     let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
+    sign::validate_tx_sighashes(&tx_json)?;
 
     let mut total_in = 0u64;
     let mut all_have_amount = true;
@@ -1199,6 +1246,29 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
     }
     let (sign_count, keep_count, unrec_count) = classify_inputs(&tx_json, &loaded)?;
 
+    let mut non_all_sh_count = 0usize;
+    let mut sh_l1 = String::<32>::new();
+    let mut sh_l2 = String::<32>::new();
+    for (idx, input) in tx_json.input.iter().enumerate() {
+        if input.prev_script_pub_key.is_none() {
+            continue;
+        }
+        let sh = sign::resolve_input_sighash(input, EcdsaSighashType::All)?;
+        if sh != EcdsaSighashType::All {
+            non_all_sh_count += 1;
+            let name = sign::sighash_short_name(sh);
+            if non_all_sh_count == 1 {
+                write!(&mut sh_l1, "#{idx}:{name}").unwrap();
+            } else if non_all_sh_count == 2 {
+                write!(&mut sh_l2, "#{idx}:{name}").unwrap();
+            }
+        }
+    }
+    if non_all_sh_count > 2 {
+        sh_l2.clear();
+        write!(&mut sh_l2, "+{} more non-ALL", non_all_sh_count - 1).unwrap();
+    }
+
     Ok(ReviewInfo {
         in_s,
         out_s,
@@ -1209,6 +1279,9 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
         sign_count,
         keep_count,
         unrec_count,
+        non_all_sh_count,
+        sh_l1,
+        sh_l2,
     })
 }
 
