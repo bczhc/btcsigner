@@ -1,6 +1,6 @@
 # btcsigner-pico（RP2040 硬件冷钱包）
 
-Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `embassy-rp`，128×64 SSD1306 OLED，红外接收 + USB CDC（调试）+ 直键莫尔斯电键。
+Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `embassy-rp`，128×64 SSD1306 OLED，红外接收 + QR 分片输出 + 直键莫尔斯电键（运行时不启用 USB，仅 GP4 用于进 BOOTSEL 刷机）。
 
 核心交易模型与 P2WPKH/P2PKH 签名逻辑直接复用 [`../crates/btcsigner-core`](../crates/btcsigner-core)，与 Host CLI 和 Web 热端保持完全一致的 JSON 契约和签名结果。
 
@@ -16,7 +16,7 @@ Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `e
   - Flash 最后一扇区仅存助记词词表索引（最多 8 把），不落盘私钥；每次开机全部锁定，在 Key Manager 中选中某把 key 按 OK 输入对应 BIP39 passphrase（可为空，最长 128 字符）方在 RAM 派生私钥，掉电即清零。
   - 解锁后可查看该 key 的 P2WPKH 地址二维码（NEXT）；删除需进入二维码页后再按 NEXT 并连按 3 次 NEXT 确认。
 - **签**：只签 P2WPKH / P2PKH，按每个输入的 `prevScriptPubKey` 自动匹配 RAM 中已解锁的 key；无 `prevScriptPubKey` 的输入原样透传；匹配不上报「key not found」而不盲签。
-- **出（QR + USB）**：签名结果以 **QR 分片**轮播输出（配合 `../pico-android-helper/` 扫码重组），同时经 USB CDC + defmt RTT 输出（调试用）。
+- **出（QR）**：签名结果以 **QR 分片**轮播输出（配合 `../pico-android-helper/` 扫码重组），不开启 USB 数据枚举。
 
 ## 按键（低电平有效）
 

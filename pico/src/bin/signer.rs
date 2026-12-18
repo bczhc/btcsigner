@@ -1,8 +1,9 @@
 //! Offline Bitcoin signer.
 //!
 //! Receives the unsigned transaction over IR (GP5), shows a summary + SHA-256,
-//! signs every matching input with the unlocked keys, and outputs the signed hex
-//! over USB (CDC-ACM), QR chunks, and via defmt `info!`.
+//! signs every matching input with the unlocked keys, and outputs the signed
+//! transaction via QR chunks (and defmt `info!` over SWD). USB is completely
+//! disabled during normal operation (only GP4 enters RP2040 BOOTSEL for flashing).
 //!
 //! Key manager: holds up to MAX_KEYS BIP39 mnemonics in the last flash sector.
 //! A key is added by tapping a 12-word BIP39 mnemonic on the Morse key (GP9,
@@ -25,19 +26,13 @@ use core::fmt::Write as _;
 
 use bitcoin::consensus::encode::serialize;
 use bitcoin::{EcdsaSighashType, Network};
-use defmt::{info, unwrap};
+use defmt::info;
 use embassy_executor::Spawner;
-use embassy_futures::join::join;
 use embassy_rp::bind_interrupts;
 use embassy_rp::gpio::{Input, Pull};
 use embassy_rp::i2c::{self, I2c, InterruptHandler as I2cInterruptHandler};
-use embassy_rp::peripherals::{I2C1, USB};
-use embassy_rp::usb::{Driver, InterruptHandler as UsbInterruptHandler};
-use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
-use embassy_sync::signal::Signal;
+use embassy_rp::peripherals::I2C1;
 use embassy_time::{Instant, Timer};
-use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
-use embassy_usb::{Builder, Config};
 use embedded_alloc::LlffHeap as Heap;
 use heapless::{String, Vec};
 use alloc::string::String as AString;
@@ -72,11 +67,8 @@ const MAX_PASSPHRASE: usize = 128;
 static HEAP: Heap = Heap::empty();
 
 bind_interrupts!(struct Irqs {
-    USBCTRL_IRQ => UsbInterruptHandler<USB>;
     I2C1_IRQ => I2cInterruptHandler<I2C1>;
 });
-
-static TX_OUT: Signal<ThreadModeRawMutex, AString> = Signal::new();
 
 #[derive(PartialEq, Clone, Copy)]
 enum Ui {
@@ -293,7 +285,6 @@ impl App {
                 Ok((raw, hex, txid)) => {
                     info!("signed: {}", hex.as_str());
                     info!("txid: {}", txid.as_str());
-                    TX_OUT.signal(hex);
                     self.signed_raw = raw;
                     self.signed_sha = qr::sha16(&self.signed_raw);
                     self.txid = txid;
@@ -980,12 +971,9 @@ fn key_entry_line(entry: usize, num: usize, cursor: usize, keys: &[KeyEntry]) ->
 }
 
 #[embassy_executor::main]
-async fn main(spawner: Spawner) {
+async fn main(_spawner: Spawner) {
     init_heap();
     let p = embassy_rp::init(Default::default());
-
-    let driver = Driver::new(p.USB, Irqs);
-    spawner.spawn(unwrap!(usb_task(driver)));
 
     let ir_pin = Input::new(p.PIN_5, Pull::Up);
     let morse_pin = Input::new(p.PIN_9, Pull::Up);
@@ -1378,50 +1366,6 @@ async fn draw_errors(display: &mut Oled, bad: &Vec<u8, 32>, missing: &Vec<u8, 32
     let mut l3: String<48> = String::new();
     let _ = write!(&mut l3, "miss seqs: {:?}", missing);
     draw(display, &["ERRORS", l1.as_str(), l2.as_str(), l3.as_str()]).await;
-}
-
-#[embassy_executor::task]
-async fn usb_task(driver: Driver<'static, USB>) {
-    let mut config = Config::new(0xc0de, 0xcafe);
-    config.manufacturer = Some("btcsigner");
-    config.product = Some("btcsigner-pico");
-    config.max_power = 100;
-    config.max_packet_size_0 = 64;
-
-    let mut config_desc = [0u8; 256];
-    let mut bos_desc = [0u8; 256];
-    let mut msos_desc = [0u8; 256];
-    let mut control_buf = [0u8; 64];
-    let mut state = State::new();
-
-    let mut builder = Builder::new(
-        driver,
-        config,
-        &mut config_desc,
-        &mut bos_desc,
-        &mut msos_desc,
-        &mut control_buf,
-    );
-    let class = CdcAcmClass::new(&mut builder, &mut state, 64);
-    let mut usb = builder.build();
-    let (mut sender, _receiver) = class.split();
-
-    let io_fut = async {
-        loop {
-            let msg = TX_OUT.wait().await;
-            sender.wait_connection().await;
-            // CDC bulk packets are max_packet_size bytes; send the hex in
-            // chunks. The trailing newline is a short packet that flushes any
-            // full-packet remainder to the host.
-            let mps = sender.max_packet_size() as usize;
-            for chunk in msg.as_bytes().chunks(mps) {
-                let _ = sender.write_packet(chunk).await;
-            }
-            let _ = sender.write_packet(b"\n").await;
-        }
-    };
-
-    join(usb.run(), io_fut).await;
 }
 
 fn enter_bootsel() -> ! {
