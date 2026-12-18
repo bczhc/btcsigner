@@ -46,7 +46,8 @@ export interface UiInput {
   sequence: string
   prevScriptPubKey: string
   prevAmount: string
-  sighash: number
+  /** null => auto default (0x00 for P2TR, 0x01 for P2WPKH/P2PKH) */
+  sighash: number | null
   scriptSig: string
   witness: string[]
   showAdvanced: boolean
@@ -174,13 +175,16 @@ export interface KeyLineStatus {
   valid: boolean
   compressed: boolean | null
   p2wpkh: string | null
+  p2tr: string | null
   p2pkh: string | null
   error: string | null
 }
 
+export type SignableInputType = 'P2WPKH' | 'P2PKH' | 'P2TR'
+
 export type InputMatchStatus =
-  | { state: 'signable'; inputType: 'P2WPKH' | 'P2PKH'; keyIndex: number; address: string }
-  | { state: 'missingKey'; inputType: 'P2WPKH' | 'P2PKH'; address: string | null }
+  | { state: 'signable'; inputType: SignableInputType; keyIndex: number; address: string }
+  | { state: 'missingKey'; inputType: SignableInputType; address: string | null }
   | { state: 'satisfied' }
   | { state: 'unsupported'; scriptKind: ScriptKind; address: string | null }
   | { state: 'invalidScript'; error: string }
@@ -255,7 +259,7 @@ export interface DecodedWithJson {
 export interface SignResultItem {
   index: number
   keyIndex: number
-  inputType: 'P2WPKH' | 'P2PKH'
+  inputType: SignableInputType
   address: string
   amount: number | null
   sighashType: number

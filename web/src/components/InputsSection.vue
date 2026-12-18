@@ -4,7 +4,9 @@ import type { EsploraUtxo, NetworkId, ScriptInspectResult, UiInput } from '../ty
 import { addressToScript, extractPrevoutFromTxHex, inspectScriptHex } from '../wasmClient'
 import { fetchAddressUtxos, fetchTxHex } from '../mempoolApi'
 import {
+  defaultSighashForKind,
   describeSequence,
+  effectiveSighash,
   evalSatExpression,
   formatBtc,
   formatHexU32,
@@ -16,6 +18,7 @@ import {
   parseUInt,
   shortHex,
   SIGHASH_OPTIONS,
+  SIGHASH_OPTIONS_P2TR,
   sighashShortName,
 } from '../utils/format'
 import IconBtn from './IconBtn.vue'
@@ -101,7 +104,7 @@ function addManualInput(mode: 'sign' | 'passthrough' = 'sign') {
       sequence: defaultSequence(),
       prevScriptPubKey: '',
       prevAmount: '',
-      sighash: 0x01,
+      sighash: null,
       scriptSig: '',
       witness: [],
       showAdvanced: false,
@@ -241,7 +244,7 @@ async function runBatchAppend() {
         sequence: defaultSequence(),
         prevScriptPubKey: prev.scriptPubKey,
         prevAmount: String(prev.amount),
-        sighash: 0x01,
+        sighash: null,
         scriptSig: '',
         witness: [],
         showAdvanced: false,
@@ -321,7 +324,7 @@ function appendSelectedAddressUtxos() {
       sequence: defaultSequence(),
       prevScriptPubKey: lookupScriptPubKey.value,
       prevAmount: String(u.value),
-      sighash: 0x01,
+      sighash: null,
       scriptSig: '',
       witness: [],
       showAdvanced: false,
@@ -340,6 +343,19 @@ function commitPrevAmountExpr(inp: UiInput) {
   if (evaluated !== null) {
     updateField(inp.id, 'prevAmount', String(evaluated))
   }
+}
+
+function isAutoSignableKind(kind?: string | null): boolean {
+  return kind === 'P2WPKH' || kind === 'P2PKH' || kind === 'P2TR'
+}
+
+function inputScriptKind(inp: UiInput): string | null {
+  return inspectPrevScript(inp.prevScriptPubKey).info?.kind ?? null
+}
+
+function onChangeSighash(inp: UiInput, code: number) {
+  const def = defaultSighashForKind(inputScriptKind(inp))
+  updateField(inp.id, 'sighash', code === def ? null : code)
 }
 
 function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; err: string } {
@@ -400,11 +416,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                 <span
                   v-if="res.info"
                   class="badge"
-                  :class="
-                    res.info.kind === 'P2WPKH' || res.info.kind === 'P2PKH'
-                      ? 'badge-blue'
-                      : 'badge-amber'
-                  "
+                  :class="isAutoSignableKind(res.info.kind) ? 'badge-blue' : 'badge-amber'"
                 >
                   {{ res.info.kindName }}
                 </span>
@@ -412,8 +424,15 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               </template>
             </template>
             <span v-else-if="inp.mode === 'passthrough'" class="badge">透传</span>
-            <span v-if="inp.mode === 'sign' && inp.sighash !== 0x01" class="badge badge-amber">
-              {{ sighashShortName(inp.sighash) }}
+            <span
+              v-if="
+                inp.mode === 'sign' &&
+                effectiveSighash(inp.sighash, inputScriptKind(inp)) !==
+                  defaultSighashForKind(inputScriptKind(inp))
+              "
+              class="badge badge-amber"
+            >
+              {{ sighashShortName(effectiveSighash(inp.sighash, inputScriptKind(inp))) }}
             </span>
           </div>
           <div class="row">
@@ -500,10 +519,10 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               来源地址：{{ res.info.address }}
             </div>
             <div
-              v-if="res.info && res.info.kind !== 'P2WPKH' && res.info.kind !== 'P2PKH'"
+              v-if="res.info && !isAutoSignableKind(res.info.kind)"
               class="alert alert-warning"
             >
-              该脚本类型为 {{ res.info.kindName }}，btcsigner 仅自动签名 P2WPKH / P2PKH。若是刻链或非标脚本，请切换为「已满足 / 透传」。
+              该脚本类型为 {{ res.info.kindName }}，btcsigner 仅自动签名 P2WPKH / P2PKH / P2TR (Key-Path)。若是刻链或非标脚本，请切换为「已满足 / 透传」。
             </div>
           </template>
         </template>
@@ -580,16 +599,26 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           <div v-if="inp.mode === 'sign'" class="field">
             <label class="field-label">
               <span>SigHash Type</span>
-              <span v-if="inp.sighash !== 0x01" style="color: var(--warning); font-weight: 600">
-                非 SIGHASH_ALL（将写入未签名 JSON）
+              <span
+                v-if="
+                  effectiveSighash(inp.sighash, inputScriptKind(inp)) !==
+                  defaultSighashForKind(inputScriptKind(inp))
+                "
+                style="color: var(--warning); font-weight: 600"
+              >
+                非默认（将写入未签名 JSON）
               </span>
             </label>
             <select
               class="select input-sm"
-              :value="inp.sighash"
-              @change="updateField(inp.id, 'sighash', Number(($event.target as HTMLSelectElement).value))"
+              :value="effectiveSighash(inp.sighash, inputScriptKind(inp))"
+              @change="onChangeSighash(inp, Number(($event.target as HTMLSelectElement).value))"
             >
-              <option v-for="opt in SIGHASH_OPTIONS" :key="opt.code" :value="opt.code">
+              <option
+                v-for="opt in inputScriptKind(inp) === 'P2TR' ? SIGHASH_OPTIONS_P2TR : SIGHASH_OPTIONS"
+                :key="opt.code"
+                :value="opt.code"
+              >
                 {{ opt.label }}
               </option>
             </select>

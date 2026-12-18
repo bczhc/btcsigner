@@ -1253,10 +1253,10 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
         if input.prev_script_pub_key.is_none() {
             continue;
         }
-        let sh = sign::resolve_input_sighash(input, EcdsaSighashType::All)?;
-        if sh != EcdsaSighashType::All {
+        let sh_code = sign::resolve_input_sighash_code(input, None)?;
+        if sign::is_non_all_sighash(sh_code) {
             non_all_sh_count += 1;
-            let name = sign::sighash_short_name(sh);
+            let name = sign::sighash_code_short_name(sh_code);
             if non_all_sh_count == 1 {
                 write!(&mut sh_l1, "#{idx}:{name}").unwrap();
             } else if non_all_sh_count == 2 {

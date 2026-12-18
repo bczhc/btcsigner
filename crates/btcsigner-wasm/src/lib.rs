@@ -11,8 +11,9 @@ use btcsigner_core::script::{
     inspect_script, script_to_p2sh, script_to_p2wsh, ScriptKind,
 };
 use btcsigner_core::sign::{
-    inspect_inputs, parse_sighash, sign_all, sign_all_with_sighashes, validate_tx_sighashes,
-    InputInspection, InputMatchStatus, SignOutcome,
+    default_sighash_for_kind, inspect_inputs, parse_sighash_code, sign_all,
+    sign_all_with_sighash_codes, validate_tx_sighashes, InputInspection, InputMatchStatus,
+    SignOutcome,
 };
 use btcsigner_core::{encode_hex, parse_hex, parse_network, sha256_hex};
 use qrcode::render::svg;
@@ -277,7 +278,7 @@ pub fn estimate_tx_json(tx_json_str: &str, network: &str) -> Result<String, JsVa
                     address: info.address,
                     amount: inp.prev_amount,
                     script_pub_key: Some(spk_hex.clone()),
-                    sighash: Some(inp.sighash.unwrap_or(EcdsaSighashType::All.to_u32())),
+                    sighash: Some(inp.sighash.unwrap_or_else(|| default_sighash_for_kind(info.kind))),
                     weight,
                 });
             }
@@ -351,6 +352,7 @@ struct KeyLineStatus {
     valid: bool,
     compressed: Option<bool>,
     p2wpkh: Option<String>,
+    p2tr: Option<String>,
     p2pkh: Option<String>,
     error: Option<String>,
 }
@@ -395,6 +397,7 @@ pub fn inspect_wifs_and_tx(
             Ok(k) => {
                 let key_index = loaded_keys.len();
                 let p2wpkh = k.p2wpkh_address().map(|a| a.to_string());
+                let p2tr = k.p2tr_address().map(|a| a.to_string());
                 let p2pkh = Some(k.p2pkh_address().to_string());
                 let compressed = Some(k.compressed);
                 loaded_keys.push(k);
@@ -404,6 +407,7 @@ pub fn inspect_wifs_and_tx(
                     valid: true,
                     compressed,
                     p2wpkh,
+                    p2tr,
                     p2pkh,
                     error: None,
                 });
@@ -415,6 +419,7 @@ pub fn inspect_wifs_and_tx(
                     valid: false,
                     compressed: None,
                     p2wpkh: None,
+                    p2tr: None,
                     p2pkh: None,
                     error: Some(e.to_string()),
                 });
@@ -485,12 +490,12 @@ pub fn sign_tx_json(
     let outcome = if sighash_codes.is_empty() {
         sign_all(&tx_json, &mut tx, &keys, EcdsaSighashType::All).map_err(err_js)?
     } else {
-        let sighash_types: Vec<EcdsaSighashType> = sighash_codes
+        let codes: Vec<u32> = sighash_codes
             .into_iter()
-            .map(parse_sighash)
+            .map(parse_sighash_code)
             .collect::<btcsigner_core::Result<_>>()
             .map_err(err_js)?;
-        sign_all_with_sighashes(&tx_json, &mut tx, &keys, &sighash_types).map_err(err_js)?
+        sign_all_with_sighash_codes(&tx_json, &mut tx, &keys, &codes).map_err(err_js)?
     };
 
     if !allow_partial && !outcome.unrecognized.is_empty() {

@@ -324,4 +324,600 @@ mod tests {
         // Estimated vsize should be within a few vbytes of actual signed vsize (DER sig length variance 71-72B)
         assert!((est.vsize as i64 - decoded.vsize as i64).abs() <= 4);
     }
+
+    #[test]
+    fn p2tr_key_path_test_vector_and_signing() {
+        // User's exact test vector: ec = 0x00..0001, merkle_root = None
+        let mut sk_bytes = [0u8; 32];
+        sk_bytes[31] = 1;
+        let key = LoadedKey::from_secret(sk_bytes, Network::Bitcoin).unwrap();
+        let p2tr_addr = key.p2tr_address().unwrap().to_string();
+        assert_eq!(
+            p2tr_addr,
+            "bc1pmfr3p9j00pfxjh0zmgp99y8zftmd3s5pmedqhyptwy6lm87hf5sspknck9"
+        );
+
+        let p2tr_spk = key.p2tr_script();
+        assert!(p2tr_spk.is_p2tr());
+        assert_eq!(
+            address_to_script(&p2tr_addr, Network::Bitcoin).unwrap().0,
+            p2tr_spk
+        );
+
+        // Second key for mixed P2TR + P2WPKH + P2TR(ALL) signing
+        let key2 = LoadedKey::from_secret([0x02; 32], Network::Bitcoin).unwrap();
+        let p2wpkh_spk = key2.p2wpkh_script();
+
+        let tx_json = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![
+                // Input #0: P2TR with omitted sighash => SIGHASH_DEFAULT (0x00, 64-byte sig)
+                TxInJson {
+                    outpoint_tx_id:
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(p2tr_spk.as_bytes())),
+                    prev_amount: Some(50_000),
+                    sighash: None,
+                },
+                // Input #1: P2TR with explicit SIGHASH_ALL (0x01, 65-byte sig)
+                TxInJson {
+                    outpoint_tx_id:
+                        "0000000000000000000000000000000000000000000000000000000000000001"
+                            .to_string(),
+                    outpoint_index: 1,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(p2tr_spk.as_bytes())),
+                    prev_amount: Some(30_000),
+                    sighash: Some(0x01),
+                },
+                // Input #2: P2WPKH mixed in the same tx
+                TxInJson {
+                    outpoint_tx_id:
+                        "0000000000000000000000000000000000000000000000000000000000000002"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(p2wpkh_spk.as_bytes())),
+                    prev_amount: Some(20_000),
+                    sighash: None,
+                },
+            ],
+            out: vec![TxOutJson {
+                amount: 99_000,
+                script_pub_key: encode_hex(p2tr_spk.as_bytes()),
+            }],
+        };
+
+        // Dry-run recognizes P2TR as Signable
+        let insp = inspect_inputs(&tx_json, &[key], Network::Bitcoin);
+        assert!(matches!(
+            insp[0].status,
+            InputMatchStatus::Signable {
+                input_type: InputType::P2tr,
+                key_index: 0,
+                ..
+            }
+        ));
+        assert_eq!(insp[0].sighash, 0x00);
+        assert_eq!(insp[1].sighash, 0x01);
+
+        let est = estimate_tx(&tx_json).unwrap();
+        assert!(!est.has_unknown_input_weight);
+
+        let key = LoadedKey::from_secret(sk_bytes, Network::Bitcoin).unwrap();
+        let mut tx = tx_json.to_transaction().unwrap();
+        let outcome = sign_all(&tx_json, &mut tx, &[key, key2], EcdsaSighashType::All).unwrap();
+        assert_eq!(outcome.signed.len(), 3);
+        assert_eq!(outcome.signed[0].input_type, InputType::P2tr);
+        assert_eq!(outcome.signed[0].sighash_type, 0x00);
+        assert_eq!(outcome.signed[1].input_type, InputType::P2tr);
+        assert_eq!(outcome.signed[1].sighash_type, 0x01);
+        assert_eq!(outcome.signed[2].input_type, InputType::P2wpkh);
+        assert_eq!(outcome.signed[2].sighash_type, 0x01);
+
+        // Input #0 witness: single 64-byte Schnorr sig (SIGHASH_DEFAULT)
+        assert_eq!(tx.input[0].witness.len(), 1);
+        let w0 = tx.input[0].witness.nth(0).unwrap();
+        assert_eq!(w0.len(), 64);
+
+        // Input #1 witness: single 65-byte Schnorr sig ending with 0x01 (SIGHASH_ALL)
+        assert_eq!(tx.input[1].witness.len(), 1);
+        let w1 = tx.input[1].witness.nth(0).unwrap();
+        assert_eq!(w1.len(), 65);
+        assert_eq!(w1[64], 0x01);
+
+        // Verify both Schnorr signatures with secp256k1 verification_only!
+        let verify_secp = secp256k1::Secp256k1::verification_only();
+        let key_v = LoadedKey::from_secret(sk_bytes, Network::Bitcoin).unwrap();
+        let tweaked_xonly = key_v.p2tr_tweaked_pubkey().to_x_only_public_key();
+
+        let prevouts = [
+            bitcoin::TxOut { value: Amount::from_sat(50_000), script_pubkey: p2tr_spk.clone() },
+            bitcoin::TxOut { value: Amount::from_sat(30_000), script_pubkey: p2tr_spk.clone() },
+            bitcoin::TxOut { value: Amount::from_sat(20_000), script_pubkey: p2wpkh_spk.clone() },
+        ];
+        let mut cache = SighashCache::new(&tx);
+
+        let sh0 = cache
+            .taproot_key_spend_signature_hash(
+                0,
+                &bitcoin::sighash::Prevouts::All(&prevouts),
+                bitcoin::sighash::TapSighashType::Default,
+            )
+            .unwrap();
+        let sig0 = secp256k1::schnorr::Signature::from_slice(w0).unwrap();
+        verify_secp
+            .verify_schnorr(&sig0, &Message::from_digest(sh0.to_byte_array()), &tweaked_xonly)
+            .unwrap();
+
+        let sh1 = cache
+            .taproot_key_spend_signature_hash(
+                1,
+                &bitcoin::sighash::Prevouts::All(&prevouts),
+                bitcoin::sighash::TapSighashType::All,
+            )
+            .unwrap();
+        let sig1 = secp256k1::schnorr::Signature::from_slice(&w1[..64]).unwrap();
+        verify_secp
+            .verify_schnorr(&sig1, &Message::from_digest(sh1.to_byte_array()), &tweaked_xonly)
+            .unwrap();
+
+        // Also test P2TR with ANYONECANPAY alongside a passthrough input (no prevScriptPubKey)
+        let tx_acp = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![
+                TxInJson {
+                    outpoint_tx_id:
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(p2tr_spk.as_bytes())),
+                    prev_amount: Some(50_000),
+                    sighash: Some(0x81),
+                },
+                TxInJson {
+                    outpoint_tx_id:
+                        "0000000000000000000000000000000000000000000000000000000000000003"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec!["deadbeef".to_string()],
+                    prev_script_pub_key: None,
+                    prev_amount: None,
+                    sighash: None,
+                },
+            ],
+            out: vec![TxOutJson {
+                amount: 49_000,
+                script_pub_key: encode_hex(p2tr_spk.as_bytes()),
+            }],
+        };
+        let mut tx2 = tx_acp.to_transaction().unwrap();
+        let out2 = sign_all(&tx_acp, &mut tx2, &[key_v], EcdsaSighashType::All).unwrap();
+        assert_eq!(out2.signed.len(), 1);
+        assert_eq!(out2.kept, vec![1]);
+        assert_eq!(tx2.input[0].witness.nth(0).unwrap().len(), 65);
+        assert_eq!(tx2.input[0].witness.nth(0).unwrap()[64], 0x81);
+
+        // Cross-check our signing-only TapTweak against rust-bitcoin's Address::p2tr
+        // across both even-Y and odd-Y internal public keys (and even/odd tweaked keys).
+        let mut saw_even = false;
+        let mut saw_odd = false;
+        for b in 1u8..=16u8 {
+            let mut s = [0u8; 32];
+            s[31] = b;
+            let k = LoadedKey::from_secret(s, Network::Bitcoin).unwrap();
+            let (internal_xonly, parity) = k.public.inner.x_only_public_key();
+            if parity == secp256k1::Parity::Even {
+                saw_even = true;
+            } else {
+                saw_odd = true;
+            }
+            let expected = bitcoin::Address::p2tr(&verify_secp, internal_xonly, None, Network::Bitcoin)
+                .to_string();
+            assert_eq!(k.p2tr_address().unwrap().to_string(), expected);
+
+            // Also verify Schnorr signature produced by signing-only tweak for both even & odd keys
+            let spk_k = k.p2tr_script();
+            let single_json = TxJson {
+                version: 2,
+                lock_time: 0,
+                input: vec![TxInJson {
+                    outpoint_tx_id:
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(spk_k.as_bytes())),
+                    prev_amount: Some(10_000),
+                    sighash: None,
+                }],
+                out: vec![TxOutJson {
+                    amount: 9_000,
+                    script_pub_key: encode_hex(spk_k.as_bytes()),
+                }],
+            };
+            let mut single_tx = single_json.to_transaction().unwrap();
+            let tweaked_x = k.p2tr_tweaked_pubkey().to_x_only_public_key();
+            sign_all(&single_json, &mut single_tx, &[k], EcdsaSighashType::All).unwrap();
+            let sig_bytes = single_tx.input[0].witness.nth(0).unwrap();
+            assert_eq!(sig_bytes.len(), 64);
+            let mut c = SighashCache::new(&single_tx);
+            let prev = [bitcoin::TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: spk_k,
+            }];
+            let sh = c
+                .taproot_key_spend_signature_hash(
+                    0,
+                    &bitcoin::sighash::Prevouts::All(&prev),
+                    bitcoin::sighash::TapSighashType::Default,
+                )
+                .unwrap();
+            let sn = secp256k1::schnorr::Signature::from_slice(sig_bytes).unwrap();
+            verify_secp
+                .verify_schnorr(&sn, &Message::from_digest(sh.to_byte_array()), &tweaked_x)
+                .unwrap();
+        }
+        assert!(saw_even && saw_odd);
+    }
+
+    #[test]
+    fn p2tr_all_sighash_types_and_boundaries() {
+        let verify_secp = secp256k1::Secp256k1::verification_only();
+        let mut sk_bytes = [0u8; 32];
+        sk_bytes[31] = 7; // arbitrary key
+        let key = LoadedKey::from_secret(sk_bytes, Network::Bitcoin).unwrap();
+        let spk = key.p2tr_script();
+        let tweaked_xonly = key.p2tr_tweaked_pubkey().to_x_only_public_key();
+
+        let spk2 = LoadedKey::from_secret([0x09; 32], Network::Bitcoin)
+            .unwrap()
+            .p2wpkh_script();
+
+        // 1. Verify all 7 Taproot sighash types with real Schnorr verification
+        let cases: &[(Option<u32>, bitcoin::sighash::TapSighashType, usize, bool)] = &[
+            (None, bitcoin::sighash::TapSighashType::Default, 64, false),
+            (Some(0x00), bitcoin::sighash::TapSighashType::Default, 64, false),
+            (Some(0x01), bitcoin::sighash::TapSighashType::All, 65, false),
+            (Some(0x02), bitcoin::sighash::TapSighashType::None, 65, false),
+            (Some(0x03), bitcoin::sighash::TapSighashType::Single, 65, false),
+            (Some(0x81), bitcoin::sighash::TapSighashType::AllPlusAnyoneCanPay, 65, true),
+            (Some(0x82), bitcoin::sighash::TapSighashType::NonePlusAnyoneCanPay, 65, true),
+            (Some(0x83), bitcoin::sighash::TapSighashType::SinglePlusAnyoneCanPay, 65, true),
+        ];
+
+        for &(json_sh, tap_sh, expected_len, is_acp) in cases {
+            let tx_json = TxJson {
+                version: 2,
+                lock_time: 0,
+                input: vec![
+                    TxInJson {
+                        outpoint_tx_id:
+                            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                .to_string(),
+                        outpoint_index: 0,
+                        sequence: 0xffff_fffd,
+                        script_sig: String::new(),
+                        witness: vec![],
+                        prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
+                        prev_amount: Some(50_000),
+                        sighash: json_sh,
+                    },
+                    TxInJson {
+                        outpoint_tx_id:
+                            "0000000000000000000000000000000000000000000000000000000000000005"
+                                .to_string(),
+                        outpoint_index: 1,
+                        sequence: 0xffff_fffd,
+                        script_sig: String::new(),
+                        witness: vec![],
+                        prev_script_pub_key: Some(encode_hex(spk2.as_bytes())),
+                        prev_amount: Some(25_000),
+                        sighash: None,
+                    },
+                ],
+                out: vec![
+                    TxOutJson {
+                        amount: 40_000,
+                        script_pub_key: encode_hex(spk.as_bytes()),
+                    },
+                    TxOutJson {
+                        amount: 34_000,
+                        script_pub_key: encode_hex(spk2.as_bytes()),
+                    },
+                ],
+            };
+
+            let k = LoadedKey::from_secret(sk_bytes, Network::Bitcoin).unwrap();
+            let mut tx = tx_json.to_transaction().unwrap();
+            let outcome = sign_all(&tx_json, &mut tx, &[k], EcdsaSighashType::All).unwrap();
+            assert_eq!(outcome.signed.len(), 1);
+            assert_eq!(outcome.unrecognized, vec![1]);
+
+            let w0 = tx.input[0].witness.nth(0).unwrap();
+            assert_eq!(w0.len(), expected_len);
+            if expected_len == 65 {
+                assert_eq!(w0[64], json_sh.unwrap() as u8);
+            }
+
+            let prevouts = [
+                bitcoin::TxOut { value: Amount::from_sat(50_000), script_pubkey: spk.clone() },
+                bitcoin::TxOut { value: Amount::from_sat(25_000), script_pubkey: spk2.clone() },
+            ];
+            let mut cache = SighashCache::new(&tx);
+            let sighash = if is_acp {
+                cache
+                    .taproot_key_spend_signature_hash(
+                        0,
+                        &bitcoin::sighash::Prevouts::One(0, prevouts[0].clone()),
+                        tap_sh,
+                    )
+                    .unwrap()
+            } else {
+                cache
+                    .taproot_key_spend_signature_hash(
+                        0,
+                        &bitcoin::sighash::Prevouts::All(&prevouts),
+                        tap_sh,
+                    )
+                    .unwrap()
+            };
+            let sig = secp256k1::schnorr::Signature::from_slice(&w0[..64]).unwrap();
+            verify_secp
+                .verify_schnorr(&sig, &Message::from_digest(sighash.to_byte_array()), &tweaked_xonly)
+                .unwrap();
+
+            // Semantic property checks:
+            // - NONE allows mutating outputs without invalidating the signature
+            // - ALL invalidates the signature if an output is mutated
+            if tap_sh == bitcoin::sighash::TapSighashType::None
+                || tap_sh == bitcoin::sighash::TapSighashType::All
+            {
+                let mut mutated = tx.clone();
+                mutated.output[0].value = Amount::from_sat(12_345);
+                let mut mc = SighashCache::new(&mutated);
+                let msh = mc
+                    .taproot_key_spend_signature_hash(
+                        0,
+                        &bitcoin::sighash::Prevouts::All(&prevouts),
+                        tap_sh,
+                    )
+                    .unwrap();
+                let res = verify_secp.verify_schnorr(
+                    &sig,
+                    &Message::from_digest(msh.to_byte_array()),
+                    &tweaked_xonly,
+                );
+                if tap_sh == bitcoin::sighash::TapSighashType::None {
+                    assert!(res.is_ok(), "SIGHASH_NONE should remain valid when outputs change");
+                } else {
+                    assert!(res.is_err(), "SIGHASH_ALL must fail when outputs change");
+                }
+            }
+
+            // - ALL|ACP allows appending another input without invalidating input #0's signature
+            if tap_sh == bitcoin::sighash::TapSighashType::AllPlusAnyoneCanPay {
+                let mut mutated = tx.clone();
+                mutated.input.push(mutated.input[1].clone());
+                let mut mc = SighashCache::new(&mutated);
+                let msh = mc
+                    .taproot_key_spend_signature_hash(
+                        0,
+                        &bitcoin::sighash::Prevouts::One(0, prevouts[0].clone()),
+                        tap_sh,
+                    )
+                    .unwrap();
+                verify_secp
+                    .verify_schnorr(
+                        &sig,
+                        &Message::from_digest(msh.to_byte_array()),
+                        &tweaked_xonly,
+                    )
+                    .unwrap();
+            }
+        }
+
+        // 2. SIGHASH_SINGLE with input_index >= outputs.len() MUST fail under BIP341
+        let single_oob = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![
+                TxInJson {
+                    outpoint_tx_id:
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(spk2.as_bytes())),
+                    prev_amount: Some(10_000),
+                    sighash: None,
+                },
+                TxInJson {
+                    outpoint_tx_id:
+                        "0000000000000000000000000000000000000000000000000000000000000006"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
+                    prev_amount: Some(50_000),
+                    sighash: Some(0x03), // SINGLE at index 1, but only 1 output!
+                },
+            ],
+            out: vec![TxOutJson {
+                amount: 49_000,
+                script_pub_key: encode_hex(spk.as_bytes()),
+            }],
+        };
+        let mut tx_oob = single_oob.to_transaction().unwrap();
+        let k_oob = LoadedKey::from_secret(sk_bytes, Network::Bitcoin).unwrap();
+        assert!(sign_all(&single_oob, &mut tx_oob, &[k_oob], EcdsaSighashType::All).is_err());
+
+        // 3. Non-ACP P2TR alongside a passthrough input (no prevScriptPubKey) MUST fail
+        let p2tr_plus_passthrough = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![
+                TxInJson {
+                    outpoint_tx_id:
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec![],
+                    prev_script_pub_key: Some(encode_hex(spk.as_bytes())),
+                    prev_amount: Some(50_000),
+                    sighash: None, // DEFAULT (non-ACP)
+                },
+                TxInJson {
+                    outpoint_tx_id:
+                        "0000000000000000000000000000000000000000000000000000000000000007"
+                            .to_string(),
+                    outpoint_index: 0,
+                    sequence: 0xffff_fffd,
+                    script_sig: String::new(),
+                    witness: vec!["deadbeef".to_string()],
+                    prev_script_pub_key: None,
+                    prev_amount: Some(10_000),
+                    sighash: None,
+                },
+            ],
+            out: vec![TxOutJson {
+                amount: 59_000,
+                script_pub_key: encode_hex(spk.as_bytes()),
+            }],
+        };
+        let mut tx_pp = p2tr_plus_passthrough.to_transaction().unwrap();
+        let k_pp = LoadedKey::from_secret(sk_bytes, Network::Bitcoin).unwrap();
+        assert!(sign_all(&p2tr_plus_passthrough, &mut tx_pp, &[k_pp], EcdsaSighashType::All).is_err());
+
+        // 4. Non-ACP P2TR alongside another input missing prevAmount MUST fail
+        let mut p2tr_missing_amt = p2tr_plus_passthrough.clone();
+        p2tr_missing_amt.input[1].prev_script_pub_key = Some(encode_hex(spk2.as_bytes()));
+        p2tr_missing_amt.input[1].prev_amount = None;
+        let mut tx_ma = p2tr_missing_amt.to_transaction().unwrap();
+        let k_ma = LoadedKey::from_secret(sk_bytes, Network::Bitcoin).unwrap();
+        assert!(sign_all(&p2tr_missing_amt, &mut tx_ma, &[k_ma], EcdsaSighashType::All).is_err());
+
+        // 5. SIGHASH_DEFAULT (0x00) on P2WPKH MUST fail
+        let p2wpkh_sh0 = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: String::new(),
+                witness: vec![],
+                prev_script_pub_key: Some(encode_hex(spk2.as_bytes())),
+                prev_amount: Some(20_000),
+                sighash: Some(0x00),
+            }],
+            out: vec![TxOutJson {
+                amount: 19_000,
+                script_pub_key: encode_hex(spk2.as_bytes()),
+            }],
+        };
+        assert!(crate::sign::validate_tx_sighashes(&p2wpkh_sh0).is_err());
+        let mut tx_sh0 = p2wpkh_sh0.to_transaction().unwrap();
+        let k_sh0 = LoadedKey::from_secret([0x09; 32], Network::Bitcoin).unwrap();
+        assert!(sign_all(&p2wpkh_sh0, &mut tx_sh0, &[k_sh0], EcdsaSighashType::All).is_err());
+
+        // 6. Uncompressed WIF must NOT derive or match P2TR
+        let uncomp_priv =
+            PrivateKey::new_uncompressed(SecretKey::from_slice(&sk_bytes).unwrap(), Network::Bitcoin);
+        let uncomp_key = LoadedKey::from_wif_network(&uncomp_priv.to_wif(), Network::Bitcoin).unwrap();
+        assert!(uncomp_key.p2tr_address().is_none());
+        assert!(crate::sign::classify(spk.as_script(), &uncomp_key).is_none());
+
+        // 7. Script-path P2TR (merkle_root = Some(...)) must NOT match key-path LoadedKey
+        let (internal_xonly, _) = key.public.inner.x_only_public_key();
+        let fake_merkle = bitcoin::TapNodeHash::from_byte_array([0xab; 32]);
+        let script_path_addr =
+            bitcoin::Address::p2tr(&verify_secp, internal_xonly, Some(fake_merkle), Network::Bitcoin);
+        let script_path_spk = script_path_addr.script_pubkey();
+        assert!(crate::sign::classify(script_path_spk.as_script(), &key).is_none());
+        let sp_tx = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: String::new(),
+                witness: vec![],
+                prev_script_pub_key: Some(encode_hex(script_path_spk.as_bytes())),
+                prev_amount: Some(50_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 49_000,
+                script_pub_key: encode_hex(spk.as_bytes()),
+            }],
+        };
+        let sp_insp = inspect_inputs(&sp_tx, &[key], Network::Bitcoin);
+        assert!(matches!(
+            sp_insp[0].status,
+            InputMatchStatus::MissingKey {
+                input_type: InputType::P2tr,
+                ..
+            }
+        ));
+
+        // 8. Testnet4 P2TR derivation, cross-network rejection, and signing
+        let k_t4 = LoadedKey::from_secret(sk_bytes, Network::Testnet4).unwrap();
+        let addr_t4 = k_t4.p2tr_address().unwrap().to_string();
+        assert!(addr_t4.starts_with("tb1p"));
+        assert!(address_to_script(&addr_t4, Network::Testnet4).is_ok());
+        assert!(address_to_script(&addr_t4, Network::Bitcoin).is_err());
+        let spk_t4 = k_t4.p2tr_script();
+        let t4_json = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: String::new(),
+                witness: vec![],
+                prev_script_pub_key: Some(encode_hex(spk_t4.as_bytes())),
+                prev_amount: Some(50_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 49_500,
+                script_pub_key: encode_hex(spk_t4.as_bytes()),
+            }],
+        };
+        let mut t4_tx = t4_json.to_transaction().unwrap();
+        let out_t4 = sign_all(&t4_json, &mut t4_tx, &[k_t4], EcdsaSighashType::All).unwrap();
+        assert_eq!(out_t4.signed.len(), 1);
+        assert_eq!(out_t4.signed[0].address, addr_t4);
+        assert_eq!(t4_tx.input[0].witness.nth(0).unwrap().len(), 64);
+    }
 }

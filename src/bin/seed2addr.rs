@@ -95,6 +95,7 @@ fn run() -> Result<()> {
     println!("key:     {}", encode_hex(&key_bytes));
     println!("WIF:     {wif}");
     println!("P2WPKH:  {}", key.p2wpkh_address().expect("compressed key"));
+    println!("P2TR:    {}", key.p2tr_address().expect("compressed key"));
     println!("P2PKH:   {}", key.p2pkh_address());
     Ok(())
 }

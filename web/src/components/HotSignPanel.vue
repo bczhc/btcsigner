@@ -2,7 +2,13 @@
 import { computed, ref } from 'vue'
 import type { DryRunReport, NetworkId, TxJson } from '../types'
 import { inspectWifsAndTx, signTxJson } from '../wasmClient'
-import { formatSats, shortHex, SIGHASH_OPTIONS } from '../utils/format'
+import {
+  defaultSighashForKind,
+  formatSats,
+  shortHex,
+  SIGHASH_OPTIONS,
+  SIGHASH_OPTIONS_P2TR,
+} from '../utils/format'
 
 const props = defineProps<{
   txJson: TxJson | null
@@ -12,7 +18,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'signed', hex: string): void
-  (e: 'updateSighash', payload: { index: number; sighash: number }): void
+  (e: 'updateSighash', payload: { index: number; sighash: number | null }): void
   (e: 'notify', msg: string): void
 }>()
 
@@ -58,12 +64,9 @@ function clearKeys() {
   emit('notify', '已清空私钥')
 }
 
-function getInputSighash(idx: number): number {
-  return props.txJson?.in[idx]?.sighash ?? 0x01
-}
-
-function setInputSighash(idx: number, code: number) {
-  emit('updateSighash', { index: idx, sighash: code })
+function setInputSighash(idx: number, code: number, inputType: string) {
+  const def = defaultSighashForKind(inputType)
+  emit('updateSighash', { index: idx, sighash: code === def ? null : code })
 }
 
 function runHotSign() {
@@ -125,6 +128,9 @@ function runHotSign() {
           <div v-if="k.p2wpkh" class="mono" style="font-size: 13px">
             P2WPKH: {{ k.p2wpkh }}
           </div>
+          <div v-if="k.p2tr" class="mono" style="font-size: 13px">
+            P2TR: {{ k.p2tr }}
+          </div>
           <div v-if="k.p2pkh" class="muted mono" style="font-size: 13px">
             P2PKH: {{ k.p2pkh }}
           </div>
@@ -176,14 +182,24 @@ function runHotSign() {
             <select
               class="select input-sm"
               :style="
-                getInputSighash(inp.index) !== 0x01
+                inp.sighash !== defaultSighashForKind(inp.status.inputType)
                   ? 'width: auto; border-color: #f59e0b; background: #fffbeb; color: #b45309; font-weight: 600'
                   : 'width: auto'
               "
-              :value="getInputSighash(inp.index)"
-              @change="setInputSighash(inp.index, Number(($event.target as HTMLSelectElement).value))"
+              :value="inp.sighash"
+              @change="
+                setInputSighash(
+                  inp.index,
+                  Number(($event.target as HTMLSelectElement).value),
+                  inp.status.inputType,
+                )
+              "
             >
-              <option v-for="opt in SIGHASH_OPTIONS" :key="opt.code" :value="opt.code">
+              <option
+                v-for="opt in inp.status.inputType === 'P2TR' ? SIGHASH_OPTIONS_P2TR : SIGHASH_OPTIONS"
+                :key="opt.code"
+                :value="opt.code"
+              >
                 {{ opt.label }}
               </option>
             </select>

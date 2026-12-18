@@ -106,6 +106,16 @@ pub fn estimate_tx(tx_json: &TxJson) -> Result<TxEstimate> {
                 // Witness: count(1) + len(1) + sig(72) + len(1) + pubkey(33) = 108B.
                 (41u64, 108u64)
             }
+            Some(ScriptKind::P2tr) => {
+                // Key-path spend:
+                // Base: 41B.
+                // Witness: count(1) + len(1) + sig(64B for SIGHASH_DEFAULT, 65B otherwise) = 66B / 67B.
+                let sig_len = match inp.sighash {
+                    None | Some(0x00) => 64u64,
+                    Some(_) => 65u64,
+                };
+                (41u64, 2 + sig_len)
+            }
             Some(ScriptKind::P2pkh) => {
                 // Base: txid(32) + vout(4) + scriptSigLen(1) + scriptSig(107) + sequence(4) = 148B.
                 (148u64, if is_segwit { 1u64 } else { 0u64 })

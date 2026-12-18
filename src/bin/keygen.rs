@@ -59,10 +59,14 @@ fn run() -> Result<()> {
     let key = LoadedKey::from_wif_network(&private.to_wif(), Network::Bitcoin)?;
 
     let p2wpkh = key.p2wpkh_address().expect("compressed key").to_string();
+    let p2tr = key.p2tr_address().expect("compressed key").to_string();
     let p2pkh = key.p2pkh_address().to_string();
 
     println!("P2WPKH: {p2wpkh}");
     println!("{}", qr(&p2wpkh)?);
+    println!();
+    println!("P2TR:   {p2tr}");
+    println!("{}", qr(&p2tr)?);
     println!();
     println!("P2PKH:  {p2pkh}");
     println!("{}", qr(&p2pkh)?);

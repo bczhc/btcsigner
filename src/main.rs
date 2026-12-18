@@ -100,7 +100,7 @@ fn run() -> Result<()> {
     let mut tx = tx_json.to_transaction()?;
 
     let forced_sighash = match args.sighash {
-        Some(code) => Some(sign::parse_sighash(code)?),
+        Some(code) => Some(sign::parse_sighash_code(code)?),
         None => None,
     };
 
@@ -118,15 +118,18 @@ fn run() -> Result<()> {
     }
 
     let outcome = match forced_sighash {
-        Some(sh) => {
-            let overrides = vec![sh; tx_json.input.len()];
-            sign::sign_all_with_sighashes(&tx_json, &mut tx, &keys, &overrides)?
+        Some(code) => {
+            let overrides = vec![code; tx_json.input.len()];
+            sign::sign_all_with_sighash_codes(&tx_json, &mut tx, &keys, &overrides)?
         }
         None => sign::sign_all(&tx_json, &mut tx, &keys, EcdsaSighashType::All)?,
     };
     for r in &outcome.signed {
-        let sh = sign::parse_sighash(r.sighash_type).unwrap_or(EcdsaSighashType::All);
-        if sh == EcdsaSighashType::All {
+        let is_default = matches!(
+            (r.input_type, r.sighash_type),
+            (sign::InputType::P2tr, 0x00) | (sign::InputType::P2wpkh | sign::InputType::P2pkh, 0x01)
+        );
+        if is_default {
             println!(
                 "signed input #{} with key #{} ({})",
                 r.index,
@@ -139,7 +142,7 @@ fn run() -> Result<()> {
                 r.index,
                 r.key_index,
                 r.input_type.name(),
-                sign::sighash_short_name(sh),
+                sign::sighash_code_short_name(r.sighash_type),
                 r.sighash_type
             );
         }
@@ -186,7 +189,7 @@ fn parse_network(s: &str) -> Result<Network> {
 
 fn print_help() {
     println!(
-        "btcsigner — minimal offline Bitcoin signer (P2WPKH / P2PKH)
+        "btcsigner — minimal offline Bitcoin signer (P2WPKH / P2PKH / P2TR key-path)
 
 Usage:
   btcsigner <tx.json> --key <WIF> [options]
@@ -200,8 +203,9 @@ Options:
   --key-file <path>  Read WIF(s) from a file — one per line. May be repeated.
   --network <net>    Network: mainnet (default) or testnet4.
   --sighash <int>    Override sighash type for all inputs (decimal or 0x hex;
-                     allowed: 0x01, 0x02, 0x03, 0x81, 0x82, 0x83). If omitted,
-                     uses per-input JSON `sighash` (default 1 = SIGHASH_ALL).
+                     allowed: 0x00 [P2TR], 0x01, 0x02, 0x03, 0x81, 0x82, 0x83).
+                     If omitted, uses per-input JSON `sighash` (default 0x00 for
+                     P2TR, 0x01 for P2WPKH/P2PKH).
   --yes              Sign without the interactive confirmation prompt.
   --out <file>       Write signed tx hex to <file> (default: stdout).
   -h, --help         Show this help.
@@ -210,10 +214,10 @@ Input JSON:
   Same shape as bitcoin-tx-builder's transaction JSON, plus optional per-input
   fields:
     prevScriptPubKey (hex)  — present => sign this input
-    prevAmount       (sats) — prevout amount (required for P2WPKH; also for fee)
-    sighash          (int)  — optional ECDSA sighash flag (default 1 = ALL)
+    prevAmount       (sats) — prevout amount (required for P2WPKH & P2TR; also for fee)
+    sighash          (int)  — optional sighash flag (default 0x00 P2TR / 0x01 ECDSA)
   Each signable input is matched against the provided keys (in order); the
-  first key whose P2WPKH/P2PKH script matches signs it. Inputs without
+  first key whose P2WPKH/P2TR/P2PKH script matches signs it. Inputs without
   prevScriptPubKey are treated as already-satisfied and kept.
 "
     );

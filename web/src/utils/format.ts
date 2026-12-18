@@ -14,8 +14,31 @@ export const SIGHASH_OPTIONS = [
   { code: 0x83, short: 'SINGLE|ACP', label: 'SINGLE|ANYONECANPAY (0x83)' },
 ] as const
 
+export const SIGHASH_OPTIONS_P2TR = [
+  { code: 0x00, short: 'DEFAULT', label: 'DEFAULT (0x00)' },
+  ...SIGHASH_OPTIONS,
+] as const
+
+export function defaultSighashForKind(kind?: string | null): number {
+  return kind === 'P2TR' ? 0x00 : 0x01
+}
+
+export function effectiveSighash(
+  sighash: number | null | undefined,
+  kind?: string | null,
+): number {
+  const def = defaultSighashForKind(kind)
+  if (sighash === null || sighash === undefined) return def
+  if (sighash === 0x00 && kind !== 'P2TR') return 0x01
+  return sighash
+}
+
+export function isNonAllSighash(code: number): boolean {
+  return code !== 0x00 && code !== 0x01
+}
+
 export function sighashShortName(code: number): string {
-  const found = SIGHASH_OPTIONS.find((o) => o.code === code)
+  const found = SIGHASH_OPTIONS_P2TR.find((o) => o.code === code)
   return found ? found.short : `0x${code.toString(16).padStart(2, '0')}`
 }
 

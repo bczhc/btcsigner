@@ -24,9 +24,12 @@ import {
 } from './mempoolApi'
 import {
   copyToClipboard,
+  defaultSighashForKind,
   downloadTextFile,
+  effectiveSighash,
   evalSatExpression,
   formatSats,
+  isNonAllSighash,
   newId,
   parseU32,
   parseUInt,
@@ -233,15 +236,17 @@ const built = computed<BuiltState>(() => {
 
     if (inp.mode === 'sign') {
       const spkHex = inp.prevScriptPubKey.replace(/\s+/g, '').toLowerCase()
+      let spkKind: string | null = null
       if (!spkHex) {
         blockingErrors.push(`Input #${i}: 待签名模式必须提供 prevScriptPubKey`)
       } else {
         try {
           const info = inspectScriptHex(spkHex, network.value)
-          if (info.kind === 'P2WPKH' && prevAmt === undefined) {
-            blockingErrors.push(`Input #${i}: P2WPKH 签名必须填写 prevAmount`)
+          spkKind = info.kind
+          if ((info.kind === 'P2WPKH' || info.kind === 'P2TR') && prevAmt === undefined) {
+            blockingErrors.push(`Input #${i}: ${info.kindName} 签名必须填写 prevAmount`)
           }
-          if (info.kind !== 'P2WPKH' && info.kind !== 'P2PKH') {
+          if (info.kind !== 'P2WPKH' && info.kind !== 'P2PKH' && info.kind !== 'P2TR') {
             warnings.push(
               `Input #${i}: 脚本类型为 ${info.kindName}，不支持自动签名（如需透传请切换为「已满足 / 透传」）`,
             )
@@ -251,9 +256,11 @@ const built = computed<BuiltState>(() => {
         }
       }
 
-      if (inp.sighash !== 0x01) {
+      const defSh = defaultSighashForKind(spkKind)
+      const effSh = effectiveSighash(inp.sighash, spkKind)
+      if (isNonAllSighash(effSh)) {
         warnings.push(
-          `Input #${i}: 使用非 SIGHASH_ALL（${sighashShortName(inp.sighash)} / 0x${inp.sighash.toString(16).padStart(2, '0')}）`,
+          `Input #${i}: 使用非 SIGHASH_ALL（${sighashShortName(effSh)} / 0x${effSh.toString(16).padStart(2, '0')}）`,
         )
       }
 
@@ -265,7 +272,7 @@ const built = computed<BuiltState>(() => {
         witness: [],
         prevScriptPubKey: spkHex || undefined,
         prevAmount: prevAmt ?? undefined,
-        sighash: inp.sighash !== 0x01 ? inp.sighash : undefined,
+        sighash: effSh !== defSh ? effSh : undefined,
       })
     } else {
       const scriptSig = inp.scriptSig.replace(/\s+/g, '').toLowerCase()
@@ -288,6 +295,31 @@ const built = computed<BuiltState>(() => {
         witness,
         prevAmount: prevAmt ?? undefined,
       })
+    }
+  }
+
+  // BIP341: non-ANYONECANPAY P2TR signing commits to prevScriptPubKey + prevAmount of ALL inputs
+  for (let i = 0; i < txIns.length; i++) {
+    const ti = txIns[i]
+    if (!ti.prevScriptPubKey) continue
+    try {
+      const info = inspectScriptHex(ti.prevScriptPubKey, network.value)
+      if (info.kind === 'P2TR') {
+        const sh = ti.sighash ?? 0x00
+        const isAcp = sh === 0x81 || sh === 0x82 || sh === 0x83
+        if (!isAcp) {
+          for (let j = 0; j < txIns.length; j++) {
+            if (!txIns[j].prevScriptPubKey || txIns[j].prevAmount === undefined) {
+              blockingErrors.push(
+                `Input #${i} (P2TR): 非 ANYONECANPAY 签名要求所有输入提供 prevScriptPubKey 和 prevAmount（Input #${j} 缺失；混用透传输入请将 P2TR 设为 ALL|ACP）`,
+              )
+              break
+            }
+          }
+        }
+      }
+    } catch {
+      // invalid script already reported above
     }
   }
 
@@ -516,7 +548,7 @@ function convertImportedInputs(txJson: TxJson): UiInput[] {
     sequence: String(i.sequence),
     prevScriptPubKey: i.prevScriptPubKey ?? '',
     prevAmount: i.prevAmount !== undefined ? String(i.prevAmount) : '',
-    sighash: i.sighash ?? 0x01,
+    sighash: i.sighash ?? null,
     scriptSig: i.scriptSig,
     witness: [...i.witness],
     showAdvanced: false,
@@ -591,7 +623,7 @@ function onImportSignedHexForVerify(hex: string) {
   notify('已载入至「回填核对与广播」')
 }
 
-function onUpdateInputSighash(payload: { index: number; sighash: number }) {
+function onUpdateInputSighash(payload: { index: number; sighash: number | null }) {
   inputs.value = inputs.value.map((inp, idx) =>
     idx === payload.index ? { ...inp, sighash: payload.sighash } : inp,
   )

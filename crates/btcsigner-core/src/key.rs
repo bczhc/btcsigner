@@ -7,7 +7,9 @@ use alloc::vec::Vec;
 
 use bitcoin::{
     hashes::Hash,
-    secp256k1::{Secp256k1, SecretKey},
+    key::{Keypair, TweakedPublicKey},
+    secp256k1::{Parity, Secp256k1, SecretKey},
+    taproot::TapTweakHash,
     Address, CompressedPublicKey, Network, NetworkKind, PrivateKey, PubkeyHash, PublicKey,
     ScriptBuf, WPubkeyHash,
 };
@@ -91,11 +93,42 @@ impl LoadedKey {
         ScriptBuf::new_p2pkh(&pkh)
     }
 
+    /// Derive the key-path-only (merkle root = `None`, BIP341/BIP86) tweaked Taproot `Keypair`
+    /// using `Secp256k1::signing_only()` so we never link libsecp256k1's ~1 MB verification table
+    /// into Pico flash or Web WASM.
+    pub fn p2tr_tweaked_keypair(&self) -> Keypair {
+        p2tr_tweaked_keypair_from_secret(&self.secret())
+    }
+
+    /// Key-path-only (merkle root = `None`, BIP341/BIP86) tweaked Taproot output public key.
+    pub fn p2tr_tweaked_pubkey(&self) -> TweakedPublicKey {
+        let (xonly, _parity) = self.p2tr_tweaked_keypair().x_only_public_key();
+        TweakedPublicKey::dangerous_assume_tweaked(xonly)
+    }
+
+    /// Key-path-only (merkle root = `None`) P2TR `scriptPubKey` (`OP_1 <32B tweaked x-only pubkey>`).
+    pub fn p2tr_script(&self) -> ScriptBuf {
+        ScriptBuf::new_p2tr_tweaked(self.p2tr_tweaked_pubkey())
+    }
+
     /// `None` when the key is uncompressed (P2WPKH requires a compressed key).
     pub fn p2wpkh_address(&self) -> Option<Address> {
         if self.compressed {
             Some(Address::p2wpkh(
                 &CompressedPublicKey(self.public.inner),
+                self.network,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Key-path-only (merkle root = `None`) P2TR Bech32m address (`bc1p...` / `tb1p...`).
+    /// `None` when the key is uncompressed.
+    pub fn p2tr_address(&self) -> Option<Address> {
+        if self.compressed {
+            Some(Address::p2tr_tweaked(
+                self.p2tr_tweaked_pubkey(),
                 self.network,
             ))
         } else {
@@ -120,4 +153,24 @@ fn kind_name(kind: NetworkKind) -> &'static str {
         NetworkKind::Main => "mainnet",
         NetworkKind::Test => "testnet",
     }
+}
+
+/// Compute the BIP341/BIP86 key-path-only (`merkle_root = None`) tweaked Taproot keypair
+/// using only `Secp256k1::signing_only()`:
+/// 1. Derive internal x-only pubkey `P` and its Y-parity.
+/// 2. If `P` has odd Y, negate the secret scalar so `d*G` has even Y.
+/// 3. Compute `t = tagged_hash("TapTweak", P)` and add `t` to `d` modulo `n`.
+pub(crate) fn p2tr_tweaked_keypair_from_secret(secret: &SecretKey) -> Keypair {
+    let secp = Secp256k1::signing_only();
+    let kp = Keypair::from_secret_key(&secp, secret);
+    let (internal_xonly, parity) = kp.x_only_public_key();
+    let sk = match parity {
+        Parity::Even => kp.secret_key(),
+        Parity::Odd => kp.secret_key().negate(),
+    };
+    let tweak = TapTweakHash::from_key_and_tweak(internal_xonly, None).to_scalar();
+    let tweaked_sk = sk
+        .add_tweak(&tweak)
+        .expect("TapTweak scalar addition cannot fail for valid secret");
+    Keypair::from_secret_key(&secp, &tweaked_sk)
 }

@@ -104,6 +104,13 @@ fn print_key(i: usize, key: &LoadedKey) {
         }
         None => println!("    P2WPKH:  (unavailable — key is uncompressed)"),
     }
+    match key.p2tr_address() {
+        Some(addr) => {
+            println!("    P2TR:    {addr}");
+            println!("    P2TR spk:   {}", encode_hex(key.p2tr_script().as_bytes()));
+        }
+        None => println!("    P2TR:    (unavailable — key is uncompressed)"),
+    }
     println!("    P2PKH:   {}", key.p2pkh_address());
     println!("    P2PKH spk:  {}", encode_hex(key.p2pkh_script().as_bytes()));
 }

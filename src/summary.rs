@@ -6,11 +6,13 @@
 
 use std::fmt::Write;
 
-use bitcoin::{Address, EcdsaSighashType, Network, ScriptBuf, Transaction};
+use bitcoin::{Address, Network, ScriptBuf, Transaction};
 
 use crate::key::LoadedKey;
 use crate::model::TxJson;
-use crate::sign::{self, sighash_short_name, InputType};
+use crate::sign::{
+    self, is_non_all_sighash, sighash_code_short_name, InputType,
+};
 
 pub struct Summary {
     pub network: Network,
@@ -25,6 +27,7 @@ pub struct Summary {
 pub struct KeyInfo {
     pub index: usize,
     pub p2wpkh: Option<String>,
+    pub p2tr: Option<String>,
     pub p2pkh: String,
 }
 
@@ -35,7 +38,7 @@ pub struct InputLine {
     pub address: Option<String>,
     pub amount: Option<u64>,
     pub key_index: Option<usize>,
-    pub sighash: Option<EcdsaSighashType>,
+    pub sighash: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +65,7 @@ pub fn build(
     tx_json: &TxJson,
     tx: &Transaction,
     keys: &[LoadedKey],
-    forced_sighash: Option<EcdsaSighashType>,
+    forced_sighash: Option<u32>,
 ) -> Summary {
     let network = keys.first().map(|k| k.network).unwrap_or(Network::Bitcoin);
 
@@ -74,14 +77,14 @@ pub fn build(
             let (status, address, key_index, sighash) = match &x.prev_script_pub_key {
                 Some(hex) => {
                     let sh = forced_sighash.unwrap_or_else(|| {
-                        sign::resolve_input_sighash(x, EcdsaSighashType::All)
-                            .unwrap_or(EcdsaSighashType::All)
+                        sign::resolve_input_sighash_code(x, None).unwrap_or(0x01)
                     });
                     let spk = ScriptBuf::from_bytes(crate::parse_hex(hex).unwrap_or_default());
                     match sign::classify_any(&spk, keys) {
                         Some((ki, t)) => {
                             let addr = match t {
                                 InputType::P2wpkh => keys[ki].p2wpkh_address().map(|a| a.to_string()),
+                                InputType::P2tr => keys[ki].p2tr_address().map(|a| a.to_string()),
                                 InputType::P2pkh => Some(keys[ki].p2pkh_address().to_string()),
                             };
                             (Status::Sign(t), addr, Some(ki), Some(sh))
@@ -142,6 +145,7 @@ pub fn build(
         .map(|(i, k)| KeyInfo {
             index: i,
             p2wpkh: k.p2wpkh_address().map(|a| a.to_string()),
+            p2tr: k.p2tr_address().map(|a| a.to_string()),
             p2pkh: k.p2pkh_address().to_string(),
         })
         .collect();
@@ -163,11 +167,18 @@ impl Summary {
         let _ = writeln!(s, "Network: {}", network_name(self.network));
         let _ = writeln!(s, "Signing keys ({}):", self.keys.len());
         for k in &self.keys {
-            match &k.p2wpkh {
-                Some(w) => {
+            match (&k.p2wpkh, &k.p2tr) {
+                (Some(w), Some(tr)) => {
+                    let _ = writeln!(
+                        s,
+                        "  #{:<2} {} (P2WPKH) / {} (P2TR) / {} (P2PKH)",
+                        k.index, w, tr, k.p2pkh
+                    );
+                }
+                (Some(w), None) => {
                     let _ = writeln!(s, "  #{:<2} {} (P2WPKH) / {} (P2PKH)", k.index, w, k.p2pkh);
                 }
-                None => {
+                _ => {
                     let _ = writeln!(s, "  #{:<2} {} (P2PKH)", k.index, k.p2pkh);
                 }
             }
@@ -178,9 +189,16 @@ impl Summary {
         let _ = writeln!(s, "Inputs ({}):", self.inputs.len());
         for i in &self.inputs {
             let sh_note = match i.sighash {
-                Some(sh) if sh != EcdsaSighashType::All => {
+                Some(code) if is_non_all_sighash(code) => {
                     has_non_all_sighash = true;
-                    format!(" !! SIGHASH={} (0x{:02x})", sighash_short_name(sh), sh.to_u32())
+                    format!(
+                        " !! SIGHASH={} (0x{:02x})",
+                        sighash_code_short_name(code),
+                        code
+                    )
+                }
+                Some(0x01) if matches!(i.status, Status::Sign(InputType::P2tr)) => {
+                    " [SIGHASH=ALL (0x01)]".to_string()
                 }
                 _ => String::new(),
             };
