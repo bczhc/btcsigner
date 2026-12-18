@@ -4,12 +4,15 @@ import type { EsploraUtxo, NetworkId, ScriptInspectResult, UiInput } from '../ty
 import { addressToScript, extractPrevoutFromTxHex, inspectScriptHex } from '../wasmClient'
 import { fetchAddressUtxos, fetchTxHex } from '../mempoolApi'
 import {
+  describeSequence,
   evalSatExpression,
   formatBtc,
+  formatHexU32,
   formatSats,
   isArithmeticExpr,
   newId,
   parseOutpointLines,
+  parseU32,
   parseUInt,
   shortHex,
 } from '../utils/format'
@@ -64,12 +67,19 @@ function defaultSequence(): string {
   return props.rbfEnabled ? String(0xfffffffd) : String(0xffffffff)
 }
 
+const SEQUENCE_PRESETS = [
+  { label: 'MAX (0xffffffff)', value: 0xffffffff },
+  { label: 'LockTime 无 RBF (0xfffffffe)', value: 0xfffffffe },
+  { label: 'RBF (0xfffffffd)', value: 0xfffffffd },
+  { label: 'ZERO (0x00000000)', value: 0x00000000 },
+] as const
+
 function toggleGlobalRbf() {
   const next = !props.rbfEnabled
   emit('update:rbfEnabled', next)
   const seq = next ? String(0xfffffffd) : String(0xffffffff)
   const updated = props.inputs.map((inp) => {
-    const cur = parseUInt(inp.sequence)
+    const cur = parseU32(inp.sequence)
     if (cur === 0xfffffffd || cur === 0xffffffff) {
       return { ...inp, sequence: seq }
     }
@@ -535,22 +545,27 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
         <!-- Per-input advanced sequence -->
         <div v-if="inp.showAdvanced" class="field">
           <label class="field-label">
-            <span>Sequence (u32)</span>
-            <span class="row" style="gap: 4px">
-              <button class="btn btn-sm" @click="updateField(inp.id, 'sequence', String(0xfffffffd))">
-                RBF (0xfffffffd)
-              </button>
-              <button class="btn btn-sm" @click="updateField(inp.id, 'sequence', String(0xffffffff))">
-                Final (0xffffffff)
-              </button>
+            <span>Sequence (u32 / 0x hex)</span>
+            <span v-if="parseU32(inp.sequence) !== null" class="muted mono" style="font-size: 12.5px">
+              {{ formatHexU32(parseU32(inp.sequence)!) }} · {{ describeSequence(parseU32(inp.sequence)!) }}
             </span>
           </label>
           <input
             class="input input-sm mono"
-            inputmode="numeric"
             :value="inp.sequence"
             @input="updateField(inp.id, 'sequence', ($event.target as HTMLInputElement).value)"
           />
+          <div class="row" style="gap: 6px; margin-top: 2px">
+            <button
+              v-for="preset in SEQUENCE_PRESETS"
+              :key="preset.value"
+              class="btn btn-sm"
+              :class="parseU32(inp.sequence) === preset.value ? 'btn-primary' : ''"
+              @click="updateField(inp.id, 'sequence', String(preset.value))"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
         </div>
       </div>
 

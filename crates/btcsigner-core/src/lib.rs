@@ -125,6 +125,39 @@ mod tests {
     }
 
     #[test]
+    fn script_to_p2sh_and_p2wsh_roundtrip() {
+        // OP_TRUE (0x51)
+        let redeem = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+
+        let (p2sh_spk_m, p2sh_addr_m) =
+            crate::script::script_to_p2sh(redeem.as_script(), Network::Bitcoin).unwrap();
+        assert_eq!(
+            p2sh_addr_m,
+            bitcoin::Address::p2sh(redeem.as_script(), Network::Bitcoin)
+                .unwrap()
+                .to_string()
+        );
+        assert!(p2sh_spk_m.is_p2sh());
+        assert_eq!(address_to_script(&p2sh_addr_m, Network::Bitcoin).unwrap().0, p2sh_spk_m);
+
+        let (p2wsh_spk_m, p2wsh_addr_m) =
+            crate::script::script_to_p2wsh(redeem.as_script(), Network::Bitcoin).unwrap();
+        assert_eq!(
+            p2wsh_addr_m,
+            bitcoin::Address::p2wsh(redeem.as_script(), Network::Bitcoin).to_string()
+        );
+        assert!(p2wsh_spk_m.is_p2wsh());
+        assert_eq!(address_to_script(&p2wsh_addr_m, Network::Bitcoin).unwrap().0, p2wsh_spk_m);
+
+        let (_, p2sh_addr_t4) =
+            crate::script::script_to_p2sh(redeem.as_script(), Network::Testnet4).unwrap();
+        assert!(p2sh_addr_t4.starts_with('2'));
+        let (_, p2wsh_addr_t4) =
+            crate::script::script_to_p2wsh(redeem.as_script(), Network::Testnet4).unwrap();
+        assert!(p2wsh_addr_t4.starts_with("tb1q"));
+    }
+
+    #[test]
     fn op_return_roundtrip() {
         let msg = b"hello btcsigner";
         let spk = build_op_return(msg);

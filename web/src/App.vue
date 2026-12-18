@@ -28,6 +28,7 @@ import {
   evalSatExpression,
   formatSats,
   newId,
+  parseU32,
   parseUInt,
 } from './utils/format'
 import InputsSection from './components/InputsSection.vue'
@@ -37,6 +38,7 @@ import HotSignPanel from './components/HotSignPanel.vue'
 import SignedTxVerifyPanel from './components/SignedTxVerifyPanel.vue'
 import ImportModal from './components/ImportModal.vue'
 import ScriptInfoModal from './components/ScriptInfoModal.vue'
+import ScriptAddressModal from './components/ScriptAddressModal.vue'
 
 // Non-secret UI config persisted in localStorage
 const LS_NETWORK = 'btcsigner_network'
@@ -102,6 +104,7 @@ const signedHex = ref('')
 const showPrettyJson = ref(false)
 const showJsonQr = ref(false)
 const showImportModal = ref(false)
+const showScriptAddrModal = ref(false)
 
 // Script inspector modal
 const scriptModal = ref({ open: false, title: '', hex: '' })
@@ -207,7 +210,7 @@ const built = computed<BuiltState>(() => {
     const inp = inputs.value[i]
     const txid = inp.outpointTxId.trim().toLowerCase()
     const vout = parseUInt(inp.outpointIndex)
-    const seq = parseUInt(inp.sequence)
+    const seq = parseU32(inp.sequence)
 
     if (!/^[0-9a-f]{64}$/.test(txid)) {
       blockingErrors.push(`Input #${i}: txid 无效（需 64 位 hex）`)
@@ -579,6 +582,42 @@ function onImportSignedHexForVerify(hex: string) {
   notify('已载入至「回填核对与广播」')
 }
 
+function onUseScriptAddress(payload: {
+  address: string
+  scriptPubKey: string
+  kind: 'P2SH' | 'P2WSH'
+}) {
+  const emptyIdx = outputs.value.findIndex(
+    (o) =>
+      o.mode === 'address' &&
+      !o.address.trim() &&
+      !o.scriptPubKey.trim() &&
+      !o.amount.trim(),
+  )
+  if (emptyIdx >= 0) {
+    outputs.value = outputs.value.map((o, idx) =>
+      idx === emptyIdx
+        ? { ...o, address: payload.address, scriptPubKey: payload.scriptPubKey }
+        : o,
+    )
+  } else {
+    outputs.value = [
+      ...outputs.value,
+      {
+        id: newId(),
+        mode: 'address',
+        address: payload.address,
+        opReturnEncoding: 'utf8',
+        opReturnValue: '',
+        scriptPubKey: payload.scriptPubKey,
+        amount: '',
+        isChange: false,
+      },
+    ]
+  }
+  notify(`已填入 ${payload.kind} 输出地址`)
+}
+
 function resetTx() {
   if (inputs.value.length > 0 || outputs.value.length > 1 || signedHex.value.trim()) {
     if (!window.confirm('确认清空当前交易草稿？')) return
@@ -657,6 +696,7 @@ function resetTx() {
           <span v-else-if="apiStatus === 'error'" class="badge badge-amber" :title="apiStatusText">
             API 离线
           </span>
+          <button class="btn btn-sm" @click="showScriptAddrModal = true">脚本地址</button>
           <button class="btn btn-sm" @click="showImportModal = true">导入</button>
           <button class="btn btn-sm" @click="resetTx">新建</button>
         </div>
@@ -687,6 +727,7 @@ function resetTx() {
           :computed-change-sat="built.computedChangeSat"
           :change-error="built.changeError"
           @inspect="openScriptInspector"
+          @open-script-addr="showScriptAddrModal = true"
         />
       </div>
 
@@ -801,6 +842,15 @@ function resetTx() {
       @close="showImportModal = false"
       @import-json="onImportJson"
       @import-signed-hex-for-verify="onImportSignedHexForVerify"
+    />
+
+    <ScriptAddressModal
+      :open="showScriptAddrModal"
+      :network="network"
+      @close="showScriptAddrModal = false"
+      @use-address="onUseScriptAddress"
+      @inspect="openScriptInspector"
+      @notify="notify"
     />
 
     <ScriptInfoModal

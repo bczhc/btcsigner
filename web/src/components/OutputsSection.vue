@@ -19,6 +19,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:outputs', v: UiOutput[]): void
   (e: 'inspect', payload: { title: string; hex: string }): void
+  (e: 'openScriptAddr'): void
 }>()
 
 function addOutput(mode: OutputMode) {
@@ -194,6 +195,7 @@ function commitAmountExpr(o: UiOutput) {
         <button class="btn btn-sm btn-primary" @click="addOutput('address')">+ 收款地址</button>
         <button class="btn btn-sm" @click="addOutput('op_return')">+ OP_RETURN</button>
         <button class="btn btn-sm" @click="addOutput('script')">+ 原始脚本</button>
+        <button class="btn btn-sm" @click="emit('openScriptAddr')">+ P2SH / P2WSH</button>
       </div>
     </div>
 

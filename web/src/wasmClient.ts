@@ -8,6 +8,7 @@ import init, {
   inspect_script_hex,
   inspect_wifs_and_tx,
   render_qr_svg,
+  script_to_p2sh_p2wsh,
   sign_tx_json,
   validate_tx_json,
 } from './wasm/btcsigner_wasm'
@@ -20,6 +21,7 @@ import type {
   NetworkId,
   OpReturnResult,
   PrevoutResult,
+  ScriptAddressResult,
   ScriptInspectResult,
   TxJson,
 } from './types'
@@ -39,6 +41,10 @@ export function addressToScript(addr: string, network: NetworkId): AddressScript
 
 export function inspectScriptHex(scriptHex: string, network: NetworkId): ScriptInspectResult {
   return JSON.parse(inspect_script_hex(scriptHex, network))
+}
+
+export function scriptToP2shP2wsh(scriptHex: string, network: NetworkId): ScriptAddressResult {
+  return JSON.parse(script_to_p2sh_p2wsh(scriptHex, network))
 }
 
 export function buildOpReturnUtf8(text: string): OpReturnResult {

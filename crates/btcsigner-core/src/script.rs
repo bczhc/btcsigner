@@ -209,6 +209,24 @@ pub fn address_to_script(addr: &str, network: Network) -> Result<(ScriptBuf, Scr
     Ok((spk, kind))
 }
 
+/// Derive the P2SH `scriptPubKey` (`OP_HASH160 <hash160(script)> OP_EQUAL`) and its address
+/// on `network` from a redeem script.
+pub fn script_to_p2sh(redeem_script: &Script, network: Network) -> Result<(ScriptBuf, String)> {
+    let spk = ScriptBuf::new_p2sh(&redeem_script.script_hash());
+    let addr = Address::from_script(spk.as_script(), network)
+        .map_err(|e| Error::owned(format!("failed to encode P2SH address: {e}")))?;
+    Ok((spk, addr.to_string()))
+}
+
+/// Derive the P2WSH `scriptPubKey` (`OP_0 <sha256(script)>`) and its Bech32 address
+/// on `network` from a witness script.
+pub fn script_to_p2wsh(witness_script: &Script, network: Network) -> Result<(ScriptBuf, String)> {
+    let spk = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+    let addr = Address::from_script(spk.as_script(), network)
+        .map_err(|e| Error::owned(format!("failed to encode P2WSH address: {e}")))?;
+    Ok((spk, addr.to_string()))
+}
+
 /// Inspect a `scriptPubKey` for UI / summary display.
 pub fn inspect_script(script: &Script, network: Network) -> ScriptInfo {
     let kind = classify_script(script);

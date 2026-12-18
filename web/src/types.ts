@@ -83,6 +83,17 @@ export interface ScriptInspectResult {
   dustLimit: number
 }
 
+export interface ScriptAddressResult {
+  byteLen: number
+  asm: string
+  p2shAddress: string
+  p2shScriptPubKey: string
+  p2shExceeds520: boolean
+  p2wshAddress: string
+  p2wshScriptPubKey: string
+  p2wshExceeds3600: boolean
+}
+
 export interface OpReturnResult {
   scriptPubKey: string
   dataLen: number

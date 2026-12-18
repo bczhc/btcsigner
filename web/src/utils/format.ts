@@ -25,6 +25,42 @@ export function parseUInt(val: string): number | null {
   return n
 }
 
+export function parseU32(val: string): number | null {
+  const s = val.trim()
+  if (!s) return null
+  if (/^0x[0-9a-fA-F]+$/.test(s)) {
+    const n = Number.parseInt(s.slice(2), 16)
+    if (!Number.isSafeInteger(n) || n < 0 || n > 0xffffffff) return null
+    return n
+  }
+  const n = parseUInt(s)
+  if (n === null || n > 0xffffffff) return null
+  return n
+}
+
+export function formatHexU32(n: number): string {
+  return `0x${(n >>> 0).toString(16).padStart(8, '0')}`
+}
+
+export function describeSequence(seq: number): string {
+  const u = seq >>> 0
+  if (u === 0xffffffff) return 'Final（禁 RBF / 禁 LockTime）'
+  if (u === 0xfffffffe) return '启用 LockTime（禁 RBF）'
+  if (u === 0xfffffffd) return '启用 RBF + LockTime'
+  if (u === 0x00000000) return 'ZERO（启用 RBF + LockTime）'
+  // BIP 68 relative lock-time: disabled when bit 31 is set
+  const disableFlag = (u & 0x80000000) !== 0
+  if (disableFlag) {
+    return '启用 RBF + LockTime（无相对时间锁）'
+  }
+  const typeFlag = (u & (1 << 22)) !== 0
+  const val = u & 0x0000ffff
+  if (typeFlag) {
+    return `BIP68 相对时间锁：${val * 512} 秒（${val}×512s）`
+  }
+  return `BIP68 相对时间锁：${val} 区块`
+}
+
 /**
  * Safely evaluate a simple arithmetic expression (+ - * / parentheses) into a non-negative
  * integer satoshi value. Returns null if the expression is invalid or evaluates < 0.

@@ -8,7 +8,7 @@ use btcsigner_core::key::LoadedKey;
 use btcsigner_core::model::TxJson;
 use btcsigner_core::script::{
     address_to_script as core_address_to_script, build_op_return, extract_op_return,
-    inspect_script, ScriptKind,
+    inspect_script, script_to_p2sh, script_to_p2wsh, ScriptKind,
 };
 use btcsigner_core::sign::{
     inspect_inputs, sign_all_with_sighashes, InputInspection, InputMatchStatus, SignOutcome,
@@ -96,6 +96,42 @@ pub fn inspect_script_hex(script_hex: &str, network: &str) -> Result<String, JsV
         utf8_preview,
         byte_len: info.byte_len,
         dust_limit: dust_limit_sat(spk.as_script()),
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScriptAddressResult {
+    byte_len: usize,
+    asm: String,
+    p2sh_address: String,
+    p2sh_script_pub_key: String,
+    p2sh_exceeds_520: bool,
+    p2wsh_address: String,
+    p2wsh_script_pub_key: String,
+    p2wsh_exceeds_3600: bool,
+}
+
+#[wasm_bindgen]
+pub fn script_to_p2sh_p2wsh(script_hex: &str, network: &str) -> Result<String, JsValue> {
+    let net = parse_network(network).map_err(err_js)?;
+    let bytes = parse_hex(script_hex).map_err(err_js)?;
+    if bytes.is_empty() {
+        return Err(err_js("脚本 hex 不能为空"));
+    }
+    let script = ScriptBuf::from_bytes(bytes);
+    let byte_len = script.len();
+    let (p2sh_spk, p2sh_address) = script_to_p2sh(script.as_script(), net).map_err(err_js)?;
+    let (p2wsh_spk, p2wsh_address) = script_to_p2wsh(script.as_script(), net).map_err(err_js)?;
+    to_json(&ScriptAddressResult {
+        byte_len,
+        asm: script.to_asm_string(),
+        p2sh_address,
+        p2sh_script_pub_key: encode_hex(p2sh_spk.as_bytes()),
+        p2sh_exceeds_520: byte_len > 520,
+        p2wsh_address,
+        p2wsh_script_pub_key: encode_hex(p2wsh_spk.as_bytes()),
+        p2wsh_exceeds_3600: byte_len > 3600,
     })
 }
 
