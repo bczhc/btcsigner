@@ -39,6 +39,14 @@ const allowPartial = ref(false)
 const signError = ref('')
 const lastOutcomeText = ref('')
 const partialResult = ref<PartialSignResult | null>(null)
+let outcomeTimer: number | undefined
+
+function clearOutcomeTimer() {
+  if (outcomeTimer !== undefined) {
+    window.clearTimeout(outcomeTimer)
+    outcomeTimer = undefined
+  }
+}
 
 const wifLines = computed(() => wifsText.value.split(/\r?\n/))
 const hasAnyWif = computed(() => wifLines.value.some((l) => l.trim().length > 0))
@@ -72,7 +80,14 @@ watch(
   { immediate: true },
 )
 
+watch([() => props.txJson, wifsText], () => {
+  clearOutcomeTimer()
+  lastOutcomeText.value = ''
+  signError.value = ''
+})
+
 onBeforeUnmount(() => {
+  clearOutcomeTimer()
   emit('updateKeys', [])
 })
 
@@ -106,6 +121,7 @@ const canPartialExport = computed(() => {
 })
 
 function clearKeys() {
+  clearOutcomeTimer()
   wifsText.value = ''
   signError.value = ''
   lastOutcomeText.value = ''
@@ -124,6 +140,7 @@ async function copyPubkey(pk: string) {
 }
 
 function runHotSign() {
+  clearOutcomeTimer()
   signError.value = ''
   lastOutcomeText.value = ''
   partialResult.value = null
@@ -142,6 +159,10 @@ function runHotSign() {
       res.outcome.unrecognized.length > 0 ? `未匹配 ${res.outcome.unrecognized.length} 条` : '',
     ].filter(Boolean)
     lastOutcomeText.value = `签名完成（${parts.join('，')}），TXID: ${shortHex(res.txid, 12, 8)}`
+    outcomeTimer = window.setTimeout(() => {
+      lastOutcomeText.value = ''
+      outcomeTimer = undefined
+    }, 4000)
     emit('signed', res.signedHex)
     emit('notify', '热签完成，已填入「回填核对与广播」卡片')
   } catch (e: unknown) {
