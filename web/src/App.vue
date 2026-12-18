@@ -91,18 +91,7 @@ const version = ref('2')
 const lockTime = ref('0')
 const rbfEnabled = ref(true)
 const inputs = ref<UiInput[]>([])
-const outputs = ref<UiOutput[]>([
-  {
-    id: newId(),
-    mode: 'address',
-    address: '',
-    opReturnEncoding: 'utf8',
-    opReturnValue: '',
-    scriptPubKey: '',
-    amount: '',
-    isChange: false,
-  },
-])
+const outputs = ref<UiOutput[]>([])
 
 // Signing, verify/broadcast & modals
 const signTab = ref<'cold' | 'hot'>('cold')
@@ -754,25 +743,14 @@ function onUseScriptAddress(payload: {
 }
 
 function resetTx() {
-  if (inputs.value.length > 0 || outputs.value.length > 1 || signedHex.value.trim()) {
+  if (inputs.value.length > 0 || outputs.value.length > 0 || signedHex.value.trim()) {
     if (!window.confirm('确认清空当前交易草稿？')) return
   }
   version.value = '2'
   lockTime.value = '0'
   rbfEnabled.value = true
   inputs.value = []
-  outputs.value = [
-    {
-      id: newId(),
-      mode: 'address',
-      address: '',
-      opReturnEncoding: 'utf8',
-      opReturnValue: '',
-      scriptPubKey: '',
-      amount: '',
-      isChange: false,
-    },
-  ]
+  outputs.value = []
   signedHex.value = ''
   showJsonQr.value = false
   notify('已重置交易')
