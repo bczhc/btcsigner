@@ -12,6 +12,8 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import java.security.MessageDigest
 import kotlin.concurrent.thread
 
@@ -24,6 +26,15 @@ import kotlin.concurrent.thread
 class IrTransferActivity : AppCompatActivity() {
 
     private var sending = false
+    private lateinit var input: EditText
+
+    private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
+        val content = result.contents ?: return@registerForActivityResult
+        input.setText(content)
+        input.setSelection(content.length)
+        val byteLen = content.toByteArray(Charsets.UTF_8).size
+        Toast.makeText(this, "已扫码填入（${byteLen} 字节）", Toast.LENGTH_SHORT).show()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,13 +43,24 @@ class IrTransferActivity : AppCompatActivity() {
         val toolbar = findViewById<com.google.android.material.appbar.MaterialToolbar>(R.id.toolbar)
         toolbar.setNavigationOnClickListener { finish() }
 
-        val input = findViewById<EditText>(R.id.input)
+        input = findViewById(R.id.input)
+        val scanQrButton = findViewById<Button>(R.id.scanQrButton)
         val infoText = findViewById<TextView>(R.id.infoText)
         val shaText = findViewById<TextView>(R.id.shaText)
         val intervalInput = findViewById<EditText>(R.id.intervalInput)
         val sendButton = findViewById<Button>(R.id.sendButton)
         val progressBar = findViewById<LinearProgressIndicator>(R.id.progressBar)
         val progressText = findViewById<TextView>(R.id.progressText)
+
+        scanQrButton.setOnClickListener {
+            if (sending) return@setOnClickListener
+            val options = ScanOptions().apply {
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                setPrompt("扫描未签名交易 JSON 二维码")
+                setOrientationLocked(false)
+            }
+            qrLauncher.launch(options)
+        }
 
         fun updateInfo() {
             val bytes = input.text.toString().toByteArray(Charsets.UTF_8)
@@ -72,7 +94,16 @@ class IrTransferActivity : AppCompatActivity() {
                 .setTitle("发送哪些批次？")
                 .setItems(options) { _, which ->
                     val selectedBatch: Int? = if (which == 0) null else which // 1-indexed
-                    startSend(bytes, chunks, selectedBatch, intervalMs, sendButton, progressBar, progressText)
+                    startSend(
+                        bytes,
+                        chunks,
+                        selectedBatch,
+                        intervalMs,
+                        sendButton,
+                        scanQrButton,
+                        progressBar,
+                        progressText,
+                    )
                 }
                 .setNegativeButton("取消", null)
                 .show()
@@ -85,6 +116,7 @@ class IrTransferActivity : AppCompatActivity() {
         selectedBatch: Int?,
         intervalMs: Long,
         sendButton: Button,
+        scanQrButton: Button,
         progressBar: LinearProgressIndicator,
         progressText: TextView
     ) {
@@ -96,6 +128,7 @@ class IrTransferActivity : AppCompatActivity() {
 
         sending = true
         sendButton.isEnabled = false
+        scanQrButton.isEnabled = false
         progressBar.max = chunks
         progressBar.progress = 0
 
@@ -122,11 +155,13 @@ class IrTransferActivity : AppCompatActivity() {
                 runOnUiThread {
                     progressText.text = "完成"
                     sendButton.isEnabled = true
+                    scanQrButton.isEnabled = true
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     progressText.text = "发送失败: ${e.message}"
                     sendButton.isEnabled = true
+                    scanQrButton.isEnabled = true
                 }
             } finally {
                 sending = false
