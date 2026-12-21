@@ -240,12 +240,12 @@ function applyPartialToEditor() {
 <template>
   <div style="display: flex; flex-direction: column; gap: 12px">
     <div class="field">
-      <label class="field-label">
+      <div class="field-label">
         <span>WIF 私钥（每行一把，{{ network }}，仅存于内存）</span>
         <button v-if="hasAnyWif" class="btn btn-sm btn-danger" @click="clearKeys">
           清空私钥
         </button>
-      </label>
+      </div>
       <textarea
         v-model="wifsText"
         class="textarea mono"

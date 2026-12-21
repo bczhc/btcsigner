@@ -482,12 +482,12 @@ function useAddr(kind: 'P2SH' | 'P2WSH') {
         <!-- Tab 2: Synchronized Unambiguous Text Mode -->
         <template v-else-if="activeTab === 'text'">
           <div class="field">
-            <label class="field-label">
+            <div class="field-label">
               <span>脚本源码</span>
               <button v-if="scriptText.trim()" class="btn btn-sm" @click="clearBuilder">
                 清空
               </button>
-            </label>
+            </div>
             <div class="syntax-legend">
               <span><code class="syntax-chip">OP_DUP</code> 操作码</span>
               <span><code class="syntax-chip">&lt;hex&gt;</code> / <code class="syntax-chip">0x..</code> 字节</span>
@@ -519,7 +519,7 @@ function useAddr(kind: 'P2SH' | 'P2WSH') {
         <!-- Tab 3: Original Direct Script Hex Input -->
         <template v-else>
           <div class="field">
-            <label class="field-label">
+            <div class="field-label">
               <span class="label-inline">
                 <span>脚本 Hex（Redeem / Witness Script）</span>
                 <IconBtn
@@ -531,7 +531,7 @@ function useAddr(kind: 'P2SH' | 'P2WSH') {
               <span v-if="displayResult" class="muted mono">
                 {{ displayResult.byteLen }} B
               </span>
-            </label>
+            </div>
             <textarea v-model="rawHex" class="textarea mono" rows="4" />
           </div>
         </template>
@@ -543,7 +543,7 @@ function useAddr(kind: 'P2SH' | 'P2WSH') {
         <!-- Unified Output: Compiled Hex + ASM + P2SH / P2WSH -->
         <template v-if="displayResult">
           <div v-if="activeTab !== 'raw'" class="field">
-            <label class="field-label">
+            <div class="field-label">
               <span class="label-inline">
                 <span>编译结果 Hex（{{ displayResult.byteLen }} B）</span>
                 <IconBtn
@@ -562,12 +562,12 @@ function useAddr(kind: 'P2SH' | 'P2WSH') {
               >
                 复制 Hex
               </button>
-            </label>
+            </div>
             <div class="code-box">{{ displayResult.scriptHex }}</div>
           </div>
 
           <div class="field">
-            <label class="field-label">脚本反汇编 (ASM)</label>
+            <div class="field-label">脚本反汇编 (ASM)</div>
             <div class="code-box">{{ displayResult.asm || '(empty)' }}</div>
           </div>
 

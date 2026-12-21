@@ -263,7 +263,7 @@ function commitAmountExpr(o: UiOutput) {
           <!-- OP_RETURN Mode -->
           <template v-else-if="out.mode === 'op_return'">
             <div class="field">
-              <label class="field-label">
+              <div class="field-label">
                 <span>OP_RETURN 载荷</span>
                 <div class="segmented">
                   <button
@@ -279,7 +279,7 @@ function commitAmountExpr(o: UiOutput) {
                     Hex
                   </button>
                 </div>
-              </label>
+              </div>
               <input
                 class="input"
                 :class="{ mono: out.opReturnEncoding === 'hex' }"
@@ -302,7 +302,7 @@ function commitAmountExpr(o: UiOutput) {
 
           <!-- Raw ScriptPubKey Mode -->
           <div v-else class="field">
-            <label class="field-label">
+            <div class="field-label">
               <span class="label-inline">
                 <span>原始 scriptPubKey (hex)</span>
                 <IconBtn
@@ -316,7 +316,7 @@ function commitAmountExpr(o: UiOutput) {
                   "
                 />
               </span>
-            </label>
+            </div>
             <input
               class="input mono"
               :value="out.scriptPubKey"

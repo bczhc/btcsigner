@@ -606,7 +606,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           </div>
 
           <div class="field">
-            <label class="field-label">
+            <div class="field-label">
               <span class="label-inline">
                 <span>
                   PrevScriptPubKey (hex){{
@@ -624,7 +624,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                   "
                 />
               </span>
-            </label>
+            </div>
             <input
               class="input mono"
               :value="inp.prevScriptPubKey"
@@ -680,7 +680,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
             "
             class="field"
           >
-            <label class="field-label">
+            <div class="field-label">
               <span class="label-inline" style="gap: 8px">
                 <span>
                   {{
@@ -715,7 +715,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                   + @sig
                 </button>
               </span>
-            </label>
+            </div>
 
             <template v-if="inp.scriptSigMode === 'raw'">
               <input
@@ -798,7 +798,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
 
           <!-- Witness (supports both @sig placeholders and raw passthrough hex items) -->
           <div class="field">
-            <label class="field-label">
+            <div class="field-label">
               <span>Witness ({{ inp.witness.length }})</span>
               <span class="row" style="gap: 6px">
                 <button class="btn btn-sm" @click="addWitnessItem(inp.id)">+ Hex 项</button>
@@ -806,7 +806,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                   + @sig
                 </button>
               </span>
-            </label>
+            </div>
             <div v-if="inp.witness.length === 0" class="muted" style="font-size: 13px">
               暂无 witness 项（P2WSH / P2SH-P2WSH 请以 witnessScript 结尾；纯 Legacy 请留空）。
             </div>
