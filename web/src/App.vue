@@ -809,7 +809,7 @@ function resetTx() {
           <span v-else-if="apiStatus === 'error'" class="badge badge-amber" :title="apiStatusText">
             API 离线
           </span>
-          <button class="btn btn-sm" @click="showScriptAddrModal = true">脚本地址</button>
+          <button class="btn btn-sm" @click="showScriptAddrModal = true">脚本构造</button>
           <button class="btn btn-sm" @click="showImportModal = true">导入</button>
           <button class="btn btn-sm" @click="resetTx">新建</button>
         </div>
@@ -964,6 +964,7 @@ function resetTx() {
     <ScriptAddressModal
       :open="showScriptAddrModal"
       :network="network"
+      :loaded-pubkeys="loadedPubkeys"
       @close="showScriptAddrModal = false"
       @use-address="onUseScriptAddress"
       @inspect="openScriptInspector"

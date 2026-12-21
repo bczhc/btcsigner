@@ -101,6 +101,37 @@ export interface ScriptAddressResult {
   p2wshExceeds3600: boolean
 }
 
+export interface OpcodeInfo {
+  name: string
+  byte: number
+  hex: string
+  aliases: string[]
+}
+
+export type ScriptStep =
+  | { op: 'push_opcode'; opcode: string }
+  | { op: 'push_slice_hex'; hex: string }
+  | { op: 'push_slice_utf8'; text: string }
+  | { op: 'push_int'; value: number }
+
+export interface BuiltScriptResult {
+  scriptHex: string
+  byteLen: number
+  asm: string
+  stepBytes: string[]
+  p2shAddress: string | null
+  p2shScriptPubKey: string | null
+  p2shExceeds520: boolean
+  p2wshAddress: string | null
+  p2wshScriptPubKey: string | null
+  p2wshExceeds3600: boolean
+}
+
+export interface ParsedTextResult {
+  steps: ScriptStep[]
+  built: BuiltScriptResult
+}
+
 export interface OpReturnResult {
   scriptPubKey: string
   dataLen: number

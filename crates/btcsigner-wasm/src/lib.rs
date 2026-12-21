@@ -1,5 +1,7 @@
 //! WASM bindings for `btcsigner-core`, powering the static Web hot wallet & tx builder.
 
+mod script_builder;
+
 use bitcoin::consensus::{deserialize, encode::serialize};
 use bitcoin::{EcdsaSighashType, ScriptBuf, Transaction};
 use btcsigner_core::decode::{decode_tx_hex, DecodedTx};
@@ -647,4 +649,31 @@ pub fn render_qr_svg(payload: &str) -> Result<String, JsValue> {
         .light_color(svg::Color("#ffffff"))
         .build();
     Ok(image)
+}
+
+#[wasm_bindgen]
+pub fn list_script_opcodes() -> Result<String, JsValue> {
+    to_json(&script_builder::list_opcodes())
+}
+
+#[wasm_bindgen]
+pub fn compile_script_steps(steps_json: &str, network: &str) -> Result<String, JsValue> {
+    let net = parse_network(network).map_err(err_js)?;
+    let steps: Vec<script_builder::ScriptStep> = serde_json::from_str(steps_json).map_err(err_js)?;
+    let built = script_builder::compile_steps(&steps, net).map_err(err_js)?;
+    to_json(&built)
+}
+
+#[wasm_bindgen]
+pub fn format_script_steps(steps_json: &str) -> Result<String, JsValue> {
+    let steps: Vec<script_builder::ScriptStep> = serde_json::from_str(steps_json).map_err(err_js)?;
+    Ok(script_builder::format_steps_to_text(&steps))
+}
+
+#[wasm_bindgen]
+pub fn parse_and_compile_script_text(text: &str, network: &str) -> Result<String, JsValue> {
+    let net = parse_network(network).map_err(err_js)?;
+    let steps = script_builder::parse_script_text(text).map_err(err_js)?;
+    let built = script_builder::compile_steps(&steps, net).map_err(err_js)?;
+    to_json(&script_builder::ParsedTextResult { steps, built })
 }

@@ -2,11 +2,15 @@ import init, {
   address_to_script,
   build_op_return_hex,
   build_op_return_utf8,
+  compile_script_steps,
   decode_raw_tx_hex,
   estimate_tx_json,
   extract_prevout_from_tx_hex,
+  format_script_steps,
   inspect_script_hex,
   inspect_wifs_and_tx,
+  list_script_opcodes,
+  parse_and_compile_script_text,
   render_qr_svg,
   script_to_p2sh_p2wsh,
   sign_partial_tx_json,
@@ -15,16 +19,20 @@ import init, {
 } from './wasm/btcsigner_wasm'
 import type {
   AddressScriptResult,
+  BuiltScriptResult,
   DecodedWithJson,
   DryRunReport,
   EstimateReport,
   HotSignResult,
   NetworkId,
   OpReturnResult,
+  OpcodeInfo,
+  ParsedTextResult,
   PartialSignResult,
   PrevoutResult,
   ScriptAddressResult,
   ScriptInspectResult,
+  ScriptStep,
   TxJson,
 } from './types'
 
@@ -121,4 +129,20 @@ export function validateTxJson(rawJson: string): TxJson {
 
 export function renderQrSvg(payload: string): string {
   return render_qr_svg(payload)
+}
+
+export function listScriptOpcodes(): OpcodeInfo[] {
+  return JSON.parse(list_script_opcodes())
+}
+
+export function compileScriptSteps(steps: ScriptStep[], network: NetworkId): BuiltScriptResult {
+  return JSON.parse(compile_script_steps(JSON.stringify(steps), network))
+}
+
+export function formatScriptSteps(steps: ScriptStep[]): string {
+  return format_script_steps(JSON.stringify(steps))
+}
+
+export function parseAndCompileScriptText(text: string, network: NetworkId): ParsedTextResult {
+  return JSON.parse(parse_and_compile_script_text(text, network))
 }
