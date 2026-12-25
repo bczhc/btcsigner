@@ -17,6 +17,30 @@ pub fn zeroize_bytes(buf: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+/// Convert 128-bit (16-byte) entropy into a valid 12-word BIP39 index array
+/// (appending the 4-bit SHA-256 checksum).
+pub fn entropy_to_indices_12(entropy: &[u8; 16]) -> [u16; 12] {
+    let hash = Sha256::digest(entropy);
+    let checksum = hash[0] >> 4; // 4 bits
+    let mut indices = [0u16; 12];
+    let mut bit_pos = 0usize;
+    for slot in &mut indices {
+        let mut val = 0u16;
+        for _ in 0..11 {
+            let bit = if bit_pos < 128 {
+                (entropy[bit_pos / 8] >> (7 - (bit_pos % 8))) & 1
+            } else {
+                let cs_bit = bit_pos - 128; // 0..4
+                (checksum >> (3 - cs_bit)) & 1
+            };
+            val = (val << 1) | (bit as u16);
+            bit_pos += 1;
+        }
+        *slot = val;
+    }
+    indices
+}
+
 /// Verify the 4-bit BIP39 checksum of a 12-word mnemonic (given as 11-bit word indices).
 pub fn verify_checksum_12(indices: &[u16; 12]) -> bool {
     let mut entropy = [0u8; 16];

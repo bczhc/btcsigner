@@ -5,7 +5,7 @@
 //! firmware and the desktop SDL2 simulator (`crates/pico-sim/`) execute identical code.
 //!
 //! Buttons (active-low, pull-up):
-//!   GP1 = back / cancel (long press on Idle = mainnet/testnet4)
+//!   GP1 = back / cancel (long press on Idle = Tools menu)
 //!   GP2 = confirm / OK  (long press on Idle = wipe RAM & reboot)
 //!   GP3 = next / cycle
 //!   GP4 = wipe RAM & reset into BOOTSEL
@@ -21,6 +21,7 @@ extern crate alloc;
 use defmt::info;
 use embassy_executor::Spawner;
 use embassy_rp::bind_interrupts;
+use embassy_rp::clocks::RoscRng;
 use embassy_rp::flash::Flash;
 use embassy_rp::gpio::{Input, Pull};
 use embassy_rp::i2c::{self, I2c, InterruptHandler as I2cInterruptHandler};
@@ -67,6 +68,13 @@ async fn main(_spawner: Spawner) {
     let initial_keys = storage::load_keys(&mut flash.0);
     let mut app = App::new(&initial_keys);
 
+    // Seed the offline Key Generator entropy pool with 32 bytes from RP2040 ROSC noise.
+    let mut rosc_seed = [0u8; 32];
+    for b in rosc_seed.iter_mut() {
+        *b = RoscRng::next_u8();
+    }
+    app.feed_entropy(&rosc_seed);
+
     app.render(&mut display);
     let _ = display.flush().await;
 
@@ -79,13 +87,19 @@ async fn main(_spawner: Spawner) {
         let now = Instant::now().as_micros();
         let mut step = StepResult::default();
 
+        // Continuously mix RP2040 ROSC noise while the user is flipping coins in Key Generator.
+        if app.needs_entropy() {
+            let sample = [RoscRng::next_u8(), RoscRng::next_u8()];
+            app.feed_entropy(&sample);
+        }
+
         // IR polling for the unsigned tx.
         step.merge(app.tick_ir(ir_pin.is_low(), now));
 
         // Morse polling for mnemonic / passphrase entry.
         step.merge(app.tick_morse(!morse_pin.is_high(), now));
 
-        // 3-button polling (non-blocking debounce + Idle long presses).
+        // 3-button polling (non-blocking debounce, wake-swallow, + long presses).
         step.merge(app.poll_buttons(
             !btn_back.is_high(),
             !btn_ok.is_high(),
@@ -94,14 +108,21 @@ async fn main(_spawner: Spawner) {
             &mut flash,
         ));
 
+        // Auto screen-off (2 min) and auto-lock / wipe (5 min).
+        step.merge(app.tick_idle(now));
+
         if let Some((hex, txid)) = step.signed_log {
             info!("signed: {}", hex.as_str());
             info!("txid: {}", txid.as_str());
         }
 
-        if step.redraw {
+        if step.redraw && !app.is_screen_off() {
             app.render(&mut display);
             let _ = display.flush().await;
+        }
+
+        if let Some(on) = step.display_power {
+            let _ = display.set_display_on(on).await;
         }
 
         if step.pending_work {

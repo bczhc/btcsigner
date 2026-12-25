@@ -3,21 +3,26 @@
 //! Runs the exact same `no_std` state machine, Morse keyer, BIP39 derivation,
 //! Bitcoin signing, and 128x64 `embedded-graphics` renderer as the Pico hardware.
 
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitcoin::Network;
 use btcsigner_core::hex_util::encode_hex;
 use btcsigner_core::key::LoadedKey;
 use btcsigner_core::model::{TxInJson, TxJson, TxOutJson};
 use btcsigner_core::script::{build_op_return, P2A_SCRIPT_BYTES};
-use btcsigner_pico_app::app::{App, KeyStore, StepResult, MAX_KEYS, MNEMONIC_WORDS};
+use btcsigner_pico_app::app::{
+    App, KeyStore, StepResult, MAX_KEYS, MNEMONIC_WORDS, SCREEN_OFF_MICROS,
+};
 use btcsigner_pico_app::bip39;
 use btcsigner_pico_app::wordlist;
 use embedded_graphics::geometry::Size;
 use embedded_graphics::pixelcolor::BinaryColor;
+use embedded_graphics::prelude::DrawTarget;
 use embedded_graphics_simulator::sdl2::Keycode;
 use embedded_graphics_simulator::{
     BinaryColorTheme, OutputSettings, OutputSettingsBuilder, SimulatorDisplay, SimulatorEvent,
@@ -190,16 +195,36 @@ Options:
   -h, --help             Show this help
 
 Controls:
-  Left  / Backspace / A  : GP1 (BACK)  — hold 0.8s on Idle to toggle mainnet/testnet4
+  Left  / Backspace / A  : GP1 (BACK)  — hold 0.8s on Idle for Tools menu
   Down  / Enter     / S  : GP2 (OK)    — hold 0.8s on Idle to wipe RAM & reboot
   Right / D              : GP3 (NEXT)
   Space                  : GP9 (Morse straight key, 20 WPM)
   I                      : Inject --tx JSON into IR FrameRx (works on Idle/Receiving)
   T                      : Inject built-in demo TX (P2TR + P2WPKH self + P2A + OP_RETURN)
+  Z                      : Fast-forward idle clock by +2 min (test auto-sleep / auto-lock)
   P                      : Save current 128x64 screen to pico-sim-shot.png
   Esc / Q                : Quit
 "
     );
+}
+
+fn sample_os_entropy(out: &mut [u8]) {
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(out).is_ok() {
+            return;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for (i, b) in out.iter_mut().enumerate() {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(nanos);
+        h.write_usize(i);
+        *b = h.finish() as u8;
+    }
 }
 
 fn parse_mnemonic_12(s: &str) -> Result<[u16; MNEMONIC_WORDS], String> {
@@ -303,13 +328,13 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     save_screen(&app, &mut display, settings, dir, "02_keys.png");
 
     // 3. Key Detail (unlocked menu)
-    app.handle_ok();
+    app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "03_key_detail.png");
 
     // 4. Key Info (P2WPKH text) & 5. Key Info (QR)
-    app.handle_ok();
+    app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "04_key_info_text.png");
-    app.handle_ok();
+    app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "05_key_info_qr.png");
     app.handle_back(); // -> KeyDetail
 
@@ -317,7 +342,7 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     for _ in 0..4 {
         app.handle_next(&mut store);
     }
-    app.handle_ok();
+    app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "06_unlock.png");
     app.handle_back(); // -> KeyDetail
     app.handle_back(); // -> move up
@@ -328,6 +353,7 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
 
     // Build a comprehensive 6-output TX covering P2TR ext, P2WPKH self, P2A normal,
     // P2A high-value warning, long UTF-8 OP_RETURN, and non-zero OP_RETURN burn!
+    // Fee = 100,000,000 - (50M + 49,479,760 + 240 + 500,000 + 0 + 10,000) = 10,000 sat (normal).
     let demo_mn = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let seed = bip39::mnemonic_to_seed(demo_mn, "");
     let mut sk = [0u8; 32];
@@ -385,7 +411,7 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     // 7. Receiving
     save_screen(&app, &mut display, settings, dir, "07_receiving.png");
     // 8. Review SHA
-    app.handle_ok();
+    app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "08_review_sha.png");
     // 9. Summary
     app.handle_next(&mut store);
@@ -407,20 +433,20 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     app.handle_next(&mut store);
     save_screen(&app, &mut display, settings, dir, "16_confirm.png");
     // 17. Signed
-    app.handle_ok();
+    app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "17_signed.png");
     // 18. QR
     app.handle_next(&mut store);
     save_screen(&app, &mut display, settings, dir, "18_qr.png");
 
-    // 19. Confirm Delete & 20. AddingKey (with Morse-typed "ab" showing 4 candidates)
-    app.handle_ok(); // -> Idle
+    // 19. Confirm Delete & 20. AddingKey (with Morse-typed "ab" showing 4 candidates + FILL)
+    app.handle_ok(&mut store); // -> Idle
     app.handle_next(&mut store); // -> Keys (cursor=0)
-    app.handle_ok(); // -> KeyDetail
+    app.handle_ok(&mut store); // -> KeyDetail
     for _ in 0..5 {
         app.handle_next(&mut store); // -> Delete key
     }
-    app.handle_ok(); // -> KeyConfirm
+    app.handle_ok(&mut store); // -> KeyConfirm
     save_screen(&app, &mut display, settings, dir, "19_confirm_delete.png");
 
     app.handle_back(); // -> KeyDetail
@@ -428,7 +454,7 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
         app.handle_back(); // -> Keys (cursor=0)
     }
     app.handle_next(&mut store); // -> + Add new key
-    app.handle_ok(); // -> AddingKey (WORD 1/12)
+    app.handle_ok(&mut store); // -> AddingKey (WORD 1/12)
     // Simulate tapping Morse 'a' (.-) then 'b' (-...) at 20 WPM
     let mut t: u64 = 100_000;
     let mut tap = |app: &mut App, hold_ms: u64, gap_ms: u64| {
@@ -449,6 +475,82 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     tap(&mut app, 60, 60);
     tap(&mut app, 60, 600);
     save_screen(&app, &mut display, settings, dir, "20_adding_key_cands.png");
+
+    // 21..26. New screens: Tools, KeyGen (entropy, ready, show, save), About, HighFeeWarn, Confirm HighFee
+    app.handle_back(); // -> Keys
+    app.handle_back(); // -> Keys cursor 0
+    app.handle_back(); // -> Idle
+    // Long-press BACK on Idle to enter Tools
+    app.poll_buttons(true, false, false, 1_000_000, &mut store);
+    app.poll_buttons(true, false, false, 1_900_000, &mut store);
+    app.poll_buttons(false, false, false, 1_950_000, &mut store);
+    save_screen(&app, &mut display, settings, dir, "21_tools.png");
+
+    // Enter Key Generator (item 1)
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "22_keygen_start.png");
+
+    // Mix 32 deterministic flips -> Ready!
+    app.feed_entropy(b"pico-sim-demo-rosc-seed");
+    for i in 0..32u64 {
+        app.push_keygen_bit((i & 1) == 1 || (i % 3 == 0), 2_000_000 + i * 17_321);
+    }
+    save_screen(&app, &mut display, settings, dir, "23_keygen_ready.png");
+
+    // Generate -> Word 1/12
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "24_keygen_word.png");
+
+    // Advance through 12 words -> Save choice
+    for _ in 0..12 {
+        app.handle_next(&mut store);
+    }
+    save_screen(&app, &mut display, settings, dir, "25_keygen_save.png");
+
+    // Discard -> Tools -> About
+    app.handle_next(&mut store);
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store); // -> Tools
+    app.handle_next(&mut store); // item 2
+    app.handle_next(&mut store); // item 3 (About)
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "26_about.png");
+
+    // High-fee warning & Confirm with !HIGH FEE! badge
+    app.handle_back(); // -> Tools
+    for _ in 0..4 {
+        app.handle_back(); // -> Idle
+    }
+    let high_fee_tx = TxJson {
+        version: 2,
+        lock_time: 0,
+        input: vec![TxInJson {
+            outpoint_tx_id:
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+            outpoint_index: 0,
+            sequence: 0xffff_fffd,
+            script_sig: String::new(),
+            script_sig_items: vec![],
+            witness: vec![],
+            prev_script_pub_key: Some(encode_hex(own.p2wpkh_script().as_bytes())),
+            prev_amount: Some(10_000_000),
+            sighash: None,
+        }],
+        out: vec![TxOutJson {
+            amount: 8_480_000, // fee = 1,520,000 sat = 15.2% of input
+            script_pub_key: encode_hex(ext.p2tr_script().as_bytes()),
+        }],
+    };
+    let hf_json = high_fee_tx.to_minified_json().unwrap();
+    app.inject_tx_bytes(hf_json.as_bytes());
+    app.handle_ok(&mut store); // Review
+    app.handle_next(&mut store); // Summary
+    app.handle_next(&mut store); // ReviewOut(0)
+    app.handle_next(&mut store); // HighFeeWarn
+    save_screen(&app, &mut display, settings, dir, "27_high_fee_warn.png");
+    app.handle_next(&mut store); // Confirm (!HIGH FEE!)
+    save_screen(&app, &mut display, settings, dir, "28_confirm_high_fee.png");
 }
 
 fn main() {
@@ -477,6 +579,9 @@ fn main() {
 
     let mut store = FileKeyStore::open(args.flash_path.clone());
     let mut app = App::new(store.initial_keys());
+    let mut init_ent = [0u8; 32];
+    sample_os_entropy(&mut init_ent);
+    app.feed_entropy(&init_ent);
 
     if args.demo && app.key_count() == 0 {
         let idx = parse_mnemonic_12(
@@ -525,12 +630,13 @@ fn main() {
     let mut window = Window::new("btcsigner Pico Simulator (128x64)", &output_settings);
 
     println!("btcsigner Pico Simulator running.");
-    println!("  [Left/Backspace/A] BACK (hold 0.8s on Idle = mainnet/testnet4)");
+    println!("  [Left/Backspace/A] BACK (hold 0.8s on Idle = Tools menu)");
     println!("  [Down/Enter/S]     OK   (hold 0.8s on Idle = wipe & reboot)");
     println!("  [Right/D]          NEXT");
     println!("  [Space]            Morse key (20 WPM)");
     println!("  [I]                Inject --tx JSON file");
     println!("  [T]                Inject demo TX (P2TR + P2WPKH self + P2A + OP_RETURN)");
+    println!("  [Z]                Fast-forward idle clock +2 min (test sleep/lock)");
     println!("  [P]                Save current screen to pico-sim-shot.png");
     println!("  [Esc/Q]            Quit");
     if let Some(p) = &args.flash_path {
@@ -540,6 +646,7 @@ fn main() {
     }
 
     let start = Instant::now();
+    let mut time_offset_us: u64 = 0;
     let mut btn_back = false;
     let mut btn_ok = false;
     let mut btn_next = false;
@@ -582,6 +689,10 @@ fn main() {
                         println!("[sim] injected demo TX ({} B)", demo.len());
                         step.merge(app.inject_tx_bytes(&demo));
                     }
+                    Keycode::Z if !repeat => {
+                        time_offset_us = time_offset_us.saturating_add(SCREEN_OFF_MICROS);
+                        println!("[sim] fast-forwarded idle clock +2 min");
+                    }
                     Keycode::P if !repeat => {
                         match display
                             .to_rgb_output_image(&output_settings)
@@ -606,16 +717,31 @@ fn main() {
             }
         }
 
-        let now_us = start.elapsed().as_micros() as u64;
+        let now_us = (start.elapsed().as_micros() as u64).saturating_add(time_offset_us);
+        if app.needs_entropy() {
+            let mut sample = [0u8; 4];
+            sample_os_entropy(&mut sample);
+            app.feed_entropy(&sample);
+        }
         step.merge(app.tick_morse(btn_morse, now_us));
         step.merge(app.poll_buttons(btn_back, btn_ok, btn_next, now_us, &mut store));
+        step.merge(app.tick_idle(now_us));
 
         if let Some((hex, txid)) = step.signed_log {
             println!("\n[sim] signed txid: {txid}");
             println!("[sim] signed hex:\n{hex}\n");
         }
 
-        if step.redraw {
+        if let Some(on) = step.display_power {
+            if !on {
+                let _ = display.clear(BinaryColor::Off);
+                println!("[sim] OLED power OFF (idle screen saver)");
+            } else {
+                println!("[sim] OLED power ON (woken)");
+            }
+        }
+
+        if step.redraw && !app.is_screen_off() {
             app.render(&mut display);
         }
         window.update(&display);
@@ -631,6 +757,9 @@ fn main() {
         if step.request_reset {
             thread::sleep(Duration::from_millis(200));
             app.soft_reset();
+            let mut reseed = [0u8; 32];
+            sample_os_entropy(&mut reseed);
+            app.feed_entropy(&reseed);
             btn_back = false;
             btn_ok = false;
             btn_next = false;

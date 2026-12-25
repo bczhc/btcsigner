@@ -8,6 +8,7 @@
 //!     --(NEXT)--> `Summary` (in/out/sign/keep/no-key)
 //!     --(NEXT)--> [`SighashWarn` (if non-ALL)]
 //!     --(NEXT)--> `ReviewOut(0)` -> `ReviewOut(1)` -> ... -> `ReviewOut(N-1)`
+//!     --(NEXT)--> [`HighFeeWarn` (if fee > 100k sat or > 10% of input)]
 //!     --(NEXT)--> `Confirm` (network + total in/out/fee)
 //!     --(OK)  --> `Signed` --(NEXT)--> `Qr`
 
@@ -44,11 +45,27 @@ pub const DEBOUNCE_MICROS: u64 = 20_000;
 pub const LONG_PRESS_MICROS: u64 = 800_000;
 pub const MAX_PASSPHRASE: usize = 128;
 
+/// Idle duration before turning off the OLED panel (2 minutes) to prevent SSD1306 burn-in.
+pub const SCREEN_OFF_MICROS: u64 = 120_000_000;
+/// Idle duration before automatically wiping RAM secrets & locking the device (5 minutes).
+pub const AUTO_LOCK_MICROS: u64 = 300_000_000;
+
+/// Absolute fee threshold (0.001 BTC = 100,000 sat) that triggers the `! HIGH FEE !` alert.
+pub const HIGH_FEE_ABS_SATS: u64 = 100_000;
+/// Relative fee threshold (strictly > 10% of total input) that triggers `! HIGH FEE !`.
+pub const HIGH_FEE_PCT_NUM: u64 = 10;
+
+/// Offline Key Generator coin-flip counts (mixed with microsecond jitter + hardware ROSC).
+pub const KEYGEN_MIN_FLIPS: u8 = 32;
+pub const KEYGEN_TARGET_FLIPS: u8 = 128;
+
 /// P2A (Pay-to-Anchor) outputs above this threshold trigger an elevated warning
 /// because P2A outputs are anyone-can-spend (miners can immediately sweep them).
 const P2A_WARN_SATS: u64 = 1_000;
 
 const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, delete
+const TOOLS_MENU_ITEMS: usize = 4; // Network, Key Generator, Lock & Wipe, About
+const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
 
 /// Persistent mnemonic storage backend (RP2040 Flash sector on Pico; local file or
 /// in-memory store on PC simulator).
@@ -68,6 +85,8 @@ pub struct StepResult {
     pub request_reset: bool,
     /// Newly signed transaction `(hex, txid)` for logging (e.g. defmt / stdout).
     pub signed_log: Option<(AString, String<64>)>,
+    /// OLED display power state transition (`Some(false)` = screen off, `Some(true)` = wake).
+    pub display_power: Option<bool>,
 }
 
 impl StepResult {
@@ -77,6 +96,9 @@ impl StepResult {
         self.request_reset |= other.request_reset;
         if other.signed_log.is_some() {
             self.signed_log = other.signed_log;
+        }
+        if other.display_power.is_some() {
+            self.display_power = other.display_power;
         }
     }
 }
@@ -89,10 +111,16 @@ pub enum Ui {
     Summary,
     SighashWarn,
     ReviewOut { idx: usize },
+    HighFeeWarn,
     Confirm,
     Done,
     Signed,
     Qr,
+    Tools,
+    About,
+    KeyGenEntropy,
+    KeyGenShow,
+    KeyGenSave,
     Keys,
     KeyDetail,
     KeyInfo,
@@ -143,10 +171,19 @@ struct KeyEntry {
     words: [u16; MNEMONIC_WORDS],
     label: String<24>,
     derived: Option<DerivedKey>,
+    ephemeral: bool,
 }
 
 impl KeyEntry {
     fn from_words(words: [u16; MNEMONIC_WORDS]) -> Self {
+        Self::new_inner(words, false)
+    }
+
+    fn from_words_ephemeral(words: [u16; MNEMONIC_WORDS]) -> Self {
+        Self::new_inner(words, true)
+    }
+
+    fn new_inner(words: [u16; MNEMONIC_WORDS], ephemeral: bool) -> Self {
         let mut label = String::<24>::new();
         let w0 = wordlist::index_to_word(words[0]).unwrap_or("?");
         let w1 = wordlist::index_to_word(words[1]).unwrap_or("?");
@@ -157,6 +194,7 @@ impl KeyEntry {
             words,
             label,
             derived: None,
+            ephemeral,
         }
     }
 
@@ -164,6 +202,15 @@ impl KeyEntry {
         if let Some(mut d) = self.derived.take() {
             zeroize_bytes(&mut d.secret);
         }
+    }
+
+    fn zeroize_words(&mut self) {
+        for w in self.words.iter_mut() {
+            unsafe {
+                core::ptr::write_volatile(w, 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -208,6 +255,7 @@ pub struct App {
     review_in_sats: u64,
     review_out_sats: u64,
     review_fee_sats: Option<u64>,
+    review_high_fee: bool,
     review_sha: String<24>,
     review_in_count: usize,
     review_out_count: usize,
@@ -235,6 +283,17 @@ pub struct App {
     idx: u8,
     passphrase: String<MAX_PASSPHRASE>,
     btns: ButtonTracker,
+    tools_cursor: usize,
+    entropy_pool: [u8; 32],
+    keygen_flips: u8,
+    keygen_bits: String<16>,
+    keygen_words: [u16; MNEMONIC_WORDS],
+    keygen_idx: u8,
+    keygen_save_cursor: u8,
+    last_activity_us: Option<u64>,
+    screen_off: bool,
+    wake_swallow: bool,
+    morse_wake_swallow: bool,
 }
 
 impl App {
@@ -257,6 +316,7 @@ impl App {
             review_in_sats: 0,
             review_out_sats: 0,
             review_fee_sats: None,
+            review_high_fee: false,
             review_sha: String::new(),
             review_in_count: 0,
             review_out_count: 0,
@@ -284,6 +344,17 @@ impl App {
             idx: 0,
             passphrase: String::new(),
             btns: ButtonTracker::default(),
+            tools_cursor: 0,
+            entropy_pool: [0u8; 32],
+            keygen_flips: 0,
+            keygen_bits: String::new(),
+            keygen_words: [0u16; MNEMONIC_WORDS],
+            keygen_idx: 0,
+            keygen_save_cursor: 0,
+            last_activity_us: None,
+            screen_off: false,
+            wake_swallow: false,
+            morse_wake_swallow: false,
         }
     }
 
@@ -307,19 +378,55 @@ impl App {
         &self.review_outputs
     }
 
-    /// Snapshot all stored mnemonic word-index arrays.
+    pub fn is_screen_off(&self) -> bool {
+        self.screen_off
+    }
+
+    /// Returns `true` when the offline Key Generator is actively collecting entropy.
+    pub fn needs_entropy(&self) -> bool {
+        self.ui == Ui::KeyGenEntropy
+    }
+
+    /// Mix external hardware entropy (e.g. RP2040 ROSC noise or OS RNG) into the
+    /// SHA-256 entropy pool used by the offline Key Generator.
+    pub fn feed_entropy(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update(self.entropy_pool);
+        h.update(b"btcsigner-hw");
+        h.update(bytes);
+        let digest = h.finalize();
+        self.entropy_pool.copy_from_slice(digest.as_slice());
+    }
+
+    /// Snapshot all persistent (non-ephemeral) mnemonic word-index arrays.
     pub fn key_words(&self) -> Vec<[u16; MNEMONIC_WORDS], MAX_KEYS> {
         let mut out = Vec::new();
         for k in &self.keys {
-            let _ = out.push(k.words);
+            if !k.ephemeral {
+                let _ = out.push(k.words);
+            }
         }
         out
     }
 
-    /// Wipe all unlocked private keys, passphrase, Morse word buffer, and signed buffer.
+    /// Wipe all unlocked private keys, ephemeral RAM-only keys, passphrase, Morse
+    /// word buffer, keygen buffers, and signed transaction bytes.
     pub fn wipe_secrets(&mut self) {
-        for k in self.keys.iter_mut() {
-            k.clear_derived();
+        let mut i = 0;
+        while i < self.keys.len() {
+            self.keys[i].clear_derived();
+            if self.keys[i].ephemeral {
+                self.keys[i].zeroize_words();
+                self.keys.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if self.key_cursor > self.keys.len() {
+            self.key_cursor = self.keys.len();
         }
         zeroize_string(&mut self.passphrase);
         for w in self.words.iter_mut() {
@@ -329,6 +436,60 @@ impl App {
         zeroize_bytes(&mut self.signed_raw);
         self.signed_raw.clear();
         self.review_outputs.clear();
+        self.clear_keygen_buffers();
+    }
+
+    fn clear_keygen_buffers(&mut self) {
+        zeroize_bytes(&mut self.entropy_pool);
+        for w in self.keygen_words.iter_mut() {
+            unsafe {
+                core::ptr::write_volatile(w, 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.keygen_flips = 0;
+        self.keygen_bits.clear();
+        self.keygen_idx = 0;
+        self.keygen_save_cursor = 0;
+    }
+
+    /// Check inactivity timers:
+    /// - After `SCREEN_OFF_MICROS` (2 min), turn off the OLED to prevent burn-in.
+    /// - After `AUTO_LOCK_MICROS` (5 min), wipe all RAM secrets and return to `Idle`.
+    pub fn tick_idle(&mut self, now_us: u64) -> StepResult {
+        let mut res = StepResult::default();
+        if matches!(self.ui, Ui::ComputingUnlock | Ui::Restarting) {
+            self.last_activity_us = Some(now_us);
+            return res;
+        }
+        let Some(last) = self.last_activity_us else {
+            self.last_activity_us = Some(now_us);
+            return res;
+        };
+        let idle = now_us.saturating_sub(last);
+        if idle >= AUTO_LOCK_MICROS {
+            let has_ephemeral = self.keys.iter().any(|k| k.ephemeral);
+            let needs_wipe = self.unlocked_count() > 0
+                || has_ephemeral
+                || !self.passphrase.is_empty()
+                || !self.signed_raw.is_empty()
+                || self.ui != Ui::Idle;
+            if needs_wipe {
+                self.wipe_secrets();
+                self.rx.reset();
+                self.rx_errors = None;
+                self.ui = Ui::Idle;
+                res.redraw = true;
+            }
+            if !self.screen_off {
+                self.screen_off = true;
+                res.display_power = Some(false);
+            }
+        } else if idle >= SCREEN_OFF_MICROS && !self.screen_off {
+            self.screen_off = true;
+            res.display_power = Some(false);
+        }
+        res
     }
 
     /// Soft-reset in place (used by PC simulator when handling `request_reset`).
@@ -344,19 +505,21 @@ impl App {
         if !matches!(self.ui, Ui::Idle | Ui::Receiving) {
             return StepResult::default();
         }
+        let mut res = StepResult {
+            redraw: true,
+            ..Default::default()
+        };
+        if self.screen_off {
+            self.screen_off = false;
+            res.display_power = Some(true);
+        }
         if !self.rx.inject_message(data) {
             self.set_done("TX TOO LARGE", "Max 7905 bytes", "Split or reduce inputs");
-            return StepResult {
-                redraw: true,
-                ..Default::default()
-            };
+            return res;
         }
         self.rx_errors = None;
         self.ui = Ui::Receiving;
-        StepResult {
-            redraw: true,
-            ..Default::default()
-        }
+        res
     }
 
     /// Simulator/test helper: add a validated 12-word mnemonic directly and persist it.
@@ -409,18 +572,45 @@ impl App {
             return StepResult::default();
         }
         if self.rx.tick(signal, now_us) {
+            self.last_activity_us = Some(now_us);
             self.rx_errors = None;
             self.ui = Ui::Receiving;
-            return StepResult {
+            let mut res = StepResult {
                 redraw: true,
                 ..Default::default()
             };
+            if self.screen_off {
+                self.screen_off = false;
+                res.display_power = Some(true);
+            }
+            return res;
         }
         StepResult::default()
     }
 
     /// Feed one Morse key sample (`pressed` = key down, `now_us` in micros).
     pub fn tick_morse(&mut self, pressed: bool, now_us: u64) -> StepResult {
+        if pressed {
+            self.last_activity_us = Some(now_us);
+        }
+        if self.screen_off {
+            if pressed {
+                self.screen_off = false;
+                self.morse_wake_swallow = true;
+                return StepResult {
+                    redraw: true,
+                    display_power: Some(true),
+                    ..Default::default()
+                };
+            }
+            return StepResult::default();
+        }
+        if self.morse_wake_swallow {
+            if !pressed {
+                self.morse_wake_swallow = false;
+            }
+            return StepResult::default();
+        }
         match self.ui {
             Ui::AddingKey => self.tick_morse_adding(pressed, now_us),
             Ui::UnlockKey => self.tick_morse_passphrase(pressed, now_us),
@@ -429,7 +619,7 @@ impl App {
     }
 
     /// Poll the 3 physical buttons (`BACK`, `OK`, `NEXT`, active-true) with
-    /// non-blocking 20 ms debounce and 0.8 s Idle long-press actions.
+    /// non-blocking 20 ms debounce, idle screen-wake swallowing, and 0.8 s long-press actions.
     pub fn poll_buttons(
         &mut self,
         back: bool,
@@ -451,7 +641,36 @@ impl App {
         self.btns.prev_ok = ok;
         self.btns.prev_next = next;
 
-        // BACK: long press (0.8s) toggles network on Idle; short press (>=20ms) = handle_back.
+        if back || ok || next {
+            self.last_activity_us = Some(now_us);
+        }
+
+        // If the OLED is asleep, any button press wakes the display and is swallowed
+        // so a blind tap cannot accidentally sign or delete.
+        if self.screen_off {
+            if press_back || press_ok || press_next {
+                self.screen_off = false;
+                self.wake_swallow = true;
+                self.btns.back_hold_start = None;
+                self.btns.back_long_fired = false;
+                self.btns.ok_hold_start = None;
+                self.btns.ok_short_fired = false;
+                self.btns.next_hold_start = None;
+                self.btns.next_short_fired = false;
+                res.display_power = Some(true);
+                res.redraw = true;
+            }
+            return res;
+        }
+        if self.wake_swallow {
+            if !back && !ok && !next {
+                self.wake_swallow = false;
+            }
+            return res;
+        }
+
+        // BACK: long press (0.8s) opens TOOLS on Idle, or cancels KeyGenEntropy;
+        // short press (>=20ms) = coin-flip '0' on KeyGenEntropy, or handle_back elsewhere.
         if press_back {
             self.btns.back_hold_start = Some(now_us);
             self.btns.back_long_fired = false;
@@ -460,9 +679,18 @@ impl App {
             if let Some(t0) = self.btns.back_hold_start {
                 if now_us.wrapping_sub(t0) >= LONG_PRESS_MICROS {
                     self.btns.back_long_fired = true;
-                    if self.ui == Ui::Idle {
-                        self.toggle_network();
-                        res.redraw = true;
+                    match self.ui {
+                        Ui::Idle => {
+                            self.tools_cursor = 0;
+                            self.ui = Ui::Tools;
+                            res.redraw = true;
+                        }
+                        Ui::KeyGenEntropy => {
+                            self.clear_keygen_buffers();
+                            self.ui = Ui::Tools;
+                            res.redraw = true;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -474,7 +702,11 @@ impl App {
                 .map(|t0| now_us.wrapping_sub(t0))
                 .unwrap_or(0);
             if !self.btns.back_long_fired && held >= DEBOUNCE_MICROS {
-                res.merge(self.handle_back());
+                if self.ui == Ui::KeyGenEntropy {
+                    res.merge(self.push_keygen_bit(false, now_us));
+                } else {
+                    res.merge(self.handle_back());
+                }
             }
             self.btns.back_hold_start = None;
             self.btns.back_long_fired = false;
@@ -499,7 +731,7 @@ impl App {
                     }
                 } else if !self.btns.ok_short_fired && held >= DEBOUNCE_MICROS {
                     self.btns.ok_short_fired = true;
-                    res.merge(self.handle_ok());
+                    res.merge(self.handle_ok(store));
                 }
             }
         }
@@ -517,7 +749,11 @@ impl App {
             if let Some(t0) = self.btns.next_hold_start {
                 if now_us.wrapping_sub(t0) >= DEBOUNCE_MICROS {
                     self.btns.next_short_fired = true;
-                    res.merge(self.handle_next(store));
+                    if self.ui == Ui::KeyGenEntropy {
+                        res.merge(self.push_keygen_bit(true, now_us));
+                    } else {
+                        res.merge(self.handle_next(store));
+                    }
                 }
             }
         }
@@ -527,6 +763,55 @@ impl App {
         }
 
         res
+    }
+
+    /// Record one coin-flip bit (`false` = 0, `true` = 1) plus microsecond timing jitter
+    /// into the offline Key Generator entropy pool. Auto-generates at 128 flips.
+    pub fn push_keygen_bit(&mut self, bit: bool, now_us: u64) -> StepResult {
+        if self.ui != Ui::KeyGenEntropy {
+            return StepResult::default();
+        }
+        let mut h = Sha256::new();
+        h.update(self.entropy_pool);
+        h.update(b"btcsigner-flip");
+        h.update([bit as u8, self.keygen_flips]);
+        h.update(now_us.to_le_bytes());
+        let digest = h.finalize();
+        self.entropy_pool.copy_from_slice(digest.as_slice());
+
+        if self.keygen_bits.len() >= 16 {
+            let mut next_bits = String::<16>::new();
+            let _ = next_bits.push_str(&self.keygen_bits[1..]);
+            self.keygen_bits = next_bits;
+        }
+        let _ = self.keygen_bits.push(if bit { '1' } else { '0' });
+
+        self.keygen_flips = self.keygen_flips.saturating_add(1);
+        if self.keygen_flips >= KEYGEN_TARGET_FLIPS {
+            self.finalize_keygen();
+        }
+        StepResult {
+            redraw: true,
+            ..Default::default()
+        }
+    }
+
+    fn finalize_keygen(&mut self) {
+        let mut h = Sha256::new();
+        h.update(self.entropy_pool);
+        h.update(b"btcsigner-bip39-12");
+        h.update([self.keygen_flips]);
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(h.finalize().as_slice());
+        let mut ent16 = [0u8; 16];
+        ent16.copy_from_slice(&digest[..16]);
+        self.keygen_words = bip39::entropy_to_indices_12(&ent16);
+        zeroize_bytes(&mut digest);
+        zeroize_bytes(&mut ent16);
+        zeroize_bytes(&mut self.entropy_pool);
+        self.keygen_idx = 0;
+        self.keygen_save_cursor = 0;
+        self.ui = Ui::KeyGenShow;
     }
 
     /// Execute deferred blocking work (PBKDF2 key derivation) after the caller has
@@ -628,7 +913,7 @@ impl App {
     }
 
     /// Direct discrete OK action (also invoked by `poll_buttons`).
-    pub fn handle_ok(&mut self) -> StepResult {
+    pub fn handle_ok(&mut self, store: &mut dyn KeyStore) -> StepResult {
         let mut res = StepResult::default();
         match self.ui {
             Ui::Idle
@@ -636,11 +921,104 @@ impl App {
             | Ui::Summary
             | Ui::SighashWarn
             | Ui::ReviewOut { .. }
+            | Ui::HighFeeWarn
+            | Ui::About
+            | Ui::KeyGenShow
             | Ui::KeyConfirm
-            | Ui::AddingKey
             | Ui::BadMnemonic
             | Ui::ComputingUnlock
             | Ui::Restarting => {}
+            Ui::AddingKey => {
+                let idx = self.idx as usize;
+                if !self.words[idx].is_empty() {
+                    let mut cands: Vec<&str, 4> = Vec::new();
+                    wordlist::candidates(self.words[idx].as_str(), &mut cands);
+                    if let Some(w) = cands.first().copied() {
+                        if self.words[idx].as_str() != w {
+                            self.words[idx].clear();
+                            let _ = self.words[idx].push_str(w);
+                            self.seq.clear();
+                            self.seq_overflow = false;
+                            res.redraw = true;
+                        }
+                    }
+                }
+            }
+            Ui::Tools => {
+                match self.tools_cursor {
+                    0 => {
+                        self.toggle_network();
+                        res.redraw = true;
+                    }
+                    1 => {
+                        // Keep accumulated hardware entropy in `entropy_pool`; only reset flip progress.
+                        self.keygen_flips = 0;
+                        self.keygen_bits.clear();
+                        self.keygen_idx = 0;
+                        self.keygen_save_cursor = 0;
+                        self.ui = Ui::KeyGenEntropy;
+                        res.redraw = true;
+                    }
+                    2 => {
+                        self.wipe_secrets();
+                        self.ui = Ui::Restarting;
+                        res.redraw = true;
+                        res.request_reset = true;
+                    }
+                    3 => {
+                        self.ui = Ui::About;
+                        res.redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ui::KeyGenEntropy => {
+                if self.keygen_flips >= KEYGEN_MIN_FLIPS {
+                    self.finalize_keygen();
+                    res.redraw = true;
+                }
+            }
+            Ui::KeyGenSave => match self.keygen_save_cursor {
+                0 => {
+                    if self.keys.len() >= MAX_KEYS {
+                        self.clear_keygen_buffers();
+                        self.set_done("KEY LIST FULL", "Max 8 keys stored", "Delete an old key");
+                    } else {
+                        let words = self.keygen_words;
+                        let mut all_words = self.key_words();
+                        let _ = all_words.push(words);
+                        if store.save_keys(&all_words).is_err() {
+                            self.set_done("FLASH ERROR", "Failed to save keys", "Check power & retry");
+                        } else {
+                            let _ = self.keys.push(KeyEntry::from_words(words));
+                            self.clear_keygen_buffers();
+                            self.key_cursor = self.keys.len() - 1;
+                            self.key_menu_cursor = 0;
+                            self.ui = Ui::KeyDetail;
+                        }
+                    }
+                    res.redraw = true;
+                }
+                1 => {
+                    if self.keys.len() >= MAX_KEYS {
+                        self.clear_keygen_buffers();
+                        self.set_done("KEY LIST FULL", "Max 8 keys stored", "Delete an old key");
+                    } else {
+                        let words = self.keygen_words;
+                        let _ = self.keys.push(KeyEntry::from_words_ephemeral(words));
+                        self.clear_keygen_buffers();
+                        self.key_cursor = self.keys.len() - 1;
+                        self.key_menu_cursor = 0;
+                        self.ui = Ui::KeyDetail;
+                    }
+                    res.redraw = true;
+                }
+                _ => {
+                    self.clear_keygen_buffers();
+                    self.ui = Ui::Tools;
+                    res.redraw = true;
+                }
+            },
             Ui::Receiving => match self.rx.verify() {
                 Verify::Ok { .. } => {
                     self.rx_errors = None;
@@ -649,6 +1027,7 @@ impl App {
                             self.review_in_sats = r.in_sats;
                             self.review_out_sats = r.out_sats;
                             self.review_fee_sats = r.fee_sats;
+                            self.review_high_fee = r.high_fee;
                             self.review_sha = r.sha_s;
                             self.review_in_count = r.in_count;
                             self.review_out_count = r.out_count;
@@ -788,7 +1167,7 @@ impl App {
                 }
                 res.redraw = true;
             }
-            Ui::Confirm => {
+            Ui::HighFeeWarn => {
                 if !self.review_outputs.is_empty() {
                     self.ui = Ui::ReviewOut {
                         idx: self.review_outputs.len() - 1,
@@ -797,6 +1176,55 @@ impl App {
                     self.ui = Ui::SighashWarn;
                 } else {
                     self.ui = Ui::Summary;
+                }
+                res.redraw = true;
+            }
+            Ui::Confirm => {
+                if self.review_high_fee {
+                    self.ui = Ui::HighFeeWarn;
+                } else if !self.review_outputs.is_empty() {
+                    self.ui = Ui::ReviewOut {
+                        idx: self.review_outputs.len() - 1,
+                    };
+                } else if self.review_non_all_sh > 0 {
+                    self.ui = Ui::SighashWarn;
+                } else {
+                    self.ui = Ui::Summary;
+                }
+                res.redraw = true;
+            }
+            Ui::Tools => {
+                if self.tools_cursor > 0 {
+                    self.tools_cursor -= 1;
+                } else {
+                    self.ui = Ui::Idle;
+                }
+                res.redraw = true;
+            }
+            Ui::About => {
+                self.ui = Ui::Tools;
+                res.redraw = true;
+            }
+            Ui::KeyGenEntropy => {
+                self.clear_keygen_buffers();
+                self.ui = Ui::Tools;
+                res.redraw = true;
+            }
+            Ui::KeyGenShow => {
+                if self.keygen_idx > 0 {
+                    self.keygen_idx -= 1;
+                } else {
+                    self.clear_keygen_buffers();
+                    self.ui = Ui::Tools;
+                }
+                res.redraw = true;
+            }
+            Ui::KeyGenSave => {
+                if self.keygen_save_cursor > 0 {
+                    self.keygen_save_cursor -= 1;
+                } else {
+                    self.keygen_idx = (MNEMONIC_WORDS - 1) as u8;
+                    self.ui = Ui::KeyGenShow;
                 }
                 res.redraw = true;
             }
@@ -884,6 +1312,8 @@ impl App {
                     self.ui = Ui::SighashWarn;
                 } else if !self.review_outputs.is_empty() {
                     self.ui = Ui::ReviewOut { idx: 0 };
+                } else if self.review_high_fee {
+                    self.ui = Ui::HighFeeWarn;
                 } else {
                     self.ui = Ui::Confirm;
                 }
@@ -892,6 +1322,8 @@ impl App {
             Ui::SighashWarn => {
                 if !self.review_outputs.is_empty() {
                     self.ui = Ui::ReviewOut { idx: 0 };
+                } else if self.review_high_fee {
+                    self.ui = Ui::HighFeeWarn;
                 } else {
                     self.ui = Ui::Confirm;
                 }
@@ -900,10 +1332,40 @@ impl App {
             Ui::ReviewOut { idx } => {
                 if idx + 1 < self.review_outputs.len() {
                     self.ui = Ui::ReviewOut { idx: idx + 1 };
+                } else if self.review_high_fee {
+                    self.ui = Ui::HighFeeWarn;
                 } else {
                     self.ui = Ui::Confirm;
                 }
                 res.redraw = true;
+            }
+            Ui::HighFeeWarn => {
+                self.ui = Ui::Confirm;
+                res.redraw = true;
+            }
+            Ui::Tools => {
+                if self.tools_cursor + 1 < TOOLS_MENU_ITEMS {
+                    self.tools_cursor += 1;
+                    res.redraw = true;
+                }
+            }
+            Ui::KeyGenEntropy => {
+                res.merge(self.push_keygen_bit(true, 0));
+            }
+            Ui::KeyGenShow => {
+                if (self.keygen_idx as usize) + 1 < MNEMONIC_WORDS {
+                    self.keygen_idx += 1;
+                } else {
+                    self.keygen_save_cursor = 0;
+                    self.ui = Ui::KeyGenSave;
+                }
+                res.redraw = true;
+            }
+            Ui::KeyGenSave => {
+                if self.keygen_save_cursor + 1 < KEYGEN_SAVE_ITEMS {
+                    self.keygen_save_cursor += 1;
+                    res.redraw = true;
+                }
             }
             Ui::Signed => {
                 self.qr_index = 0;
@@ -942,18 +1404,26 @@ impl App {
             Ui::KeyConfirm => {
                 self.confirm_count -= 1;
                 if self.confirm_count == 0 {
-                    let mut all_words = Vec::<[u16; MNEMONIC_WORDS], MAX_KEYS>::new();
-                    for (i, k) in self.keys.iter().enumerate() {
-                        if i != self.key_cursor {
-                            let _ = all_words.push(k.words);
+                    let is_ephemeral = self.keys[self.key_cursor].ephemeral;
+                    if !is_ephemeral {
+                        let mut all_words = Vec::<[u16; MNEMONIC_WORDS], MAX_KEYS>::new();
+                        for (i, k) in self.keys.iter().enumerate() {
+                            if i != self.key_cursor && !k.ephemeral {
+                                let _ = all_words.push(k.words);
+                            }
+                        }
+                        if store.save_keys(&all_words).is_err() {
+                            self.set_done(
+                                "FLASH ERROR",
+                                "Failed to save keys",
+                                "Check power & retry",
+                            );
+                            res.redraw = true;
+                            return res;
                         }
                     }
-                    if store.save_keys(&all_words).is_err() {
-                        self.set_done("FLASH ERROR", "Failed to save keys", "Check power & retry");
-                        res.redraw = true;
-                        return res;
-                    }
                     self.keys[self.key_cursor].clear_derived();
+                    self.keys[self.key_cursor].zeroize_words();
                     self.keys.remove(self.key_cursor);
                     if self.key_cursor > self.keys.len() {
                         self.key_cursor = self.keys.len();
@@ -1174,10 +1644,16 @@ impl App {
             Ui::Summary => self.render_summary(display),
             Ui::SighashWarn => self.render_sighash_warn(display),
             Ui::ReviewOut { idx } => self.render_review_out(display, idx),
+            Ui::HighFeeWarn => self.render_high_fee_warn(display),
             Ui::Confirm => self.render_confirm(display),
             Ui::Done => self.render_done(display),
             Ui::Signed => self.render_signed(display),
             Ui::Qr => self.render_qr(display),
+            Ui::Tools => self.render_tools(display),
+            Ui::About => self.render_about(display),
+            Ui::KeyGenEntropy => self.render_keygen_entropy(display),
+            Ui::KeyGenShow => self.render_keygen_show(display),
+            Ui::KeyGenSave => self.render_keygen_save(display),
             Ui::Keys => self.render_keys(display),
             Ui::KeyDetail => self.render_key_detail(display),
             Ui::KeyInfo => self.render_key_info(display),
@@ -1224,7 +1700,7 @@ impl App {
         ui::text_small_center(display, sub.as_str(), 38);
 
         let center = if unlocked > 0 { "LOCK*" } else { "" };
-        ui::draw_footer(display, "NET*", center, "KEYS>");
+        ui::draw_footer(display, "TOOLS*", center, "KEYS>");
     }
 
     fn render_review_sha<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -1304,7 +1780,11 @@ impl App {
         };
         let total = self.review_outputs.len();
         let is_last = idx + 1 >= total;
-        let right_nav = if is_last { "FEE>" } else { "NEXT>" };
+        let right_nav = if is_last {
+            if self.review_high_fee { "!FEE>" } else { "FEE>" }
+        } else {
+            "NEXT>"
+        };
 
         let mut title = String::<16>::new();
         let _ = write!(&mut title, "OUT {}/{}", idx + 1, total);
@@ -1447,8 +1927,39 @@ impl App {
         ui::draw_footer(display, "<BACK", "", right_nav);
     }
 
+    fn render_high_fee_warn<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "! HIGH FEE !", self.net_badge());
+
+        let fee = self.review_fee_sats.unwrap_or(0);
+        let mut amt = String::<24>::new();
+        let _ = write!(&mut amt, "{} BTC", fmt_btc(fee));
+        ui::text_body_center(display, amt.as_str(), 15);
+
+        let mut pill = String::<24>::new();
+        if self.review_in_sats > 0
+            && (fee as u128) * 100 > (self.review_in_sats as u128) * (HIGH_FEE_PCT_NUM as u128)
+        {
+            let tenths = ((fee as u128) * 1000 / (self.review_in_sats as u128)) as u64;
+            let _ = write!(&mut pill, "! {}.{}% OF INPUT !", tenths / 10, tenths % 10);
+        } else {
+            let _ = write!(&mut pill, "! {} SAT FEE !", fee);
+        }
+        ui::draw_warning_pill(display, pill.as_str(), 28);
+        ui::text_small_center(display, "Check fee before signing", 42);
+        ui::draw_footer(display, "<BACK", "", "CONFIRM>");
+    }
+
     fn render_confirm<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
-        ui::begin_frame(display, "CONFIRM SIGN", self.net_badge());
+        if self.review_high_fee {
+            let title = if self.network == Network::Bitcoin {
+                "CONFIRM"
+            } else {
+                "CONFIRM T4"
+            };
+            ui::begin_frame(display, title, "!HIGH FEE!");
+        } else {
+            ui::begin_frame(display, "CONFIRM SIGN", self.net_badge());
+        }
 
         let in_s = fmt_btc(self.review_in_sats);
         let out_s = fmt_btc(self.review_out_sats);
@@ -1536,6 +2047,142 @@ impl App {
         }
     }
 
+    fn render_tools<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "TOOLS", self.net_badge());
+
+        let start = self.tools_cursor.saturating_sub(2);
+        for slot in 0..3 {
+            let idx = start + slot;
+            if idx >= TOOLS_MENU_ITEMS {
+                break;
+            }
+            let y = 14 + (slot as i32) * 13;
+            let selected = idx == self.tools_cursor;
+            let (left, right) = match idx {
+                0 => (
+                    "Network",
+                    if self.network == Network::Bitcoin {
+                        "MAIN>T4"
+                    } else {
+                        "T4>MAIN"
+                    },
+                ),
+                1 => ("Key Generator", "offline"),
+                2 => ("Lock & Wipe", "reboot"),
+                _ => ("About", "info"),
+            };
+            ui::draw_menu_row(display, y, left, right, selected);
+        }
+
+        let left_nav = if self.tools_cursor == 0 {
+            "<HOME"
+        } else {
+            "<UP"
+        };
+        let right_nav = if self.tools_cursor + 1 < TOOLS_MENU_ITEMS {
+            "DOWN>"
+        } else {
+            ""
+        };
+        ui::draw_footer(display, left_nav, "OPEN", right_nav);
+    }
+
+    fn render_about<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "BTCSIGNER", "ABOUT");
+        ui::text_small_center(display, "RP2040 Offline Signer", 16);
+        ui::text_small_center(display, "Sleep: 2m | Lock: 5m", 28);
+        let mut info = String::<28>::new();
+        let _ = write!(
+            &mut info,
+            "Net: {} | Keys: {}/{}",
+            self.net_badge(),
+            self.keys.len(),
+            MAX_KEYS
+        );
+        ui::text_small_center(display, info.as_str(), 40);
+        ui::draw_footer(display, "<BACK", "", "");
+    }
+
+    fn render_keygen_entropy<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut badge = String::<12>::new();
+        let _ = write!(&mut badge, "{}/{}", self.keygen_flips, KEYGEN_TARGET_FLIPS);
+        ui::begin_frame(display, "KEY GENERATOR", badge.as_str());
+
+        ui::draw_progress_bar(
+            display,
+            6,
+            15,
+            116,
+            9,
+            self.keygen_flips as u32,
+            KEYGEN_TARGET_FLIPS as u32,
+        );
+
+        if self.keygen_flips == 0 {
+            ui::text_small_center(display, "Flip: BACK=0  NEXT=1", 28);
+        } else {
+            let mut bits_line = String::<24>::new();
+            let _ = write!(&mut bits_line, "Bits: {}", self.keygen_bits.as_str());
+            ui::text_small_center(display, bits_line.as_str(), 28);
+        }
+
+        if self.keygen_flips >= KEYGEN_MIN_FLIPS {
+            ui::text_small_center(display, "Ready! OK=gen or more", 40);
+            ui::draw_footer_cta(display, "0/ESC*", "GEN", "1");
+        } else {
+            ui::text_small_center(display, "Min 32 flips (+ROSC)", 40);
+            ui::draw_footer(display, "0/ESC*", "", "1");
+        }
+    }
+
+    fn render_keygen_show<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut badge = String::<12>::new();
+        let _ = write!(&mut badge, "{}/{}", self.keygen_idx + 1, MNEMONIC_WORDS);
+        ui::begin_frame(display, "NEW SEED", badge.as_str());
+
+        let word = wordlist::index_to_word(self.keygen_words[self.keygen_idx as usize])
+            .unwrap_or("?");
+        ui::text_hero_center(display, word, 19);
+        ui::text_small_center(display, "Write down on paper", 40);
+
+        let left = if self.keygen_idx == 0 {
+            "<CANCEL"
+        } else {
+            "<PREV"
+        };
+        let right = if (self.keygen_idx as usize) + 1 == MNEMONIC_WORDS {
+            "DONE>"
+        } else {
+            "NEXT>"
+        };
+        ui::draw_footer(display, left, "", right);
+    }
+
+    fn render_keygen_save<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "SAVE NEW KEY?", "BIP39");
+        for idx in 0..KEYGEN_SAVE_ITEMS {
+            let y = 14 + (idx as i32) * 13;
+            let selected = idx == self.keygen_save_cursor;
+            let (left, right) = match idx {
+                0 => ("Save to Flash", "persist"),
+                1 => ("RAM only", "no flash"),
+                _ => ("Discard", "paper"),
+            };
+            ui::draw_menu_row(display, y, left, right, selected);
+        }
+        let left_nav = if self.keygen_save_cursor == 0 {
+            "<WORDS"
+        } else {
+            "<UP"
+        };
+        let right_nav = if self.keygen_save_cursor + 1 < KEYGEN_SAVE_ITEMS {
+            "DOWN>"
+        } else {
+            ""
+        };
+        ui::draw_footer(display, left_nav, "SELECT", right_nav);
+    }
+
     fn render_keys<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         let mut badge = String::<12>::new();
         let _ = write!(&mut badge, "{}/{}", self.keys.len(), MAX_KEYS);
@@ -1554,10 +2201,11 @@ impl App {
                 let mut left = String::<24>::new();
                 let lbl = self.keys[entry].label.as_str();
                 let _ = write!(&mut left, "{}: {}", entry + 1, &lbl[..12.min(lbl.len())]);
-                let right = if self.keys[entry].derived.is_some() {
-                    "RDY"
-                } else {
-                    "LCK"
+                let right = match (self.keys[entry].ephemeral, self.keys[entry].derived.is_some()) {
+                    (true, true) => "RAM",
+                    (true, false) => "TMP",
+                    (false, true) => "RDY",
+                    (false, false) => "LCK",
                 };
                 ui::draw_menu_row(display, y, left.as_str(), right, selected);
             } else {
@@ -1751,12 +2399,17 @@ impl App {
         }
 
         let left = if self.idx == 0 { "<CANCEL" } else { "<PREV" };
+        let center = if cands.first().is_some_and(|w| *w != cur.as_str()) {
+            "FILL"
+        } else {
+            ""
+        };
         let right = if self.idx as usize == MNEMONIC_WORDS - 1 {
             "SAVE>"
         } else {
             "NEXT>"
         };
-        ui::draw_footer(display, left, "", right);
+        ui::draw_footer(display, left, center, right);
     }
 
     fn render_confirm_delete<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -1764,7 +2417,12 @@ impl App {
         let mut step = String::<24>::new();
         let _ = write!(&mut step, "Press NEXT x{}", self.confirm_count);
         ui::text_body_center(display, step.as_str(), 20);
-        ui::text_small_center(display, "Erases key from flash", 37);
+        let msg = if self.keys[self.key_cursor].ephemeral {
+            "Erases key from RAM"
+        } else {
+            "Erases key from flash"
+        };
+        ui::text_small_center(display, msg, 37);
         ui::draw_footer(display, "<NO", "", "YES>");
     }
 }
@@ -1915,6 +2573,7 @@ struct ReviewInfo {
     in_sats: u64,
     out_sats: u64,
     fee_sats: Option<u64>,
+    high_fee: bool,
     sha_s: String<24>,
     in_count: usize,
     out_count: usize,
@@ -1959,6 +2618,7 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
     } else {
         None
     };
+    let high_fee = fee.is_some_and(|f| is_high_fee(f, total_in));
 
     let digest = Sha256::digest(rx.message());
     let bytes = digest.as_slice();
@@ -2043,6 +2703,7 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
         in_sats: total_in,
         out_sats: total_out,
         fee_sats: fee,
+        high_fee,
         sha_s: sha,
         in_count,
         out_count,
@@ -2055,6 +2716,11 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
         sh_l2,
         outputs,
     })
+}
+
+fn is_high_fee(fee: u64, total_in: u64) -> bool {
+    fee > HIGH_FEE_ABS_SATS
+        || (total_in > 0 && (fee as u128) * 100 > (total_in as u128) * (HIGH_FEE_PCT_NUM as u128))
 }
 
 fn zeroize_string<const N: usize>(s: &mut String<N>) {
@@ -2160,7 +2826,7 @@ mod tests {
         assert!(app.inject_tx_bytes(raw_json.as_bytes()).redraw);
         assert_eq!(app.ui(), Ui::Receiving);
 
-        assert!(app.handle_ok().redraw);
+        assert!(app.handle_ok(&mut store).redraw);
         assert_eq!(app.ui(), Ui::Review);
 
         assert!(app.handle_next(&mut store).redraw);
@@ -2173,7 +2839,7 @@ mod tests {
         assert_eq!(app.review_outputs()[0].kind, ScriptKind::P2tr);
 
         // OK must NOT sign while reviewing outputs!
-        assert!(!app.handle_ok().redraw);
+        assert!(!app.handle_ok(&mut store).redraw);
         assert_eq!(app.ui(), Ui::ReviewOut { idx: 0 });
 
         // Output 1: self P2WPKH
@@ -2203,7 +2869,7 @@ mod tests {
         assert_eq!(app.ui(), Ui::Confirm);
 
         // OK on Confirm signs the transaction
-        let signed = app.handle_ok();
+        let signed = app.handle_ok(&mut store);
         assert!(signed.redraw);
         assert!(signed.signed_log.is_some());
         assert_eq!(app.ui(), Ui::Signed);
@@ -2243,7 +2909,7 @@ mod tests {
         assert!(fb.lit > 100);
 
         // Long-press OK on Idle wipes secrets & requests reset
-        app.handle_ok();
+        app.handle_ok(&mut store);
         assert_eq!(app.ui(), Ui::Idle);
         let r0 = app.poll_buttons(false, true, false, 1_000_000, &mut store);
         assert!(!r0.request_reset);
@@ -2254,11 +2920,11 @@ mod tests {
     }
 
     #[test]
-    fn morse_mnemonic_completion_digit_and_next() {
+    fn morse_mnemonic_completion_digit_ok_fill_and_next() {
         let mut store = MemStore::new();
         let mut app = App::new(&[]);
         app.handle_next(&mut store); // -> Keys (+ Add new key)
-        app.handle_ok(); // -> AddingKey (word 1/12)
+        app.handle_ok(&mut store); // -> AddingKey (word 1/12)
         assert_eq!(app.ui(), Ui::AddingKey);
 
         let mut t: u64 = 100_000;
@@ -2293,12 +2959,180 @@ mod tests {
         app.handle_next(&mut store);
         assert_eq!(app.idx, 1);
 
-        // Tap 'a' (.-) then NEXT -> auto-completes candidate #1 ("abandon")
+        // Tap 'a' (.-) then OK -> fills candidate #1 ("abandon") WITHOUT advancing!
         tap(&mut app, 60, 60);
         tap(&mut app, 180, 600);
         assert_eq!(app.words[1].as_str(), "a");
-        app.handle_next(&mut store);
+        assert!(app.handle_ok(&mut store).redraw);
         assert_eq!(app.words[1].as_str(), "abandon");
+        assert_eq!(app.idx, 1);
+        // Pressing OK again when already exact is a no-op
+        assert!(!app.handle_ok(&mut store).redraw);
+
+        // NEXT advances to word 3/12
+        app.handle_next(&mut store);
         assert_eq!(app.idx, 2);
+
+        // Tap 'a' (.-) then NEXT -> auto-completes candidate #1 ("abandon") AND advances
+        tap(&mut app, 60, 60);
+        tap(&mut app, 180, 600);
+        app.handle_next(&mut store);
+        assert_eq!(app.words[2].as_str(), "abandon");
+        assert_eq!(app.idx, 3);
+    }
+
+    #[test]
+    fn bip39_entropy_zero_vector_matches_abandon_about() {
+        let idx = bip39::entropy_to_indices_12(&[0u8; 16]);
+        assert_eq!(idx, abandon_indices());
+        assert!(bip39::verify_checksum_12(&idx));
+    }
+
+    #[test]
+    fn idle_screen_off_wake_swallow_and_auto_lock() {
+        let mut store = MemStore::new();
+        let mut app = App::new(&[]);
+        app.add_mnemonic_indices(abandon_indices(), &mut store)
+            .unwrap();
+        app.unlock_key_direct(0, "").unwrap();
+        assert_eq!(app.unlocked_count(), 1);
+
+        // First tick records initial timestamp.
+        let r0 = app.tick_idle(1_000_000);
+        assert!(!app.is_screen_off());
+        assert_eq!(r0.display_power, None);
+
+        // After 2 minutes -> screen turns off, key still unlocked.
+        let r1 = app.tick_idle(1_000_000 + SCREEN_OFF_MICROS);
+        assert!(app.is_screen_off());
+        assert_eq!(r1.display_power, Some(false));
+        assert_eq!(app.unlocked_count(), 1);
+
+        // Pressing NEXT while screen is off wakes OLED and SWALLOWS the press
+        // (stays on Idle, does NOT jump to Keys!).
+        let wake = app.poll_buttons(false, false, true, 1_000_000 + SCREEN_OFF_MICROS + 50_000, &mut store);
+        assert!(!app.is_screen_off());
+        assert_eq!(wake.display_power, Some(true));
+        assert!(wake.redraw);
+        assert_eq!(app.ui(), Ui::Idle);
+        // Holding NEXT while still in wake_swallow does nothing
+        let held = app.poll_buttons(false, false, true, 1_000_000 + SCREEN_OFF_MICROS + 100_000, &mut store);
+        assert!(!held.redraw);
+        assert_eq!(app.ui(), Ui::Idle);
+        // Release NEXT clears wake_swallow
+        app.poll_buttons(false, false, false, 1_000_000 + SCREEN_OFF_MICROS + 120_000, &mut store);
+
+        // Now after 5 minutes of inactivity from last activity -> auto-locks & wipes RAM!
+        let lock_t = 1_000_000 + SCREEN_OFF_MICROS + 120_000 + AUTO_LOCK_MICROS;
+        let r2 = app.tick_idle(lock_t);
+        assert!(app.is_screen_off());
+        assert_eq!(r2.display_power, Some(false));
+        assert_eq!(app.unlocked_count(), 0);
+        assert_eq!(app.key_count(), 1); // persistent key kept on flash
+    }
+
+    #[test]
+    fn tools_menu_keygen_ram_only_and_high_fee_warn() {
+        let mut store = MemStore::new();
+        let mut app = App::new(&[]);
+        app.feed_entropy(b"test-hardware-rosc-entropy-1234");
+
+        // Long-press BACK on Idle opens Tools menu
+        app.poll_buttons(true, false, false, 100_000, &mut store);
+        app.poll_buttons(true, false, false, 950_000, &mut store);
+        app.poll_buttons(false, false, false, 1_000_000, &mut store);
+        assert_eq!(app.ui(), Ui::Tools);
+
+        // Item 0: toggle network MAIN -> TEST4 -> MAIN
+        assert_eq!(app.network(), Network::Bitcoin);
+        app.handle_ok(&mut store);
+        assert_eq!(app.network(), Network::Testnet4);
+        app.handle_ok(&mut store);
+        assert_eq!(app.network(), Network::Bitcoin);
+
+        // Item 1: Key Generator
+        app.handle_next(&mut store);
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::KeyGenEntropy);
+        assert!(app.needs_entropy());
+
+        // OK before 32 flips does nothing
+        assert!(!app.handle_ok(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::KeyGenEntropy);
+
+        // Feed 32 coin flips
+        for i in 0..32u64 {
+            app.push_keygen_bit((i % 2) == 0, 2_000_000 + i * 10_000);
+        }
+        assert_eq!(app.ui(), Ui::KeyGenEntropy);
+        // Now OK generates valid 12-word BIP39 mnemonic
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::KeyGenShow);
+        assert!(bip39::verify_checksum_12(&app.keygen_words));
+
+        // Walk through 12 words -> KeyGenSave
+        for _ in 0..12 {
+            app.handle_next(&mut store);
+        }
+        assert_eq!(app.ui(), Ui::KeyGenSave);
+
+        // Pick RAM only (index 1) -> added to app.keys, NOT saved to Flash store!
+        app.handle_next(&mut store);
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::KeyDetail);
+        assert_eq!(app.key_count(), 1);
+        assert_eq!(store.saved.len(), 0);
+        assert_eq!(app.key_words().len(), 0);
+
+        // Unlock ephemeral key and test High-Fee warning flow
+        app.unlock_key_direct(0, "").unwrap();
+        let sk = app.keys[0].derived.as_ref().unwrap().secret;
+        let own_key = LoadedKey::from_secret(sk, Network::Bitcoin).unwrap();
+        let ext_key = LoadedKey::from_secret([0x42; 32], Network::Bitcoin).unwrap();
+
+        // Back to Idle
+        app.handle_back(); // Keys
+        app.handle_back(); // Idle
+        assert_eq!(app.ui(), Ui::Idle);
+
+        let tx_json = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: AString::new(),
+                script_sig_items: vec![],
+                witness: vec![],
+                prev_script_pub_key: Some(encode_hex(own_key.p2wpkh_script().as_bytes())),
+                prev_amount: Some(1_000_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 800_000, // fee = 200,000 sat (20% and > 100k sat)
+                script_pub_key: encode_hex(ext_key.p2tr_script().as_bytes()),
+            }],
+        };
+        let raw_json = tx_json.to_minified_json().unwrap();
+        app.inject_tx_bytes(raw_json.as_bytes());
+        app.handle_ok(&mut store); // Review
+        app.handle_next(&mut store); // Summary
+        app.handle_next(&mut store); // ReviewOut(0)
+        app.handle_next(&mut store); // HighFeeWarn!
+        assert_eq!(app.ui(), Ui::HighFeeWarn);
+        // OK must NOT sign on HighFeeWarn
+        assert!(!app.handle_ok(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::HighFeeWarn);
+        // NEXT advances to Confirm; BACK goes back to HighFeeWarn
+        app.handle_next(&mut store);
+        assert_eq!(app.ui(), Ui::Confirm);
+        app.handle_back();
+        assert_eq!(app.ui(), Ui::HighFeeWarn);
+
+        // wipe_secrets removes the ephemeral RAM-only key completely
+        app.wipe_secrets();
+        assert_eq!(app.key_count(), 0);
     }
 }
