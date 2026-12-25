@@ -1,5 +1,6 @@
 import init, {
   address_to_script,
+  apply_sig_patch_to_tx_json,
   build_op_return_hex,
   build_op_return_utf8,
   compile_script_steps,
@@ -19,6 +20,7 @@ import init, {
 } from './wasm/btcsigner_wasm'
 import type {
   AddressScriptResult,
+  ApplyPatchResult,
   BuiltScriptResult,
   DecodedWithJson,
   DryRunReport,
@@ -117,6 +119,14 @@ export function signPartialTxJson(
       JSON.stringify(sighashCodes),
     ),
   )
+}
+
+export function applySigPatchToTxJson(
+  txJson: TxJson,
+  patchText: string,
+  network: NetworkId,
+): ApplyPatchResult {
+  return JSON.parse(apply_sig_patch_to_tx_json(JSON.stringify(txJson), patchText, network))
 }
 
 export function decodeRawTxHex(txHex: string, network: NetworkId): DecodedWithJson {

@@ -19,9 +19,10 @@ import java.security.MessageDigest
 
 /**
  * Scans a sequence of QR codes emitted by the Pico offline signer and
- * reassembles them into the signed Bitcoin transaction hex.
+ * reassembles them into either a signed Bitcoin transaction hex (`BTC1`)
+ * or a compact signature patch (`BTCP1`).
  *
- * Each QR payload is `BTC1<i>/<n>/<sha16>/<HEX>` (see `pico/src/qr.rs`).
+ * Each QR payload is `(BTC1|BTCP1)<i>/<n>/<sha16>/<HEX>` (see `crates/btcsigner-pico-app/src/qr.rs`).
  */
 class MainActivity : AppCompatActivity() {
 
@@ -42,6 +43,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Collected chunk data hex, keyed by 1-based chunk index. */
     private val chunks = mutableMapOf<Int, String>()
+    private var expectedMagic: String? = null
     private var totalChunks: Int? = null
     private var expectedChecksum: String? = null
 
@@ -109,6 +111,7 @@ class MainActivity : AppCompatActivity() {
     private fun reset() {
         finished = false
         chunks.clear()
+        expectedMagic = null
         totalChunks = null
         expectedChecksum = null
         binding.statusText.setText(R.string.status_ready)
@@ -129,6 +132,13 @@ class MainActivity : AppCompatActivity() {
         val chunk = parseChunk(content)
         if (chunk == null) {
             showError(getString(R.string.error_invalid_qr))
+            relaunchScanner()
+            return
+        }
+
+        val existingMagic = expectedMagic
+        if (existingMagic != null && existingMagic != chunk.magic) {
+            showError(getString(R.string.error_magic_mismatch))
             relaunchScanner()
             return
         }
@@ -159,6 +169,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        expectedMagic = chunk.magic
         totalChunks = chunk.total
         expectedChecksum = chunk.checksum.uppercase()
 
@@ -195,14 +206,21 @@ class MainActivity : AppCompatActivity() {
 
         if (computed.equals(expected, ignoreCase = true)) {
             finished = true
-            binding.statusText.setText(R.string.status_verified)
-            binding.resultText.text = fullHex
+            val isPatch = expectedMagic == MAGIC_PATCH
+            binding.statusText.setText(
+                if (isPatch) R.string.status_patch_verified else R.string.status_verified
+            )
+            binding.resultText.text = if (isPatch) "$MAGIC_PATCH:$fullHex" else fullHex
             binding.resultText.setTextIsSelectable(true)
             binding.checksumText.text = getString(R.string.checksum_summary, total, computed)
             binding.checksumText.visibility = View.VISIBLE
             binding.copyButton.isEnabled = true
             binding.copyButton.setText(R.string.copy)
-            Toast.makeText(this, R.string.toast_verified, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                if (isPatch) R.string.toast_patch_verified else R.string.toast_verified,
+                Toast.LENGTH_LONG
+            ).show()
         } else {
             finished = true
             showError(getString(R.string.error_verification_failed))
@@ -249,6 +267,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private data class ParsedChunk(
+        val magic: String,
         val index: Int,
         val total: Int,
         val checksum: String,
@@ -256,8 +275,12 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun parseChunk(text: String): ParsedChunk? {
-        if (!text.startsWith(MAGIC)) return null
-        val remainder = text.substring(MAGIC.length)
+        val magic = when {
+            text.startsWith(MAGIC_PATCH) -> MAGIC_PATCH
+            text.startsWith(MAGIC_TX) -> MAGIC_TX
+            else -> return null
+        }
+        val remainder = text.substring(magic.length)
         val parts = remainder.split('/')
         if (parts.size != 4) return null
 
@@ -270,7 +293,7 @@ class MainActivity : AppCompatActivity() {
         if (!HEX16.matches(checksum)) return null
         if (hex.isEmpty() || hex.length % 2 != 0 || !HEX.matches(hex)) return null
 
-        return ParsedChunk(index, total, checksum.uppercase(), hex.uppercase())
+        return ParsedChunk(magic, index, total, checksum.uppercase(), hex.uppercase())
     }
 
     private fun hexToBytes(hex: String): ByteArray {
@@ -297,7 +320,8 @@ class MainActivity : AppCompatActivity() {
         MessageDigest.getInstance("SHA-256").digest(data)
 
     companion object {
-        private const val MAGIC = "BTC1"
+        private const val MAGIC_TX = "BTC1"
+        private const val MAGIC_PATCH = "BTCP1"
         private const val SCANNER_RELAUNCH_DELAY_MS = 600L
         private val HEX16 = Regex("[0-9A-Fa-f]{16}")
         private val HEX = Regex("[0-9A-Fa-f]+")

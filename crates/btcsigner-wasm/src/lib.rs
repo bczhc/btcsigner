@@ -8,6 +8,7 @@ use btcsigner_core::decode::{decode_tx_hex, DecodedTx};
 use btcsigner_core::fee::{dust_limit_sat, estimate_tx, TxEstimate};
 use btcsigner_core::key::LoadedKey;
 use btcsigner_core::model::TxJson;
+use btcsigner_core::patch::{apply_sig_patch, SigPatch};
 use btcsigner_core::placeholder::is_sig_placeholder;
 use btcsigner_core::script::{
     address_to_script as core_address_to_script, build_op_return, extract_op_return,
@@ -609,6 +610,45 @@ pub fn sign_partial_tx_json(
         signed_inputs: res.signed_inputs,
         remaining_inputs: res.remaining_inputs,
         complete: res.complete,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyPatchWasmResult {
+    tx_json: TxJson,
+    applied_entries: usize,
+    remaining_slots: usize,
+    remaining_inputs: usize,
+    complete: bool,
+    signed_hex: Option<String>,
+    txid: Option<String>,
+    decoded: Option<DecodedTx>,
+}
+
+#[wasm_bindgen]
+pub fn apply_sig_patch_to_tx_json(
+    tx_json_str: &str,
+    patch_text: &str,
+    network: &str,
+) -> Result<String, JsValue> {
+    let net = parse_network(network).map_err(err_js)?;
+    let tx_json: TxJson = serde_json::from_str(tx_json_str).map_err(err_js)?;
+    let patch = SigPatch::decode_text(patch_text).map_err(err_js)?;
+    let res = apply_sig_patch(&tx_json, &patch).map_err(err_js)?;
+    let decoded = match &res.signed_hex {
+        Some(hex) => Some(decode_tx_hex(hex, net).map_err(err_js)?),
+        None => None,
+    };
+    to_json(&ApplyPatchWasmResult {
+        tx_json: res.tx_json,
+        applied_entries: res.applied_entries,
+        remaining_slots: res.remaining_slots,
+        remaining_inputs: res.remaining_inputs,
+        complete: res.complete,
+        signed_hex: res.signed_hex,
+        txid: res.txid,
+        decoded,
     })
 }
 

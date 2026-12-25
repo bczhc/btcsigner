@@ -12,6 +12,7 @@ pub mod fee;
 pub mod hex_util;
 pub mod key;
 pub mod model;
+pub mod patch;
 pub mod placeholder;
 pub mod script;
 pub mod sign;

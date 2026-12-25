@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { DecodedTx, NetworkId, TxJson } from '../types'
-import { decodeRawTxHex } from '../wasmClient'
+import { applySigPatchToTxJson, decodeRawTxHex } from '../wasmClient'
 import { broadcastTxHex, explorerTxUrl } from '../mempoolApi'
 import { copyToClipboard, downloadTextFile, formatBtc, formatSats, shortHex } from '../utils/format'
 import IconBtn from './IconBtn.vue'
@@ -16,24 +16,51 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:modelValue', v: string): void
   (e: 'inspect', payload: { title: string; hex: string }): void
+  (e: 'loadPartialJson', txJson: TxJson): void
   (e: 'notify', msg: string): void
 }>()
 
 const broadcasting = ref(false)
 const broadcastTxid = ref('')
 const broadcastError = ref('')
+const patchError = ref('')
+
+const isSigPatchInput = computed(() => /^BTCP1:/i.test(props.modelValue.trim()))
 
 watch(
   () => props.modelValue,
   () => {
     broadcastTxid.value = ''
     broadcastError.value = ''
+    patchError.value = ''
   },
 )
 
+function onApplySigPatch() {
+  patchError.value = ''
+  if (!props.draftTxJson) {
+    patchError.value = '请先在左侧载入或构造对应的未签名交易草稿'
+    return
+  }
+  try {
+    const res = applySigPatchToTxJson(props.draftTxJson, props.modelValue.trim(), props.network)
+    emit('loadPartialJson', res.txJson)
+    if (res.complete && res.signedHex) {
+      emit('update:modelValue', res.signedHex)
+      emit('notify', `已合并 ${res.appliedEntries} 条签名，全部签满，已生成可广播交易！`)
+    } else {
+      emit('update:modelValue', '')
+      const rem = Math.max(res.remainingSlots, res.remainingInputs)
+      emit('notify', `已合并 ${res.appliedEntries} 条签名，草稿已更新（还剩 ${rem} 处待签）`)
+    }
+  } catch (e: unknown) {
+    patchError.value = String(e)
+  }
+}
+
 const decodeResult = computed<{ decoded: DecodedTx | null; error: string }>(() => {
   const hex = props.modelValue.trim()
-  if (!hex) return { decoded: null, error: '' }
+  if (!hex || isSigPatchInput.value) return { decoded: null, error: '' }
   try {
     const res = decodeRawTxHex(hex, props.network)
     return { decoded: res.decoded, error: '' }
@@ -147,13 +174,31 @@ async function onBroadcast() {
 
     <div class="card-body">
       <div class="field">
-        <label class="field-label">已签名交易 Hex</label>
+        <label class="field-label">已签名交易 Hex 或签名补丁 (BTCP1:...)</label>
         <textarea
           class="textarea mono"
           rows="4"
           :value="modelValue"
           @input="emit('update:modelValue', ($event.target as HTMLTextAreaElement).value)"
         />
+      </div>
+
+      <div v-if="isSigPatchInput" class="mini-row" style="background: var(--surface-subtle); gap: 8px">
+        <div class="row" style="justify-content: space-between">
+          <strong>检测到轻量签名补丁 (BTCP1)</strong>
+          <span class="badge badge-blue">支持并行/轮流合并</span>
+        </div>
+        <button
+          class="btn btn-primary"
+          style="width: 100%"
+          :disabled="!draftTxJson"
+          @click="onApplySigPatch"
+        >
+          {{ draftTxJson ? '合并签名补丁到当前草稿' : '请先构造或导入未签名草稿' }}
+        </button>
+        <div v-if="patchError" class="alert alert-danger">
+          合并失败：{{ patchError }}
+        </div>
       </div>
 
       <div v-if="decodeResult.error" class="alert alert-danger">

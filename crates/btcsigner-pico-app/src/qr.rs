@@ -36,6 +36,7 @@ const QR_VERSION_MAX: u8 = 9;
 const BUF_LEN: usize = Version::new(QR_VERSION_MAX).buffer_len();
 
 pub const QR_MAGIC: &str = "BTC1";
+pub const QR_PATCH_MAGIC: &str = "BTCP1";
 /// Raw bytes per QR chunk (rendered as `2 * QR_CHUNK_BYTES` hex chars).
 pub const QR_CHUNK_BYTES: usize = 100;
 
@@ -59,7 +60,7 @@ pub fn sha16(data: &[u8]) -> String<16> {
     s
 }
 
-/// Build the printable payload for chunk `index` (0-based) into `out`.
+/// Build the printable payload for chunk `index` (0-based) into `out` using `QR_MAGIC` (`BTC1`).
 pub fn build_payload(
     data: &[u8],
     index: usize,
@@ -67,8 +68,21 @@ pub fn build_payload(
     sha: &str,
     out: &mut String<256>,
 ) {
+    build_payload_with_magic(QR_MAGIC, data, index, total, sha, out);
+}
+
+/// Build the printable payload for chunk `index` (0-based) into `out` with an explicit magic
+/// (`BTC1` for full raw transactions, `BTCP1` for compact signature patches).
+pub fn build_payload_with_magic(
+    magic: &str,
+    data: &[u8],
+    index: usize,
+    total: usize,
+    sha: &str,
+    out: &mut String<256>,
+) {
     out.clear();
-    write!(out, "{}{}/{}", QR_MAGIC, index + 1, total).unwrap();
+    write!(out, "{}{}/{}", magic, index + 1, total).unwrap();
     write!(out, "/{}", sha).unwrap();
     out.push('/').unwrap();
     let start = index * QR_CHUNK_BYTES;

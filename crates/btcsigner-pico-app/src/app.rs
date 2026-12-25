@@ -17,8 +17,9 @@ use alloc::vec::Vec as AVec;
 use core::fmt::Write as _;
 
 use bitcoin::consensus::encode::serialize;
-use bitcoin::{EcdsaSighashType, Network, ScriptBuf};
+use bitcoin::{Network, ScriptBuf};
 use btcsigner_core::hex_util::parse_hex;
+use btcsigner_core::patch::sign_to_patch;
 use btcsigner_core::script::{inspect_script, ScriptKind};
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::DrawTarget;
@@ -260,9 +261,11 @@ pub struct App {
     review_in_count: usize,
     review_out_count: usize,
     review_sign: usize,
+    review_part: usize,
     review_script: usize,
     review_keep: usize,
     review_unrec: usize,
+    review_is_partial: bool,
     review_non_all_sh: usize,
     review_sh_l1: String<32>,
     review_sh_l2: String<32>,
@@ -272,6 +275,12 @@ pub struct App {
     bad_mnemonic_title: String<24>,
     signed_raw: AVec<u8>,
     signed_sha: String<16>,
+    signed_patch_raw: AVec<u8>,
+    signed_patch_sha: String<16>,
+    signed_is_partial: bool,
+    signed_use_patch: bool,
+    signed_slots: usize,
+    signed_rem_slots: usize,
     txid: String<64>,
     qr_total: usize,
     qr_index: usize,
@@ -321,9 +330,11 @@ impl App {
             review_in_count: 0,
             review_out_count: 0,
             review_sign: 0,
+            review_part: 0,
             review_script: 0,
             review_keep: 0,
             review_unrec: 0,
+            review_is_partial: false,
             review_non_all_sh: 0,
             review_sh_l1: String::new(),
             review_sh_l2: String::new(),
@@ -333,6 +344,12 @@ impl App {
             bad_mnemonic_title: String::new(),
             signed_raw: AVec::new(),
             signed_sha: String::new(),
+            signed_patch_raw: AVec::new(),
+            signed_patch_sha: String::new(),
+            signed_is_partial: false,
+            signed_use_patch: false,
+            signed_slots: 0,
+            signed_rem_slots: 0,
             txid: String::new(),
             qr_total: 0,
             qr_index: 0,
@@ -435,6 +452,8 @@ impl App {
         self.words.clear();
         zeroize_bytes(&mut self.signed_raw);
         self.signed_raw.clear();
+        zeroize_bytes(&mut self.signed_patch_raw);
+        self.signed_patch_raw.clear();
         self.review_outputs.clear();
         self.clear_keygen_buffers();
     }
@@ -1032,9 +1051,12 @@ impl App {
                             self.review_in_count = r.in_count;
                             self.review_out_count = r.out_count;
                             self.review_sign = r.sign_count;
+                            self.review_part = r.part_count;
                             self.review_script = r.script_count;
                             self.review_keep = r.keep_count;
                             self.review_unrec = r.unrec_count;
+                            self.review_is_partial =
+                                (r.sign_count > 0 || r.part_count > 0) && (r.part_count > 0 || r.unrec_count > 0);
                             self.review_non_all_sh = r.non_all_sh_count;
                             self.review_sh_l1 = r.sh_l1;
                             self.review_sh_l2 = r.sh_l2;
@@ -1054,27 +1076,45 @@ impl App {
                 }
             },
             Ui::Confirm => match do_sign(&self.rx, &self.keys, self.network) {
-                Ok((raw, hex, txid)) => {
-                    self.signed_raw = raw;
-                    self.signed_sha = qr::sha16(&self.signed_raw);
-                    self.txid = txid.clone();
-                    self.qr_total = qr::chunk_count(self.signed_raw.len());
+                Ok(out) => {
+                    self.signed_is_partial = out.is_partial;
+                    self.signed_use_patch = out.is_partial;
+                    self.signed_slots = out.signed_slots;
+                    self.signed_rem_slots = out.remaining_slots;
+                    self.signed_patch_sha = qr::sha16(&out.patch_raw);
+                    self.signed_patch_raw = out.patch_raw;
+                    if let Some(full) = out.full_raw {
+                        self.signed_sha = qr::sha16(&full);
+                        self.signed_raw = full;
+                    } else {
+                        self.signed_sha.clear();
+                        self.signed_raw = AVec::new();
+                    }
+                    self.txid = out.txid.clone();
+                    self.qr_total = self.active_qr_total();
                     self.qr_index = 0;
                     self.ui = Ui::Signed;
                     res.redraw = true;
-                    res.signed_log = Some((hex, txid));
+                    res.signed_log = Some((out.log_text, out.txid));
                 }
                 Err(e) => {
                     self.set_done("SIGN FAILED", e.as_str(), "");
                     res.redraw = true;
                 }
             },
-            Ui::Signed | Ui::Qr => {
-                self.rx.reset();
-                self.rx_errors = None;
-                self.review_outputs.clear();
-                self.signed_raw = AVec::new();
-                self.ui = Ui::Idle;
+            Ui::Signed => {
+                if !self.signed_is_partial {
+                    self.signed_use_patch = !self.signed_use_patch;
+                    self.qr_total = self.active_qr_total();
+                    self.qr_index = 0;
+                    res.redraw = true;
+                } else {
+                    self.clear_signed_and_idle();
+                    res.redraw = true;
+                }
+            }
+            Ui::Qr => {
+                self.clear_signed_and_idle();
                 res.redraw = true;
             }
             Ui::Done => {
@@ -1229,11 +1269,7 @@ impl App {
                 res.redraw = true;
             }
             Ui::Signed => {
-                self.rx.reset();
-                self.rx_errors = None;
-                self.review_outputs.clear();
-                self.signed_raw = AVec::new();
-                self.ui = Ui::Idle;
+                self.clear_signed_and_idle();
                 res.redraw = true;
             }
             Ui::Qr => {
@@ -1369,6 +1405,7 @@ impl App {
             }
             Ui::Signed => {
                 self.qr_index = 0;
+                self.qr_total = self.active_qr_total();
                 self.ui = Ui::Qr;
                 res.redraw = true;
             }
@@ -1618,6 +1655,27 @@ impl App {
         }
     }
 
+    fn active_qr_total(&self) -> usize {
+        if self.signed_use_patch || self.signed_is_partial {
+            qr::chunk_count(self.signed_patch_raw.len())
+        } else {
+            qr::chunk_count(self.signed_raw.len())
+        }
+    }
+
+    fn clear_signed_and_idle(&mut self) {
+        self.rx.reset();
+        self.rx_errors = None;
+        self.review_outputs.clear();
+        zeroize_bytes(&mut self.signed_raw);
+        self.signed_raw = AVec::new();
+        zeroize_bytes(&mut self.signed_patch_raw);
+        self.signed_patch_raw = AVec::new();
+        self.signed_is_partial = false;
+        self.signed_use_patch = false;
+        self.ui = Ui::Idle;
+    }
+
     fn net_badge(&self) -> &'static str {
         if self.network == Network::Bitcoin {
             "MAIN"
@@ -1724,20 +1782,24 @@ impl App {
         ui::begin_frame(display, "TX SUMMARY", badge.as_str());
 
         let mut l0 = String::<24>::new();
-        if self.review_script > 0 {
+        if self.review_part > 0 {
+            let _ = write!(&mut l0, "Sign: {}  Part: {}", self.review_sign, self.review_part);
+        } else if self.review_script > 0 {
             let _ = write!(&mut l0, "Sign: {} ({} scr)", self.review_sign, self.review_script);
         } else {
             let _ = write!(&mut l0, "Sign: {}   Keep: {}", self.review_sign, self.review_keep);
         }
         ui::text_body(display, l0.as_str(), 2, 15);
 
-        if self.review_script > 0 {
+        if self.review_part > 0 || self.review_script > 0 {
             let mut l1 = String::<24>::new();
-            let _ = write!(&mut l1, "Keep: {}", self.review_keep);
+            let _ = write!(&mut l1, "Keep: {}  NoKey: {}", self.review_keep, self.review_unrec);
             ui::text_body(display, l1.as_str(), 2, 27);
         }
 
-        if self.review_unrec > 0 {
+        if self.review_is_partial {
+            ui::draw_warning_pill(display, "PARTIAL SIGN (BTCP1)", 40);
+        } else if self.review_unrec > 0 {
             let mut warn = String::<24>::new();
             let _ = write!(&mut warn, "! NO-KEY: {} !", self.review_unrec);
             ui::draw_warning_pill(display, warn.as_str(), 40);
@@ -1951,12 +2013,16 @@ impl App {
 
     fn render_confirm<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         if self.review_high_fee {
-            let title = if self.network == Network::Bitcoin {
+            let title = if self.review_is_partial {
+                "PARTIAL"
+            } else if self.network == Network::Bitcoin {
                 "CONFIRM"
             } else {
                 "CONFIRM T4"
             };
             ui::begin_frame(display, title, "!HIGH FEE!");
+        } else if self.review_is_partial {
+            ui::begin_frame(display, "PARTIAL SIGN", self.net_badge());
         } else {
             ui::begin_frame(display, "CONFIRM SIGN", self.net_badge());
         }
@@ -2001,34 +2067,69 @@ impl App {
     }
 
     fn render_signed<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        if self.signed_is_partial {
+            ui::begin_frame(display, "PARTIAL SIGN", self.net_badge());
+            let mut counts = String::<24>::new();
+            let _ = write!(
+                &mut counts,
+                "Sigs: {}  Rem: {}",
+                self.signed_slots, self.signed_rem_slots
+            );
+            ui::text_body_center(display, counts.as_str(), 18);
+
+            let mut chunks = String::<28>::new();
+            let _ = write!(&mut chunks, "Patch QR: {} (BTCP1)", self.active_qr_total());
+            ui::text_small_center(display, chunks.as_str(), 36);
+
+            ui::draw_footer_cta(display, "<HOME", "DONE", "QR>");
+            return;
+        }
+
         ui::begin_frame(display, "TX SIGNED", self.net_badge());
-        ui::text_small(display, "TXID (first 16 hex):", 2, 14);
 
         let t = self.txid.as_str();
-        let mut grouped = String::<24>::new();
+        let mut txid_line = String::<28>::new();
         if t.len() >= 16 {
-            let _ = write!(&mut grouped, "{} {}", &t[..8], &t[8..16]);
+            let _ = write!(&mut txid_line, "ID: {} {}", &t[..8], &t[8..16]);
         } else {
-            let _ = grouped.push_str(t);
+            let _ = write!(&mut txid_line, "ID: {}", t);
         }
-        ui::text_body_center(display, grouped.as_str(), 26);
+        ui::text_small_center(display, txid_line.as_str(), 14);
 
-        let mut chunks = String::<24>::new();
-        let _ = write!(&mut chunks, "QR chunks: {}", self.qr_total);
-        ui::text_small_center(display, chunks.as_str(), 41);
+        let mode_line = if self.signed_use_patch {
+            "Mode: PATCH (BTCP1)"
+        } else {
+            "Mode: FULL (BTC1)"
+        };
+        ui::text_body_center(display, mode_line, 26);
 
-        ui::draw_footer_cta(display, "<HOME", "DONE", "QR>");
+        let mut chunks = String::<28>::new();
+        let _ = write!(&mut chunks, "QR: {}  (OK=switch)", self.active_qr_total());
+        ui::text_small_center(display, chunks.as_str(), 40);
+
+        let center = if self.signed_use_patch { "FULL" } else { "PATCH" };
+        ui::draw_footer(display, "<HOME", center, "QR>");
     }
 
     fn render_qr<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let use_patch = self.signed_use_patch || self.signed_is_partial;
+        let (magic, data, sha, title) = if use_patch {
+            (
+                qr::QR_PATCH_MAGIC,
+                self.signed_patch_raw.as_slice(),
+                self.signed_patch_sha.as_str(),
+                "PATCH",
+            )
+        } else {
+            (
+                qr::QR_MAGIC,
+                self.signed_raw.as_slice(),
+                self.signed_sha.as_str(),
+                "SIGNED",
+            )
+        };
         let mut payload = String::<256>::new();
-        qr::build_payload(
-            &self.signed_raw,
-            self.qr_index,
-            self.qr_total,
-            self.signed_sha.as_str(),
-            &mut payload,
-        );
+        qr::build_payload_with_magic(magic, data, self.qr_index, self.qr_total, sha, &mut payload);
         let mut page = String::<16>::new();
         let _ = write!(&mut page, "{}/{}", self.qr_index + 1, self.qr_total);
         let nav = if self.qr_index + 1 < self.qr_total {
@@ -2039,7 +2140,7 @@ impl App {
         if let Err(e) = qr::render_lines(
             display,
             payload.as_str(),
-            &["SIGNED", page.as_str(), "", "OK=done", nav],
+            &[title, page.as_str(), "", "OK=done", nav],
         ) {
             ui::begin_frame(display, "QR ERROR", "");
             ui::text_body_center(display, e.as_str(), 26);
@@ -2529,14 +2630,19 @@ fn render_errors<D: DrawTarget<Color = BinaryColor>>(
     ui::draw_footer_cta(display, "<CANCEL", "RETRY", "");
 }
 
-fn do_sign(
-    rx: &FrameRx,
-    keys: &[KeyEntry],
-    network: Network,
-) -> Result<(AVec<u8>, AString, String<64>)> {
+struct SignedOutput {
+    full_raw: Option<AVec<u8>>,
+    patch_raw: AVec<u8>,
+    is_partial: bool,
+    signed_slots: usize,
+    remaining_slots: usize,
+    txid: String<64>,
+    log_text: AString,
+}
+
+fn do_sign(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<SignedOutput> {
     let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
     let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
-    let mut tx = tx_json.to_transaction()?;
     let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
     for k in keys {
         if let Some(d) = k.derived.as_ref() {
@@ -2546,19 +2652,42 @@ fn do_sign(
     if loaded.is_empty() {
         return Err(Error::msg("no unlocked key"));
     }
-    let outcome = sign::sign_all(&tx_json, &mut tx, &loaded, EcdsaSighashType::All)?;
-    if !outcome.unrecognized.is_empty() {
-        return Err(Error::msg("key not found"));
-    }
 
-    let raw = serialize(&tx);
-    let mut hex = AString::with_capacity(raw.len() * 2);
-    for &b in &raw {
-        let _ = write!(&mut hex, "{:02x}", b);
+    let patch_out = sign_to_patch(&tx_json, &loaded, &[])?;
+    let patch_raw = patch_out.patch.encode()?;
+
+    if patch_out.complete {
+        let tx = patch_out.updated_tx_json.to_transaction()?;
+        let raw = serialize(&tx);
+        let mut hex = AString::with_capacity(raw.len() * 2);
+        for &b in &raw {
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        let mut txid = String::<64>::new();
+        let _ = write!(&mut txid, "{}", tx.compute_txid());
+        Ok(SignedOutput {
+            full_raw: Some(raw),
+            patch_raw,
+            is_partial: false,
+            signed_slots: patch_out.signed_slots,
+            remaining_slots: 0,
+            txid,
+            log_text: hex,
+        })
+    } else {
+        let log_text = patch_out.patch.encode_text()?;
+        let mut txid = String::<64>::new();
+        let _ = txid.push_str("PARTIAL");
+        Ok(SignedOutput {
+            full_raw: None,
+            patch_raw,
+            is_partial: true,
+            signed_slots: patch_out.signed_slots,
+            remaining_slots: patch_out.remaining_slots.max(patch_out.remaining_inputs),
+            txid,
+            log_text,
+        })
     }
-    let mut txid = String::<64>::new();
-    let _ = write!(&mut txid, "{}", tx.compute_txid());
-    Ok((raw, hex, txid))
 }
 
 pub fn fmt_btc(sats: u64) -> String<24> {
@@ -2578,6 +2707,7 @@ struct ReviewInfo {
     in_count: usize,
     out_count: usize,
     sign_count: usize,
+    part_count: usize,
     script_count: usize,
     keep_count: usize,
     unrec_count: usize,
@@ -2661,6 +2791,7 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
 
     let inspections = sign::inspect_inputs(&tx_json, &loaded, network);
     let mut sign_count = 0usize;
+    let mut part_count = 0usize;
     let mut script_count = 0usize;
     let mut keep_count = 0usize;
     let mut unrec_count = 0usize;
@@ -2672,9 +2803,12 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
                     script_count += 1;
                 }
             }
+            sign::InputMatchStatus::PartialKey { .. } => {
+                part_count += 1;
+                script_count += 1;
+            }
             sign::InputMatchStatus::Satisfied => keep_count += 1,
             sign::InputMatchStatus::MissingKey { .. }
-            | sign::InputMatchStatus::PartialKey { .. }
             | sign::InputMatchStatus::Unsupported { .. } => unrec_count += 1,
             sign::InputMatchStatus::InvalidScript { error } => {
                 return Err(Error::owned(error.clone()));
@@ -2708,6 +2842,7 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
         in_count,
         out_count,
         sign_count,
+        part_count,
         script_count,
         keep_count,
         unrec_count,
@@ -2873,6 +3008,14 @@ mod tests {
         assert!(signed.redraw);
         assert!(signed.signed_log.is_some());
         assert_eq!(app.ui(), Ui::Signed);
+        assert!(!app.signed_is_partial);
+        assert!(!app.signed_use_patch);
+
+        // OK on Signed (when complete) toggles between FULL (BTC1) and PATCH (BTCP1)
+        assert!(app.handle_ok(&mut store).redraw);
+        assert!(app.signed_use_patch);
+        assert!(app.handle_ok(&mut store).redraw);
+        assert!(!app.signed_use_patch);
 
         struct SimFb {
             lit: usize,

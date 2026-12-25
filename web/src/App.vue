@@ -947,6 +947,7 @@ function resetTx() {
           :api-base-url="apiBaseUrl"
           :draft-tx-json="built.txJson"
           @inspect="openScriptInspector"
+          @load-partial-json="onLoadPartialJson"
           @notify="notify"
         />
       </aside>

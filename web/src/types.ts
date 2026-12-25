@@ -291,6 +291,17 @@ export interface DryRunReport {
   summary: DryRunSummary
 }
 
+export interface ApplyPatchResult {
+  txJson: TxJson
+  appliedEntries: number
+  remainingSlots: number
+  remainingInputs: number
+  complete: boolean
+  signedHex: string | null
+  txid: string | null
+  decoded: DecodedTx | null
+}
+
 export interface DecodedInput {
   index: number
   txid: string

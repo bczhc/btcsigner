@@ -432,9 +432,12 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     // 16. Confirm
     app.handle_next(&mut store);
     save_screen(&app, &mut display, settings, dir, "16_confirm.png");
-    // 17. Signed
+    // 17. Signed (FULL mode) + 17b. Signed (PATCH mode toggle)
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "17_signed.png");
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "29_signed_patch_mode.png");
+    app.handle_ok(&mut store); // back to FULL mode
     // 18. QR
     app.handle_next(&mut store);
     save_screen(&app, &mut display, settings, dir, "18_qr.png");

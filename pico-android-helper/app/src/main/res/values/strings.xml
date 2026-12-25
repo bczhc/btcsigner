@@ -6,6 +6,7 @@
     <string name="status_scanned">Scanned chunk %1$d.</string>
     <string name="status_duplicate">Chunk %1$d already scanned.</string>
     <string name="status_verified">Checksum verified.</string>
+    <string name="status_patch_verified">Signature patch (BTCP1) verified.</string>
 
     <string name="progress_none">0/0 chunks scanned</string>
     <string name="progress">%1$d/%2$d chunks scanned</string>
@@ -25,9 +26,11 @@
     <string name="scan_prompt_rescan">Scan a missing chunk</string>
 
     <string name="toast_verified">Signed transaction assembled and verified.</string>
+    <string name="toast_patch_verified">Signature patch assembled and verified.</string>
     <string name="toast_copied">Copied to clipboard.</string>
 
     <string name="error_invalid_qr">Invalid QR code - expected a BTC signer chunk.</string>
+    <string name="error_magic_mismatch">QR type mismatch (cannot mix BTC1 and BTCP1 chunks).</string>
     <string name="error_total_mismatch">Chunk says %1$d total, but earlier chunks said %2$d.</string>
     <string name="error_checksum_mismatch">Checksum does not match earlier chunks.</string>
     <string name="error_conflict">Chunk %1$d was already scanned with different data.</string>
