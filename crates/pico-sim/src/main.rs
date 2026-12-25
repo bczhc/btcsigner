@@ -554,6 +554,57 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     save_screen(&app, &mut display, settings, dir, "27_high_fee_warn.png");
     app.handle_next(&mut store); // Confirm (!HIGH FEE!)
     save_screen(&app, &mut display, settings, dir, "28_confirm_high_fee.png");
+
+    // 30..33. Partial Sign (2-of-3 P2WSH multisig where Pico holds only 1 of 2 @sig keys)
+    app.handle_back(); // HighFeeWarn
+    app.handle_back(); // ReviewOut(0)
+    app.handle_back(); // Summary
+    app.handle_back(); // Review
+    app.handle_back(); // Idle
+    let mut ws_bytes = vec![0x52]; // OP_2
+    ws_bytes.extend(btcsigner_core::op_push_bytes(&own.compressed_pubkey_bytes()));
+    ws_bytes.extend(btcsigner_core::op_push_bytes(&ext.compressed_pubkey_bytes()));
+    ws_bytes.push(0x52); // OP_2
+    ws_bytes.push(0xae); // OP_CHECKMULTISIG
+    let ws = bitcoin::ScriptBuf::from_bytes(ws_bytes.clone());
+    let p2wsh_spk = bitcoin::ScriptBuf::new_p2wsh(&ws.wscript_hash());
+    let partial_tx = TxJson {
+        version: 2,
+        lock_time: 0,
+        input: vec![TxInJson {
+            outpoint_tx_id:
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+            outpoint_index: 0,
+            sequence: 0xffff_fffd,
+            script_sig: String::new(),
+            script_sig_items: vec![],
+            witness: vec![
+                String::new(),
+                format!("@sig:{}", own.compressed_pubkey_hex()),
+                format!("@sig:{}", ext.compressed_pubkey_hex()),
+                encode_hex(&ws_bytes),
+            ],
+            prev_script_pub_key: Some(encode_hex(p2wsh_spk.as_bytes())),
+            prev_amount: Some(1_000_000),
+            sighash: None,
+        }],
+        out: vec![TxOutJson {
+            amount: 990_000,
+            script_pub_key: encode_hex(own.p2wpkh_script().as_bytes()),
+        }],
+    };
+    let p_json = partial_tx.to_minified_json().unwrap();
+    app.inject_tx_bytes(p_json.as_bytes());
+    app.handle_ok(&mut store); // Review
+    app.handle_next(&mut store); // Summary (PARTIAL SIGN)
+    save_screen(&app, &mut display, settings, dir, "30_partial_summary.png");
+    app.handle_next(&mut store); // ReviewOut(0)
+    app.handle_next(&mut store); // Confirm (PARTIAL SIGN)
+    save_screen(&app, &mut display, settings, dir, "31_partial_confirm.png");
+    app.handle_ok(&mut store); // Signed (PARTIAL SIGN)
+    save_screen(&app, &mut display, settings, dir, "32_partial_signed.png");
+    app.handle_next(&mut store); // QR (BTCP1 1/1)
+    save_screen(&app, &mut display, settings, dir, "33_partial_qr.png");
 }
 
 fn main() {

@@ -3278,4 +3278,142 @@ mod tests {
         app.wipe_secrets();
         assert_eq!(app.key_count(), 0);
     }
+
+    #[test]
+    fn end_to_end_two_pico_parallel_out_of_order_multisig_and_qr_reassembly() {
+        use btcsigner_core::patch::{apply_sig_patch, SigPatch};
+        use btcsigner_core::script::op_push_bytes;
+
+        // Two independent Pico devices: Alice (key A) and Bob (key B), plus offline key C.
+        let mut store_a = MemStore::new();
+        let mut store_b = MemStore::new();
+        let mut pico_a = App::new(&[]);
+        let mut pico_b = App::new(&[]);
+
+        let mn_a = abandon_indices();
+        let mn_b = bip39::entropy_to_indices_12(&[0x5Au8; 16]);
+        pico_a.add_mnemonic_indices(mn_a, &mut store_a).unwrap();
+        pico_a.unlock_key_direct(0, "").unwrap();
+        pico_b.add_mnemonic_indices(mn_b, &mut store_b).unwrap();
+        pico_b.unlock_key_direct(0, "").unwrap();
+
+        let key_a = LoadedKey::from_secret(
+            pico_a.keys[0].derived.as_ref().unwrap().secret,
+            Network::Bitcoin,
+        )
+        .unwrap();
+        let key_b = LoadedKey::from_secret(
+            pico_b.keys[0].derived.as_ref().unwrap().secret,
+            Network::Bitcoin,
+        )
+        .unwrap();
+        let key_c = LoadedKey::from_secret([0x33; 32], Network::Bitcoin).unwrap();
+
+        // 2-of-3 P2WSH: OP_2 <pubA> <pubB> <pubC> OP_3 OP_CHECKMULTISIG
+        let mut ws_bytes = vec![0x52];
+        ws_bytes.extend(op_push_bytes(&key_a.compressed_pubkey_bytes()));
+        ws_bytes.extend(op_push_bytes(&key_b.compressed_pubkey_bytes()));
+        ws_bytes.extend(op_push_bytes(&key_c.compressed_pubkey_bytes()));
+        ws_bytes.push(0x53);
+        ws_bytes.push(0xae);
+        let ws = ScriptBuf::from_bytes(ws_bytes.clone());
+        let p2wsh_spk = ScriptBuf::new_p2wsh(&ws.wscript_hash());
+
+        // Draft D0: slot 1 = @sig:pubA, slot 2 = @sig:pubB
+        let draft = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: AString::new(),
+                script_sig_items: vec![],
+                witness: vec![
+                    AString::new(),
+                    alloc::format!("@sig:{}", key_a.compressed_pubkey_hex()),
+                    alloc::format!("@sig:{}", key_b.compressed_pubkey_hex()),
+                    encode_hex(&ws_bytes),
+                ],
+                prev_script_pub_key: Some(encode_hex(p2wsh_spk.as_bytes())),
+                prev_amount: Some(1_000_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 990_000,
+                script_pub_key: encode_hex(key_a.p2wpkh_script().as_bytes()),
+            }],
+        };
+        let draft_json = draft.to_minified_json().unwrap();
+
+        // Helper: drive a Pico through full 3-button review & sign, then reassemble its BTCP1 QR
+        // chunks exactly like Android Helper (`MainActivity.kt`) does!
+        let sign_and_scan_btcp1 = |pico: &mut App, store: &mut MemStore| -> AString {
+            assert!(pico.inject_tx_bytes(draft_json.as_bytes()).redraw);
+            assert_eq!(pico.ui(), Ui::Receiving);
+            pico.handle_ok(store);
+            assert_eq!(pico.ui(), Ui::Review);
+            pico.handle_next(store);
+            assert_eq!(pico.ui(), Ui::Summary);
+            assert!(pico.review_is_partial);
+            pico.handle_next(store);
+            assert_eq!(pico.ui(), Ui::ReviewOut { idx: 0 });
+            pico.handle_next(store);
+            assert_eq!(pico.ui(), Ui::Confirm);
+            let signed = pico.handle_ok(store);
+            assert!(signed.signed_log.is_some());
+            assert_eq!(pico.ui(), Ui::Signed);
+            assert!(pico.signed_is_partial);
+            assert!(pico.signed_use_patch);
+
+            // Enter QR mode and verify single-QR BTCP1 payload reassembly + SHA-16 checksum!
+            pico.handle_next(store);
+            assert_eq!(pico.ui(), Ui::Qr);
+            assert_eq!(pico.qr_total, 1, "1 @sig slot must fit in a single BTCP1 QR!");
+
+            let mut payload = String::<256>::new();
+            qr::build_payload_with_magic(
+                qr::QR_PATCH_MAGIC,
+                &pico.signed_patch_raw,
+                0,
+                pico.qr_total,
+                pico.signed_patch_sha.as_str(),
+                &mut payload,
+            );
+            assert!(payload.starts_with("BTCP11/1/"));
+            let parts: AVec<&str> = payload.as_str()["BTCP1".len()..].split('/').collect();
+            assert_eq!(parts.len(), 4);
+            let raw_bytes = parse_hex(parts[3]).unwrap();
+            assert_eq!(qr::sha16(&raw_bytes).as_str(), parts[2]);
+            alloc::format!("BTCP1:{}", parts[3])
+        };
+
+        // 1. Bob (second @sig slot!) signs FIRST on D0
+        let btcp1_bob = sign_and_scan_btcp1(&mut pico_b, &mut store_b);
+
+        // 2. Alice (first @sig slot!) signs in PARALLEL on the exact same D0
+        let btcp1_alice = sign_and_scan_btcp1(&mut pico_a, &mut store_a);
+
+        // 3. Host/Web merges Bob's patch FIRST -> partial (slot 2 filled, slot 1 still @sig:pubA)
+        let after_bob = apply_sig_patch(&draft, &SigPatch::decode_text(&btcp1_bob).unwrap()).unwrap();
+        assert!(!after_bob.complete);
+        assert_eq!(after_bob.remaining_slots, 1);
+        assert!(after_bob.tx_json.input[0].witness[1].starts_with("@sig:"));
+        assert!(!after_bob.tx_json.input[0].witness[2].starts_with("@sig:"));
+
+        // 4. Host/Web merges Alice's patch -> COMPLETE & produces broadcastable raw tx hex!
+        let after_alice =
+            apply_sig_patch(&after_bob.tx_json, &SigPatch::decode_text(&btcp1_alice).unwrap())
+                .unwrap();
+        assert!(after_alice.complete);
+        assert_eq!(after_alice.remaining_slots, 0);
+        assert!(after_alice.signed_hex.is_some());
+        assert!(after_alice.txid.is_some());
+
+        // 5. Tampering with output amount rejects the patch via tx_fp8
+        let mut tampered = draft.clone();
+        tampered.out[0].amount -= 1;
+        assert!(apply_sig_patch(&tampered, &SigPatch::decode_text(&btcp1_bob).unwrap()).is_err());
+    }
 }
