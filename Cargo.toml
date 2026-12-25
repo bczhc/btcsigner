@@ -1,6 +1,12 @@
 [workspace]
-members = [".", "crates/btcsigner-core", "crates/btcsigner-wasm"]
-default-members = [".", "crates/btcsigner-core"]
+members = [
+    ".",
+    "crates/btcsigner-core",
+    "crates/btcsigner-wasm",
+    "crates/btcsigner-pico-app",
+    "crates/pico-sim",
+]
+default-members = [".", "crates/btcsigner-core", "crates/btcsigner-pico-app", "crates/pico-sim"]
 exclude = ["pico"]
 resolver = "3"
 

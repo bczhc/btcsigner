@@ -1,0 +1,2304 @@
+//! Platform-independent offline Bitcoin signer state machine & modern 128x64 OLED renderer.
+//!
+//! Runs identically on RP2040 (`pico/`) and on desktop (`crates/pico-sim/`).
+//!
+//! Review flow (purely linear 3-button navigation: `NEXT` forward, `BACK` backward,
+//! `OK` only to execute final sign on `Confirm`):
+//!   `Receiving` --(OK)--> `Review` (SHA-256)
+//!     --(NEXT)--> `Summary` (in/out/sign/keep/no-key)
+//!     --(NEXT)--> [`SighashWarn` (if non-ALL)]
+//!     --(NEXT)--> `ReviewOut(0)` -> `ReviewOut(1)` -> ... -> `ReviewOut(N-1)`
+//!     --(NEXT)--> `Confirm` (network + total in/out/fee)
+//!     --(OK)  --> `Signed` --(NEXT)--> `Qr`
+
+use alloc::string::String as AString;
+use alloc::vec::Vec as AVec;
+use core::fmt::Write as _;
+
+use bitcoin::consensus::encode::serialize;
+use bitcoin::{EcdsaSighashType, Network, ScriptBuf};
+use btcsigner_core::hex_util::parse_hex;
+use btcsigner_core::script::{inspect_script, ScriptKind};
+use embedded_graphics::pixelcolor::BinaryColor;
+use embedded_graphics::prelude::DrawTarget;
+use heapless::{String, Vec};
+use sha2::{Digest, Sha256};
+
+use crate::bip39::{self, zeroize_bytes};
+use crate::debouncer::{Action, Debouncer};
+use crate::error::{Error, Result};
+use crate::frame_rx::{FrameRx, Verify};
+use crate::key::LoadedKey;
+use crate::keyer::{KeyEvent, Keyer, KeyerMode};
+use crate::model::TxJson;
+use crate::morse;
+use crate::qr;
+use crate::sign;
+use crate::ui;
+use crate::wordlist;
+
+pub const WPM: f64 = 20.0;
+pub const MAX_KEYS: usize = 8;
+pub const MNEMONIC_WORDS: usize = 12;
+pub const DEBOUNCE_MICROS: u64 = 20_000;
+pub const LONG_PRESS_MICROS: u64 = 800_000;
+pub const MAX_PASSPHRASE: usize = 128;
+
+/// P2A (Pay-to-Anchor) outputs above this threshold trigger an elevated warning
+/// because P2A outputs are anyone-can-spend (miners can immediately sweep them).
+const P2A_WARN_SATS: u64 = 1_000;
+
+const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, delete
+
+/// Persistent mnemonic storage backend (RP2040 Flash sector on Pico; local file or
+/// in-memory store on PC simulator).
+pub trait KeyStore {
+    fn save_keys(&mut self, keys: &[[u16; MNEMONIC_WORDS]]) -> core::result::Result<(), ()>;
+}
+
+/// Side-effects returned by `App` input methods for the platform shell to execute.
+#[derive(Default)]
+pub struct StepResult {
+    /// Display contents changed; caller should call `app.render(&mut display)` and flush.
+    pub redraw: bool,
+    /// Pending blocking crypto work (e.g. PBKDF2 unlock): flush display first (showing
+    /// `"computing..."`), then call `app.run_pending_work()`.
+    pub pending_work: bool,
+    /// Caller should flush `"restarting..."`, pause ~150ms, then soft-reset.
+    pub request_reset: bool,
+    /// Newly signed transaction `(hex, txid)` for logging (e.g. defmt / stdout).
+    pub signed_log: Option<(AString, String<64>)>,
+}
+
+impl StepResult {
+    pub fn merge(&mut self, other: StepResult) {
+        self.redraw |= other.redraw;
+        self.pending_work |= other.pending_work;
+        self.request_reset |= other.request_reset;
+        if other.signed_log.is_some() {
+            self.signed_log = other.signed_log;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Ui {
+    Idle,
+    Receiving,
+    Review,
+    Summary,
+    SighashWarn,
+    ReviewOut { idx: usize },
+    Confirm,
+    Done,
+    Signed,
+    Qr,
+    Keys,
+    KeyDetail,
+    KeyInfo,
+    UnlockKey,
+    ComputingUnlock,
+    KeyConfirm,
+    AddingKey,
+    BadMnemonic,
+    Restarting,
+}
+
+struct DerivedKey {
+    secret: [u8; 32],
+    p2wpkh: String<64>,
+    p2tr: String<64>,
+    p2pkh: String<40>,
+    pubkey: String<68>,
+}
+
+impl DerivedKey {
+    fn from_secret(secret: [u8; 32], network: Network) -> Result<Self> {
+        let lk = LoadedKey::from_secret(secret, network)?;
+        let mut p2wpkh = String::<64>::new();
+        let _ = write!(&mut p2wpkh, "{}", lk.p2wpkh_address().expect("compressed"));
+        let mut p2tr = String::<64>::new();
+        let _ = write!(&mut p2tr, "{}", lk.p2tr_address().expect("compressed"));
+        let mut p2pkh = String::<40>::new();
+        let _ = write!(&mut p2pkh, "{}", lk.p2pkh_address());
+        let mut pubkey = String::<68>::new();
+        let _ = pubkey.push_str(lk.compressed_pubkey_hex().as_str());
+        Ok(Self {
+            secret,
+            p2wpkh,
+            p2tr,
+            p2pkh,
+            pubkey,
+        })
+    }
+}
+
+impl Drop for DerivedKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.secret);
+    }
+}
+
+struct KeyEntry {
+    words: [u16; MNEMONIC_WORDS],
+    label: String<24>,
+    derived: Option<DerivedKey>,
+}
+
+impl KeyEntry {
+    fn from_words(words: [u16; MNEMONIC_WORDS]) -> Self {
+        let mut label = String::<24>::new();
+        let w0 = wordlist::index_to_word(words[0]).unwrap_or("?");
+        let w1 = wordlist::index_to_word(words[1]).unwrap_or("?");
+        let _ = label.push_str(w0);
+        let _ = label.push(' ');
+        let _ = label.push_str(w1);
+        Self {
+            words,
+            label,
+            derived: None,
+        }
+    }
+
+    fn clear_derived(&mut self) {
+        if let Some(mut d) = self.derived.take() {
+            zeroize_bytes(&mut d.secret);
+        }
+    }
+}
+
+/// Parsed output record for per-output 128x64 review screens.
+#[derive(Clone)]
+pub struct ReviewOutput {
+    pub amount: u64,
+    pub kind: ScriptKind,
+    pub address: Option<AString>,
+    pub op_return_utf8: Option<AString>,
+    pub op_return_hex: Option<AString>,
+    pub raw_hex_prefix: String<44>,
+    pub byte_len: usize,
+    /// `true` if this output's `scriptPubKey` matches any unlocked key on this device.
+    pub is_self: bool,
+}
+
+#[derive(Default)]
+struct ButtonTracker {
+    prev_back: bool,
+    prev_ok: bool,
+    prev_next: bool,
+    back_hold_start: Option<u64>,
+    back_long_fired: bool,
+    ok_hold_start: Option<u64>,
+    ok_short_fired: bool,
+    next_hold_start: Option<u64>,
+    next_short_fired: bool,
+}
+
+pub struct App {
+    ui: Ui,
+    rx: FrameRx,
+    rx_errors: Option<(Vec<u8, 32>, Vec<u8, 32>)>,
+    keys: Vec<KeyEntry, MAX_KEYS>,
+    key_cursor: usize,
+    key_menu_cursor: usize,
+    key_info_kind: u8,
+    key_info_qr: bool,
+    confirm_count: u8,
+    network: Network,
+    review_in_sats: u64,
+    review_out_sats: u64,
+    review_fee_sats: Option<u64>,
+    review_sha: String<24>,
+    review_in_count: usize,
+    review_out_count: usize,
+    review_sign: usize,
+    review_script: usize,
+    review_keep: usize,
+    review_unrec: usize,
+    review_non_all_sh: usize,
+    review_sh_l1: String<32>,
+    review_sh_l2: String<32>,
+    review_outputs: AVec<ReviewOutput>,
+    done_title: String<24>,
+    done_lines: [String<32>; 2],
+    bad_mnemonic_title: String<24>,
+    signed_raw: AVec<u8>,
+    signed_sha: String<16>,
+    txid: String<64>,
+    qr_total: usize,
+    qr_index: usize,
+    morse_keyer: Keyer,
+    morse_deb: Debouncer,
+    seq: String<16>,
+    seq_overflow: bool,
+    words: Vec<String<32>, MNEMONIC_WORDS>,
+    idx: u8,
+    passphrase: String<MAX_PASSPHRASE>,
+    btns: ButtonTracker,
+}
+
+impl App {
+    pub fn new(initial_keys: &[[u16; MNEMONIC_WORDS]]) -> Self {
+        let mut keys = Vec::new();
+        for &w in initial_keys.iter().take(MAX_KEYS) {
+            let _ = keys.push(KeyEntry::from_words(w));
+        }
+        Self {
+            ui: Ui::Idle,
+            rx: FrameRx::new(),
+            rx_errors: None,
+            keys,
+            key_cursor: 0,
+            key_menu_cursor: 0,
+            key_info_kind: 0,
+            key_info_qr: false,
+            confirm_count: 0,
+            network: Network::Bitcoin,
+            review_in_sats: 0,
+            review_out_sats: 0,
+            review_fee_sats: None,
+            review_sha: String::new(),
+            review_in_count: 0,
+            review_out_count: 0,
+            review_sign: 0,
+            review_script: 0,
+            review_keep: 0,
+            review_unrec: 0,
+            review_non_all_sh: 0,
+            review_sh_l1: String::new(),
+            review_sh_l2: String::new(),
+            review_outputs: AVec::new(),
+            done_title: String::new(),
+            done_lines: [String::new(), String::new()],
+            bad_mnemonic_title: String::new(),
+            signed_raw: AVec::new(),
+            signed_sha: String::new(),
+            txid: String::new(),
+            qr_total: 0,
+            qr_index: 0,
+            morse_keyer: Keyer::new(WPM, KeyerMode::Straight),
+            morse_deb: Debouncer::new(),
+            seq: String::new(),
+            seq_overflow: false,
+            words: Vec::new(),
+            idx: 0,
+            passphrase: String::new(),
+            btns: ButtonTracker::default(),
+        }
+    }
+
+    pub fn ui(&self) -> Ui {
+        self.ui
+    }
+
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn unlocked_count(&self) -> usize {
+        self.keys.iter().filter(|k| k.derived.is_some()).count()
+    }
+
+    pub fn review_outputs(&self) -> &[ReviewOutput] {
+        &self.review_outputs
+    }
+
+    /// Snapshot all stored mnemonic word-index arrays.
+    pub fn key_words(&self) -> Vec<[u16; MNEMONIC_WORDS], MAX_KEYS> {
+        let mut out = Vec::new();
+        for k in &self.keys {
+            let _ = out.push(k.words);
+        }
+        out
+    }
+
+    /// Wipe all unlocked private keys, passphrase, Morse word buffer, and signed buffer.
+    pub fn wipe_secrets(&mut self) {
+        for k in self.keys.iter_mut() {
+            k.clear_derived();
+        }
+        zeroize_string(&mut self.passphrase);
+        for w in self.words.iter_mut() {
+            zeroize_string(w);
+        }
+        self.words.clear();
+        zeroize_bytes(&mut self.signed_raw);
+        self.signed_raw.clear();
+        self.review_outputs.clear();
+    }
+
+    /// Soft-reset in place (used by PC simulator when handling `request_reset`).
+    pub fn soft_reset(&mut self) {
+        let saved = self.key_words();
+        self.wipe_secrets();
+        *self = Self::new(&saved);
+    }
+
+    /// Directly inject an unsigned transaction JSON payload into `FrameRx` (for
+    /// desktop simulator / tests), entering `Ui::Receiving`.
+    pub fn inject_tx_bytes(&mut self, data: &[u8]) -> StepResult {
+        if !matches!(self.ui, Ui::Idle | Ui::Receiving) {
+            return StepResult::default();
+        }
+        if !self.rx.inject_message(data) {
+            self.set_done("TX TOO LARGE", "Max 7905 bytes", "Split or reduce inputs");
+            return StepResult {
+                redraw: true,
+                ..Default::default()
+            };
+        }
+        self.rx_errors = None;
+        self.ui = Ui::Receiving;
+        StepResult {
+            redraw: true,
+            ..Default::default()
+        }
+    }
+
+    /// Simulator/test helper: add a validated 12-word mnemonic directly and persist it.
+    pub fn add_mnemonic_indices(
+        &mut self,
+        indices: [u16; MNEMONIC_WORDS],
+        store: &mut dyn KeyStore,
+    ) -> core::result::Result<(), &'static str> {
+        if self.keys.len() >= MAX_KEYS {
+            return Err("key list full");
+        }
+        if !bip39::verify_checksum_12(&indices) {
+            return Err("bad checksum");
+        }
+        let mut all_words = self.key_words();
+        all_words.push(indices).map_err(|_| "key list full")?;
+        store.save_keys(&all_words).map_err(|_| "flash save failed")?;
+        self.keys
+            .push(KeyEntry::from_words(indices))
+            .map_err(|_| "key list full")?;
+        Ok(())
+    }
+
+    /// Simulator/test helper: unlock key `index` with `passphrase` directly.
+    pub fn unlock_key_direct(&mut self, index: usize, passphrase: &str) -> Result<()> {
+        if index >= self.keys.len() {
+            return Err(Error::msg("key index out of range"));
+        }
+        let mut mn = String::<128>::new();
+        if !wordlist::format_mnemonic(&self.keys[index].words, &mut mn) {
+            zeroize_string(&mut mn);
+            return Err(Error::msg("bad mnemonic"));
+        }
+        let mut seed = bip39::mnemonic_to_seed(&mn, passphrase);
+        zeroize_string(&mut mn);
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&seed[..32]);
+        zeroize_bytes(&mut seed);
+        let derived = DerivedKey::from_secret(secret, self.network);
+        zeroize_bytes(&mut secret);
+        let derived = derived?;
+        self.keys[index].clear_derived();
+        self.keys[index].derived = Some(derived);
+        Ok(())
+    }
+
+    /// Feed one IR receiver sample (`signal` = carrier present, `now_us` in micros).
+    pub fn tick_ir(&mut self, signal: bool, now_us: u64) -> StepResult {
+        if !matches!(self.ui, Ui::Idle | Ui::Receiving) {
+            return StepResult::default();
+        }
+        if self.rx.tick(signal, now_us) {
+            self.rx_errors = None;
+            self.ui = Ui::Receiving;
+            return StepResult {
+                redraw: true,
+                ..Default::default()
+            };
+        }
+        StepResult::default()
+    }
+
+    /// Feed one Morse key sample (`pressed` = key down, `now_us` in micros).
+    pub fn tick_morse(&mut self, pressed: bool, now_us: u64) -> StepResult {
+        match self.ui {
+            Ui::AddingKey => self.tick_morse_adding(pressed, now_us),
+            Ui::UnlockKey => self.tick_morse_passphrase(pressed, now_us),
+            _ => StepResult::default(),
+        }
+    }
+
+    /// Poll the 3 physical buttons (`BACK`, `OK`, `NEXT`, active-true) with
+    /// non-blocking 20 ms debounce and 0.8 s Idle long-press actions.
+    pub fn poll_buttons(
+        &mut self,
+        back: bool,
+        ok: bool,
+        next: bool,
+        now_us: u64,
+        store: &mut dyn KeyStore,
+    ) -> StepResult {
+        let mut res = StepResult::default();
+
+        let press_back = back && !self.btns.prev_back;
+        let release_back = !back && self.btns.prev_back;
+        let press_ok = ok && !self.btns.prev_ok;
+        let release_ok = !ok && self.btns.prev_ok;
+        let press_next = next && !self.btns.prev_next;
+        let release_next = !next && self.btns.prev_next;
+
+        self.btns.prev_back = back;
+        self.btns.prev_ok = ok;
+        self.btns.prev_next = next;
+
+        // BACK: long press (0.8s) toggles network on Idle; short press (>=20ms) = handle_back.
+        if press_back {
+            self.btns.back_hold_start = Some(now_us);
+            self.btns.back_long_fired = false;
+        }
+        if back && !self.btns.back_long_fired {
+            if let Some(t0) = self.btns.back_hold_start {
+                if now_us.wrapping_sub(t0) >= LONG_PRESS_MICROS {
+                    self.btns.back_long_fired = true;
+                    if self.ui == Ui::Idle {
+                        self.toggle_network();
+                        res.redraw = true;
+                    }
+                }
+            }
+        }
+        if release_back {
+            let held = self
+                .btns
+                .back_hold_start
+                .map(|t0| now_us.wrapping_sub(t0))
+                .unwrap_or(0);
+            if !self.btns.back_long_fired && held >= DEBOUNCE_MICROS {
+                res.merge(self.handle_back());
+            }
+            self.btns.back_hold_start = None;
+            self.btns.back_long_fired = false;
+        }
+
+        // OK: on Idle, long press (0.8s) wipes secrets & requests soft reset;
+        // elsewhere, fires once held for >=20ms.
+        if press_ok {
+            self.btns.ok_hold_start = Some(now_us);
+            self.btns.ok_short_fired = false;
+        }
+        if ok {
+            if let Some(t0) = self.btns.ok_hold_start {
+                let held = now_us.wrapping_sub(t0);
+                if self.ui == Ui::Idle {
+                    if held >= LONG_PRESS_MICROS {
+                        self.btns.ok_hold_start = None;
+                        self.wipe_secrets();
+                        self.ui = Ui::Restarting;
+                        res.redraw = true;
+                        res.request_reset = true;
+                    }
+                } else if !self.btns.ok_short_fired && held >= DEBOUNCE_MICROS {
+                    self.btns.ok_short_fired = true;
+                    res.merge(self.handle_ok());
+                }
+            }
+        }
+        if release_ok {
+            self.btns.ok_hold_start = None;
+            self.btns.ok_short_fired = false;
+        }
+
+        // NEXT: fires once held for >=20ms.
+        if press_next {
+            self.btns.next_hold_start = Some(now_us);
+            self.btns.next_short_fired = false;
+        }
+        if next && !self.btns.next_short_fired {
+            if let Some(t0) = self.btns.next_hold_start {
+                if now_us.wrapping_sub(t0) >= DEBOUNCE_MICROS {
+                    self.btns.next_short_fired = true;
+                    res.merge(self.handle_next(store));
+                }
+            }
+        }
+        if release_next {
+            self.btns.next_hold_start = None;
+            self.btns.next_short_fired = false;
+        }
+
+        res
+    }
+
+    /// Execute deferred blocking work (PBKDF2 key derivation) after the caller has
+    /// flushed the `"computing..."` frame to the display.
+    pub fn run_pending_work(&mut self) -> StepResult {
+        if self.ui != Ui::ComputingUnlock {
+            return StepResult::default();
+        }
+        let mut mn = String::<128>::new();
+        let ok_mn = wordlist::format_mnemonic(&self.keys[self.key_cursor].words, &mut mn);
+        if !ok_mn {
+            zeroize_string(&mut mn);
+            self.reset_passphrase();
+            self.set_done("ERROR", "bad mnemonic", "");
+            return StepResult {
+                redraw: true,
+                ..Default::default()
+            };
+        }
+        let mut seed = bip39::mnemonic_to_seed(&mn, self.passphrase.as_str());
+        zeroize_string(&mut mn);
+        self.reset_passphrase();
+
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&seed[..32]);
+        zeroize_bytes(&mut seed);
+
+        let res = DerivedKey::from_secret(secret, self.network);
+        zeroize_bytes(&mut secret);
+
+        match res {
+            Ok(derived) => {
+                self.keys[self.key_cursor].clear_derived();
+                self.keys[self.key_cursor].derived = Some(derived);
+                self.key_menu_cursor = 0;
+                self.ui = Ui::KeyDetail;
+            }
+            Err(_) => {
+                self.set_done("ERROR", "bad derived key", "");
+            }
+        }
+        StepResult {
+            redraw: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn toggle_network(&mut self) {
+        self.network = if self.network == Network::Bitcoin {
+            Network::Testnet4
+        } else {
+            Network::Bitcoin
+        };
+        self.recompute_addresses();
+    }
+
+    fn recompute_addresses(&mut self) {
+        let net = self.network;
+        for k in self.keys.iter_mut() {
+            if let Some(d) = k.derived.as_mut() {
+                if let Ok(updated) = DerivedKey::from_secret(d.secret, net) {
+                    *d = updated;
+                }
+            }
+        }
+    }
+
+    fn reset_morse(&mut self) {
+        self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
+        self.morse_deb = Debouncer::new();
+        self.seq.clear();
+        self.seq_overflow = false;
+        for w in self.words.iter_mut() {
+            zeroize_string(w);
+        }
+        self.words.clear();
+        for _ in 0..MNEMONIC_WORDS {
+            let _ = self.words.push(String::new());
+        }
+        self.idx = 0;
+    }
+
+    fn reset_passphrase(&mut self) {
+        self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
+        self.morse_deb = Debouncer::new();
+        self.seq.clear();
+        self.seq_overflow = false;
+        zeroize_string(&mut self.passphrase);
+    }
+
+    fn set_done(&mut self, title: &str, l0: &str, l1: &str) {
+        self.done_title.clear();
+        let _ = self.done_title.push_str(&title[..title.len().min(24)]);
+        self.done_lines[0].clear();
+        let _ = self.done_lines[0].push_str(&l0[..l0.len().min(32)]);
+        self.done_lines[1].clear();
+        let _ = self.done_lines[1].push_str(&l1[..l1.len().min(32)]);
+        self.ui = Ui::Done;
+    }
+
+    /// Direct discrete OK action (also invoked by `poll_buttons`).
+    pub fn handle_ok(&mut self) -> StepResult {
+        let mut res = StepResult::default();
+        match self.ui {
+            Ui::Idle
+            | Ui::Review
+            | Ui::Summary
+            | Ui::SighashWarn
+            | Ui::ReviewOut { .. }
+            | Ui::KeyConfirm
+            | Ui::AddingKey
+            | Ui::BadMnemonic
+            | Ui::ComputingUnlock
+            | Ui::Restarting => {}
+            Ui::Receiving => match self.rx.verify() {
+                Verify::Ok { .. } => {
+                    self.rx_errors = None;
+                    match build_review(&self.rx, &self.keys, self.network) {
+                        Ok(r) => {
+                            self.review_in_sats = r.in_sats;
+                            self.review_out_sats = r.out_sats;
+                            self.review_fee_sats = r.fee_sats;
+                            self.review_sha = r.sha_s;
+                            self.review_in_count = r.in_count;
+                            self.review_out_count = r.out_count;
+                            self.review_sign = r.sign_count;
+                            self.review_script = r.script_count;
+                            self.review_keep = r.keep_count;
+                            self.review_unrec = r.unrec_count;
+                            self.review_non_all_sh = r.non_all_sh_count;
+                            self.review_sh_l1 = r.sh_l1;
+                            self.review_sh_l2 = r.sh_l2;
+                            self.review_outputs = r.outputs;
+                            self.ui = Ui::Review;
+                            res.redraw = true;
+                        }
+                        Err(e) => {
+                            self.set_done("BAD TX", e.as_str(), "");
+                            res.redraw = true;
+                        }
+                    }
+                }
+                Verify::Errors { bad, missing } => {
+                    self.rx_errors = Some((bad, missing));
+                    res.redraw = true;
+                }
+            },
+            Ui::Confirm => match do_sign(&self.rx, &self.keys, self.network) {
+                Ok((raw, hex, txid)) => {
+                    self.signed_raw = raw;
+                    self.signed_sha = qr::sha16(&self.signed_raw);
+                    self.txid = txid.clone();
+                    self.qr_total = qr::chunk_count(self.signed_raw.len());
+                    self.qr_index = 0;
+                    self.ui = Ui::Signed;
+                    res.redraw = true;
+                    res.signed_log = Some((hex, txid));
+                }
+                Err(e) => {
+                    self.set_done("SIGN FAILED", e.as_str(), "");
+                    res.redraw = true;
+                }
+            },
+            Ui::Signed | Ui::Qr => {
+                self.rx.reset();
+                self.rx_errors = None;
+                self.review_outputs.clear();
+                self.signed_raw = AVec::new();
+                self.ui = Ui::Idle;
+                res.redraw = true;
+            }
+            Ui::Done => {
+                self.rx.reset();
+                self.rx_errors = None;
+                self.review_outputs.clear();
+                self.ui = Ui::Idle;
+                res.redraw = true;
+            }
+            Ui::Keys => {
+                if self.key_cursor == self.keys.len() {
+                    if self.keys.len() >= MAX_KEYS {
+                        self.set_done("KEY LIST FULL", "Max 8 keys stored", "Delete an old key");
+                    } else {
+                        self.reset_morse();
+                        self.ui = Ui::AddingKey;
+                    }
+                } else {
+                    self.key_menu_cursor = 0;
+                    self.ui = Ui::KeyDetail;
+                }
+                res.redraw = true;
+            }
+            Ui::KeyDetail => {
+                if self.keys[self.key_cursor].derived.is_none() {
+                    self.reset_passphrase();
+                    self.ui = Ui::UnlockKey;
+                    res.redraw = true;
+                } else {
+                    match self.key_menu_cursor {
+                        0..=3 => {
+                            self.key_info_kind = self.key_menu_cursor as u8;
+                            self.key_info_qr = false;
+                            self.ui = Ui::KeyInfo;
+                            res.redraw = true;
+                        }
+                        4 => {
+                            self.reset_passphrase();
+                            self.ui = Ui::UnlockKey;
+                            res.redraw = true;
+                        }
+                        5 => {
+                            self.confirm_count = 3;
+                            self.ui = Ui::KeyConfirm;
+                            res.redraw = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ui::KeyInfo => {
+                self.key_info_qr = !self.key_info_qr;
+                res.redraw = true;
+            }
+            Ui::UnlockKey => {
+                self.ui = Ui::ComputingUnlock;
+                res.redraw = true;
+                res.pending_work = true;
+            }
+        }
+        res
+    }
+
+    /// Direct discrete BACK action (also invoked by `poll_buttons`).
+    pub fn handle_back(&mut self) -> StepResult {
+        let mut res = StepResult::default();
+        match self.ui {
+            Ui::Receiving | Ui::Review => {
+                self.rx.reset();
+                self.rx_errors = None;
+                self.review_outputs.clear();
+                self.ui = Ui::Idle;
+                res.redraw = true;
+            }
+            Ui::Summary => {
+                self.ui = Ui::Review;
+                res.redraw = true;
+            }
+            Ui::SighashWarn => {
+                self.ui = Ui::Summary;
+                res.redraw = true;
+            }
+            Ui::ReviewOut { idx } => {
+                if idx > 0 {
+                    self.ui = Ui::ReviewOut { idx: idx - 1 };
+                } else if self.review_non_all_sh > 0 {
+                    self.ui = Ui::SighashWarn;
+                } else {
+                    self.ui = Ui::Summary;
+                }
+                res.redraw = true;
+            }
+            Ui::Confirm => {
+                if !self.review_outputs.is_empty() {
+                    self.ui = Ui::ReviewOut {
+                        idx: self.review_outputs.len() - 1,
+                    };
+                } else if self.review_non_all_sh > 0 {
+                    self.ui = Ui::SighashWarn;
+                } else {
+                    self.ui = Ui::Summary;
+                }
+                res.redraw = true;
+            }
+            Ui::Signed => {
+                self.rx.reset();
+                self.rx_errors = None;
+                self.review_outputs.clear();
+                self.signed_raw = AVec::new();
+                self.ui = Ui::Idle;
+                res.redraw = true;
+            }
+            Ui::Qr => {
+                if self.qr_index > 0 {
+                    self.qr_index -= 1;
+                } else {
+                    self.ui = Ui::Signed;
+                }
+                res.redraw = true;
+            }
+            Ui::AddingKey => {
+                if self.idx == 0 {
+                    self.reset_morse();
+                    self.ui = Ui::Keys;
+                } else {
+                    self.idx -= 1;
+                    self.seq.clear();
+                    self.seq_overflow = false;
+                }
+                res.redraw = true;
+            }
+            Ui::BadMnemonic => {
+                self.seq.clear();
+                self.seq_overflow = false;
+                self.ui = Ui::AddingKey;
+                res.redraw = true;
+            }
+            Ui::Keys => {
+                if self.key_cursor > 0 {
+                    self.key_cursor -= 1;
+                } else {
+                    self.ui = Ui::Idle;
+                }
+                res.redraw = true;
+            }
+            Ui::KeyDetail => {
+                if self.keys[self.key_cursor].derived.is_some() && self.key_menu_cursor > 0 {
+                    self.key_menu_cursor -= 1;
+                } else {
+                    self.ui = Ui::Keys;
+                }
+                res.redraw = true;
+            }
+            Ui::KeyInfo => {
+                self.ui = Ui::KeyDetail;
+                res.redraw = true;
+            }
+            Ui::UnlockKey => {
+                self.reset_passphrase();
+                self.ui = Ui::KeyDetail;
+                res.redraw = true;
+            }
+            Ui::KeyConfirm => {
+                self.ui = Ui::KeyDetail;
+                res.redraw = true;
+            }
+            _ => {}
+        }
+        res
+    }
+
+    /// Direct discrete NEXT action (also invoked by `poll_buttons`).
+    pub fn handle_next(&mut self, store: &mut dyn KeyStore) -> StepResult {
+        let mut res = StepResult::default();
+        match self.ui {
+            Ui::Idle => {
+                self.ui = Ui::Keys;
+                res.redraw = true;
+            }
+            Ui::Review => {
+                self.ui = Ui::Summary;
+                res.redraw = true;
+            }
+            Ui::Summary => {
+                if self.review_non_all_sh > 0 {
+                    self.ui = Ui::SighashWarn;
+                } else if !self.review_outputs.is_empty() {
+                    self.ui = Ui::ReviewOut { idx: 0 };
+                } else {
+                    self.ui = Ui::Confirm;
+                }
+                res.redraw = true;
+            }
+            Ui::SighashWarn => {
+                if !self.review_outputs.is_empty() {
+                    self.ui = Ui::ReviewOut { idx: 0 };
+                } else {
+                    self.ui = Ui::Confirm;
+                }
+                res.redraw = true;
+            }
+            Ui::ReviewOut { idx } => {
+                if idx + 1 < self.review_outputs.len() {
+                    self.ui = Ui::ReviewOut { idx: idx + 1 };
+                } else {
+                    self.ui = Ui::Confirm;
+                }
+                res.redraw = true;
+            }
+            Ui::Signed => {
+                self.qr_index = 0;
+                self.ui = Ui::Qr;
+                res.redraw = true;
+            }
+            Ui::Qr => {
+                if self.qr_index + 1 < self.qr_total {
+                    self.qr_index += 1;
+                    res.redraw = true;
+                }
+            }
+            Ui::Keys => {
+                if self.key_cursor < self.keys.len() {
+                    self.key_cursor += 1;
+                    res.redraw = true;
+                }
+            }
+            Ui::KeyDetail => {
+                if self.keys[self.key_cursor].derived.is_some() {
+                    if self.key_menu_cursor + 1 < KEY_MENU_ITEMS {
+                        self.key_menu_cursor += 1;
+                        res.redraw = true;
+                    }
+                } else {
+                    self.confirm_count = 3;
+                    self.ui = Ui::KeyConfirm;
+                    res.redraw = true;
+                }
+            }
+            Ui::KeyInfo => {
+                self.key_info_kind = (self.key_info_kind + 1) % 4;
+                self.key_menu_cursor = self.key_info_kind as usize;
+                res.redraw = true;
+            }
+            Ui::KeyConfirm => {
+                self.confirm_count -= 1;
+                if self.confirm_count == 0 {
+                    let mut all_words = Vec::<[u16; MNEMONIC_WORDS], MAX_KEYS>::new();
+                    for (i, k) in self.keys.iter().enumerate() {
+                        if i != self.key_cursor {
+                            let _ = all_words.push(k.words);
+                        }
+                    }
+                    if store.save_keys(&all_words).is_err() {
+                        self.set_done("FLASH ERROR", "Failed to save keys", "Check power & retry");
+                        res.redraw = true;
+                        return res;
+                    }
+                    self.keys[self.key_cursor].clear_derived();
+                    self.keys.remove(self.key_cursor);
+                    if self.key_cursor > self.keys.len() {
+                        self.key_cursor = self.keys.len();
+                    }
+                    self.ui = Ui::Keys;
+                }
+                res.redraw = true;
+            }
+            Ui::AddingKey => {
+                if !self.finalize_word() {
+                    return res;
+                }
+                if self.idx as usize == MNEMONIC_WORDS - 1 {
+                    let mut indices = [0u16; MNEMONIC_WORDS];
+                    for (i, w) in self.words.iter().enumerate() {
+                        match wordlist::word_to_index(w.as_str()) {
+                            Some(idx) => indices[i] = idx,
+                            None => {
+                                self.bad_mnemonic_title.clear();
+                                let _ = self.bad_mnemonic_title.push_str("BAD WORD");
+                                self.ui = Ui::BadMnemonic;
+                                res.redraw = true;
+                                return res;
+                            }
+                        }
+                    }
+                    if !bip39::verify_checksum_12(&indices) {
+                        self.bad_mnemonic_title.clear();
+                        let _ = self.bad_mnemonic_title.push_str("BAD CHECKSUM");
+                        self.ui = Ui::BadMnemonic;
+                        res.redraw = true;
+                        return res;
+                    }
+                    let mut all_words = self.key_words();
+                    let _ = all_words.push(indices);
+                    if store.save_keys(&all_words).is_err() {
+                        self.set_done("FLASH ERROR", "Failed to save keys", "Check power & retry");
+                        res.redraw = true;
+                        return res;
+                    }
+                    let _ = self.keys.push(KeyEntry::from_words(indices));
+                    self.reset_morse();
+                    self.key_cursor = self.keys.len() - 1;
+                    self.ui = Ui::Keys;
+                } else {
+                    self.idx += 1;
+                    self.seq.clear();
+                    self.seq_overflow = false;
+                }
+                res.redraw = true;
+            }
+            _ => {}
+        }
+        res
+    }
+
+    fn tick_morse_adding(&mut self, pressed: bool, now: u64) -> StepResult {
+        let mut redraw = false;
+        if let Some(action) = self.morse_deb.poll(now, pressed) {
+            match action {
+                Action::Down => self.morse_keyer.set_dit(true, now),
+                Action::Up => self.morse_keyer.set_dit(false, now),
+            }
+        }
+        for ev in self.morse_keyer.tick(now) {
+            match ev {
+                KeyEvent::Dit => {
+                    if self.seq.push('.').is_err() {
+                        self.seq_overflow = true;
+                    }
+                    redraw = true;
+                }
+                KeyEvent::Dah => {
+                    if self.seq.push('-').is_err() {
+                        self.seq_overflow = true;
+                    }
+                    redraw = true;
+                }
+                KeyEvent::CharSpace | KeyEvent::WordSpace => {
+                    if !self.seq_overflow {
+                        match self.seq.as_str() {
+                            "----" => {
+                                let _ = self.words[self.idx as usize].pop();
+                            }
+                            "........" => {
+                                zeroize_string(&mut self.words[self.idx as usize]);
+                            }
+                            _ => {
+                                if let Some(c) = morse::lookup(self.seq.as_str()) {
+                                    if c.is_ascii_digit() {
+                                        let n = (c as u8 - b'0') as usize;
+                                        if n >= 1 {
+                                            let mut cands: Vec<&str, 4> = Vec::new();
+                                            wordlist::candidates(
+                                                self.words[self.idx as usize].as_str(),
+                                                &mut cands,
+                                            );
+                                            if let Some(w) = cands.get(n - 1).copied() {
+                                                self.words[self.idx as usize].clear();
+                                                let _ = self.words[self.idx as usize].push_str(w);
+                                            }
+                                        }
+                                    } else {
+                                        let _ = self.words[self.idx as usize].push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.seq.clear();
+                    self.seq_overflow = false;
+                    redraw = true;
+                }
+                KeyEvent::KeyOn | KeyEvent::KeyOff => {}
+            }
+        }
+        StepResult {
+            redraw,
+            ..Default::default()
+        }
+    }
+
+    fn tick_morse_passphrase(&mut self, pressed: bool, now: u64) -> StepResult {
+        let mut redraw = false;
+        if let Some(action) = self.morse_deb.poll(now, pressed) {
+            match action {
+                Action::Down => self.morse_keyer.set_dit(true, now),
+                Action::Up => self.morse_keyer.set_dit(false, now),
+            }
+        }
+        for ev in self.morse_keyer.tick(now) {
+            match ev {
+                KeyEvent::Dit => {
+                    if self.seq.push('.').is_err() {
+                        self.seq_overflow = true;
+                    }
+                    redraw = true;
+                }
+                KeyEvent::Dah => {
+                    if self.seq.push('-').is_err() {
+                        self.seq_overflow = true;
+                    }
+                    redraw = true;
+                }
+                KeyEvent::CharSpace | KeyEvent::WordSpace => {
+                    if !self.seq_overflow {
+                        match self.seq.as_str() {
+                            "----" => {
+                                let _ = self.passphrase.pop();
+                            }
+                            "........" => {
+                                zeroize_string(&mut self.passphrase);
+                            }
+                            _ => {
+                                if let Some(c) = morse::lookup(self.seq.as_str()) {
+                                    let _ = self.passphrase.push(c);
+                                }
+                            }
+                        }
+                    }
+                    self.seq.clear();
+                    self.seq_overflow = false;
+                    redraw = true;
+                }
+                KeyEvent::KeyOn | KeyEvent::KeyOff => {}
+            }
+        }
+        StepResult {
+            redraw,
+            ..Default::default()
+        }
+    }
+
+    fn finalize_word(&mut self) -> bool {
+        let idx = self.idx as usize;
+        let cur = &self.words[idx];
+        if cur.is_empty() {
+            return false;
+        }
+        if wordlist::is_valid(cur.as_str()) {
+            return true;
+        }
+        let mut cands: Vec<&str, 4> = Vec::new();
+        wordlist::candidates(cur.as_str(), &mut cands);
+        match cands.first().copied() {
+            Some(w) => {
+                self.words[idx].clear();
+                let _ = self.words[idx].push_str(w);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn net_badge(&self) -> &'static str {
+        if self.network == Network::Bitcoin {
+            "MAIN"
+        } else {
+            "TEST4"
+        }
+    }
+
+    /// Render the current UI state onto any 128x64 monochrome `DrawTarget`.
+    pub fn render<D>(&self, display: &mut D)
+    where
+        D: DrawTarget<Color = BinaryColor>,
+    {
+        match self.ui {
+            Ui::Idle => self.render_idle(display),
+            Ui::Receiving => {
+                if let Some((bad, missing)) = &self.rx_errors {
+                    render_errors(display, bad, missing);
+                } else {
+                    render_receiving(display, &self.rx);
+                }
+            }
+            Ui::Review => self.render_review_sha(display),
+            Ui::Summary => self.render_summary(display),
+            Ui::SighashWarn => self.render_sighash_warn(display),
+            Ui::ReviewOut { idx } => self.render_review_out(display, idx),
+            Ui::Confirm => self.render_confirm(display),
+            Ui::Done => self.render_done(display),
+            Ui::Signed => self.render_signed(display),
+            Ui::Qr => self.render_qr(display),
+            Ui::Keys => self.render_keys(display),
+            Ui::KeyDetail => self.render_key_detail(display),
+            Ui::KeyInfo => self.render_key_info(display),
+            Ui::UnlockKey => self.render_unlock(display),
+            Ui::ComputingUnlock => {
+                ui::begin_frame(display, "UNLOCKING", "PBKDF2");
+                ui::text_hero_center(display, "Computing...", 24);
+                ui::text_small_center(display, "2048 rounds SHA-512", 42);
+            }
+            Ui::KeyConfirm => self.render_confirm_delete(display),
+            Ui::AddingKey => self.render_adding(display),
+            Ui::BadMnemonic => {
+                ui::begin_frame(display, self.bad_mnemonic_title.as_str(), "BIP39");
+                ui::text_body_center(display, "Check 12 words", 20);
+                ui::text_small_center(display, "Words kept for editing", 36);
+                ui::draw_footer(display, "<EDIT", "", "");
+            }
+            Ui::Restarting => {
+                ui::begin_frame(display, "LOCKING", "WIPE");
+                ui::text_hero_center(display, "Restarting...", 25);
+            }
+        }
+    }
+
+    fn render_idle<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "BTCSIGNER", self.net_badge());
+        let key_count = self.keys.len();
+        let unlocked = self.unlocked_count();
+
+        let mut hero = String::<24>::new();
+        let mut sub = String::<28>::new();
+        if key_count == 0 {
+            let _ = hero.push_str("NO KEY");
+            let _ = sub.push_str("Press KEYS to add");
+        } else if unlocked == 0 {
+            let _ = write!(&mut hero, "{} LOCKED", key_count);
+            let _ = sub.push_str("Unlock key to sign");
+        } else {
+            let _ = write!(&mut hero, "{} READY", unlocked);
+            let _ = write!(&mut sub, "{}/{} keys | IR ready", unlocked, key_count);
+        }
+
+        ui::text_hero_center(display, hero.as_str(), 18);
+        ui::text_small_center(display, sub.as_str(), 38);
+
+        let center = if unlocked > 0 { "LOCK*" } else { "" };
+        ui::draw_footer(display, "NET*", center, "KEYS>");
+    }
+
+    fn render_review_sha<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "TX CHECKSUM", self.net_badge());
+        ui::text_small_center(display, "SHA-256 (first 16 hex)", 17);
+
+        let sha = self.review_sha.as_str();
+        let mut grouped = String::<24>::new();
+        if sha.len() >= 16 {
+            let _ = write!(&mut grouped, "{} {}", &sha[..8], &sha[8..16]);
+        } else {
+            let _ = grouped.push_str(sha);
+        }
+        ui::text_body_center(display, grouped.as_str(), 31);
+        ui::draw_footer(display, "<CANCEL", "", "NEXT>");
+    }
+
+    fn render_summary<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut badge = String::<16>::new();
+        let _ = write!(&mut badge, "{}in {}out", self.review_in_count, self.review_out_count);
+        ui::begin_frame(display, "TX SUMMARY", badge.as_str());
+
+        let mut l0 = String::<24>::new();
+        if self.review_script > 0 {
+            let _ = write!(&mut l0, "Sign: {} ({} scr)", self.review_sign, self.review_script);
+        } else {
+            let _ = write!(&mut l0, "Sign: {}   Keep: {}", self.review_sign, self.review_keep);
+        }
+        ui::text_body(display, l0.as_str(), 2, 15);
+
+        if self.review_script > 0 {
+            let mut l1 = String::<24>::new();
+            let _ = write!(&mut l1, "Keep: {}", self.review_keep);
+            ui::text_body(display, l1.as_str(), 2, 27);
+        }
+
+        if self.review_unrec > 0 {
+            let mut warn = String::<24>::new();
+            let _ = write!(&mut warn, "! NO-KEY: {} !", self.review_unrec);
+            ui::draw_warning_pill(display, warn.as_str(), 40);
+        } else {
+            ui::text_small(display, "No-key: 0 (all matched)", 2, 41);
+        }
+
+        let right = if self.review_non_all_sh > 0 {
+            "!SH>"
+        } else if !self.review_outputs.is_empty() {
+            "OUTS>"
+        } else {
+            "FEE>"
+        };
+        ui::draw_footer(display, "<BACK", "", right);
+    }
+
+    fn render_sighash_warn<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "! NON-ALL SIGHASH !", "");
+        ui::text_body(display, self.review_sh_l1.as_str(), 2, 16);
+        if !self.review_sh_l2.is_empty() {
+            ui::text_body(display, self.review_sh_l2.as_str(), 2, 28);
+        }
+        ui::text_small(display, "Verify sighash carefully", 2, 42);
+        let right = if self.review_outputs.is_empty() {
+            "FEE>"
+        } else {
+            "OUTS>"
+        };
+        ui::draw_footer(display, "<BACK", "", right);
+    }
+
+    /// Per-output verification screen:
+    /// - Top inverted header: `OUT i/N` + semantic tag (`SELF`, `EXT`, `P2A`, `OP_RET`, `!BURN!`, `!UNK!`)
+    /// - Amount row + full wrapped address / 3-line OP_RETURN preview / unknown script hex
+    /// - 3-zone footer (`<BACK` | (OK disabled) | `NEXT>` / `FEE>`)
+    fn render_review_out<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D, idx: usize) {
+        let Some(o) = self.review_outputs.get(idx) else {
+            return;
+        };
+        let total = self.review_outputs.len();
+        let is_last = idx + 1 >= total;
+        let right_nav = if is_last { "FEE>" } else { "NEXT>" };
+
+        let mut title = String::<16>::new();
+        let _ = write!(&mut title, "OUT {}/{}", idx + 1, total);
+
+        let amt_str = fmt_btc(o.amount);
+        let mut amt_line = String::<24>::new();
+        let _ = write!(&mut amt_line, "{} BTC", amt_str);
+
+        // Case 1: Pay-to-Anchor (bc1pfeessrawgf / tb1pfeessrawgf) — anyone-can-spend!
+        if o.kind == ScriptKind::P2a {
+            let high_amt = o.amount > P2A_WARN_SATS;
+            let badge = if high_amt { "!ANYONE!" } else { "P2A ANCHOR" };
+            ui::begin_frame(display, title.as_str(), badge);
+            ui::text_body(display, amt_line.as_str(), 2, 14);
+            if let Some(addr) = o.address.as_deref() {
+                ui::text_body(display, addr, 2, 26);
+            }
+            if high_amt {
+                ui::draw_warning_pill(display, "!ANYONE CAN SPEND!", 40);
+            } else {
+                ui::text_small(display, "Anchor (anyone-can-spend)", 2, 41);
+            }
+            ui::draw_footer(display, "<BACK", "", right_nav);
+            return;
+        }
+
+        // Case 2: Standard address (P2WPKH, P2TR, P2PKH, P2SH, P2WSH)
+        if let Some(addr) = o.address.as_deref() {
+            let mut badge = String::<16>::new();
+            let owner = if o.is_self { "SELF" } else { "EXT" };
+            if self.network == Network::Bitcoin {
+                let _ = write!(&mut badge, "{} {}", o.kind.name(), owner);
+            } else {
+                let _ = write!(&mut badge, "{} {} T4", o.kind.name(), owner);
+            }
+            ui::begin_frame(display, title.as_str(), badge.as_str());
+
+            ui::text_body(display, amt_line.as_str(), 2, 13);
+            if addr.len() <= 42 {
+                ui::text_body(display, &addr[..21.min(addr.len())], 1, 26);
+                if addr.len() > 21 {
+                    ui::text_body(display, &addr[21..], 1, 38);
+                }
+            } else {
+                // Full 62-char P2TR / P2WSH across 3 crisp 9px-step lines (y=24, 33, 42).
+                ui::text_body(display, &addr[..21], 1, 24);
+                ui::text_body(display, &addr[21..42], 1, 33);
+                ui::text_body(display, &addr[42..63.min(addr.len())], 1, 42);
+            }
+            ui::draw_footer(display, "<BACK", "", right_nav);
+            return;
+        }
+
+        // Case 3: OP_RETURN (show up to 60 chars of UTF-8 or 60 hex chars + `...`,
+        // and scream `!BURN!` if carrying non-zero BTC!)
+        if o.kind == ScriptKind::OpReturn {
+            let data_bytes = o
+                .op_return_hex
+                .as_deref()
+                .map(|h| h.len() / 2)
+                .unwrap_or(0);
+            let mut badge = String::<16>::new();
+            if o.amount > 0 {
+                let _ = badge.push_str("!BURN BTC!");
+            } else {
+                let _ = write!(&mut badge, "OP_RET {}B", data_bytes);
+            }
+            ui::begin_frame(display, title.as_str(), badge.as_str());
+
+            if o.amount > 0 {
+                let mut burn = String::<24>::new();
+                let _ = write!(&mut burn, "!BURN {}!", amt_str);
+                ui::draw_warning_pill(display, burn.as_str(), 13);
+            } else {
+                ui::text_small(display, "0 BTC (data output)", 2, 14);
+            }
+
+            if let Some(txt) = o.op_return_utf8.as_deref() {
+                // Render up to 3 lines x 21 chars (with quotes and `..` on truncation).
+                let mut flat = String::<72>::new();
+                let _ = flat.push('"');
+                let mut truncated = false;
+                for ch in txt.chars() {
+                    let c = if ch.is_ascii_graphic() || ch == ' ' {
+                        ch
+                    } else {
+                        '.'
+                    };
+                    if flat.len() >= 60 {
+                        truncated = true;
+                        break;
+                    }
+                    let _ = flat.push(c);
+                }
+                if truncated {
+                    let _ = flat.push_str("..");
+                } else {
+                    let _ = flat.push('"');
+                }
+                draw_wrapped_3lines(display, flat.as_str(), 24);
+            } else if let Some(hex) = o.op_return_hex.as_deref() {
+                let mut flat = String::<66>::new();
+                if hex.len() > 60 {
+                    let _ = flat.push_str(&hex[..59]);
+                    let _ = flat.push_str("..");
+                } else {
+                    let _ = flat.push_str(hex);
+                }
+                draw_wrapped_3lines(display, flat.as_str(), 24);
+            } else {
+                ui::text_small(display, "(empty OP_RETURN)", 2, 28);
+            }
+
+            ui::draw_footer(display, "<BACK", "", right_nav);
+            return;
+        }
+
+        // Case 4: Unknown / non-standard scriptPubKey
+        ui::begin_frame(display, title.as_str(), "!UNKNOWN!");
+        ui::text_body(display, amt_line.as_str(), 2, 13);
+        let mut meta = String::<24>::new();
+        let _ = write!(&mut meta, "Raw script ({} B):", o.byte_len);
+        ui::text_small(display, meta.as_str(), 2, 25);
+
+        let hex = o.raw_hex_prefix.as_str();
+        let truncated = o.byte_len > 21;
+        let l1 = &hex[..21.min(hex.len())];
+        ui::text_body(display, l1, 1, 34);
+        if hex.len() > 21 {
+            let mut l2 = String::<24>::new();
+            if truncated {
+                let take = (hex.len() - 21).min(19);
+                let _ = l2.push_str(&hex[21..21 + take]);
+                let _ = l2.push_str("..");
+            } else {
+                let _ = l2.push_str(&hex[21..]);
+            }
+            ui::text_body(display, l2.as_str(), 1, 44);
+        }
+        ui::draw_footer(display, "<BACK", "", right_nav);
+    }
+
+    fn render_confirm<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "CONFIRM SIGN", self.net_badge());
+
+        let in_s = fmt_btc(self.review_in_sats);
+        let out_s = fmt_btc(self.review_out_sats);
+        let mut in_val = String::<20>::new();
+        let _ = write!(&mut in_val, "{} BTC", in_s);
+        let mut out_val = String::<20>::new();
+        let _ = write!(&mut out_val, "{} BTC", out_s);
+
+        ui::text_small(display, "IN", 2, 16);
+        ui::text_body_right(display, in_val.as_str(), 126, 14);
+
+        ui::text_small(display, "OUT", 2, 29);
+        ui::text_body_right(display, out_val.as_str(), 126, 27);
+
+        ui::text_small(display, "FEE", 2, 42);
+        match self.review_fee_sats {
+            Some(f) => {
+                let mut fee_val = String::<20>::new();
+                let _ = write!(&mut fee_val, "{} BTC", fmt_btc(f));
+                ui::text_body_right(display, fee_val.as_str(), 126, 40);
+            }
+            None => {
+                ui::text_body_right(display, "? UNKNOWN", 126, 40);
+            }
+        }
+
+        ui::draw_footer_cta(display, "<BACK", "SIGN", "");
+    }
+
+    fn render_done<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, self.done_title.as_str(), "");
+        if !self.done_lines[0].is_empty() {
+            ui::text_body_center(display, self.done_lines[0].as_str(), 20);
+        }
+        if !self.done_lines[1].is_empty() {
+            ui::text_small_center(display, self.done_lines[1].as_str(), 36);
+        }
+        ui::draw_footer_cta(display, "", "OK", "");
+    }
+
+    fn render_signed<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "TX SIGNED", self.net_badge());
+        ui::text_small(display, "TXID (first 16 hex):", 2, 14);
+
+        let t = self.txid.as_str();
+        let mut grouped = String::<24>::new();
+        if t.len() >= 16 {
+            let _ = write!(&mut grouped, "{} {}", &t[..8], &t[8..16]);
+        } else {
+            let _ = grouped.push_str(t);
+        }
+        ui::text_body_center(display, grouped.as_str(), 26);
+
+        let mut chunks = String::<24>::new();
+        let _ = write!(&mut chunks, "QR chunks: {}", self.qr_total);
+        ui::text_small_center(display, chunks.as_str(), 41);
+
+        ui::draw_footer_cta(display, "<HOME", "DONE", "QR>");
+    }
+
+    fn render_qr<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut payload = String::<256>::new();
+        qr::build_payload(
+            &self.signed_raw,
+            self.qr_index,
+            self.qr_total,
+            self.signed_sha.as_str(),
+            &mut payload,
+        );
+        let mut page = String::<16>::new();
+        let _ = write!(&mut page, "{}/{}", self.qr_index + 1, self.qr_total);
+        let nav = if self.qr_index + 1 < self.qr_total {
+            "NEXT>"
+        } else {
+            "LAST"
+        };
+        if let Err(e) = qr::render_lines(
+            display,
+            payload.as_str(),
+            &["SIGNED", page.as_str(), "", "OK=done", nav],
+        ) {
+            ui::begin_frame(display, "QR ERROR", "");
+            ui::text_body_center(display, e.as_str(), 26);
+            ui::draw_footer(display, "", "OK", "");
+        }
+    }
+
+    fn render_keys<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut badge = String::<12>::new();
+        let _ = write!(&mut badge, "{}/{}", self.keys.len(), MAX_KEYS);
+        ui::begin_frame(display, "KEY MANAGER", badge.as_str());
+
+        let num = self.keys.len();
+        let start = self.key_cursor.saturating_sub(2);
+        for slot in 0..3 {
+            let entry = start + slot;
+            if entry > num {
+                break;
+            }
+            let y = 14 + (slot as i32) * 13;
+            let selected = entry == self.key_cursor;
+            if entry < num {
+                let mut left = String::<24>::new();
+                let lbl = self.keys[entry].label.as_str();
+                let _ = write!(&mut left, "{}: {}", entry + 1, &lbl[..12.min(lbl.len())]);
+                let right = if self.keys[entry].derived.is_some() {
+                    "RDY"
+                } else {
+                    "LCK"
+                };
+                ui::draw_menu_row(display, y, left.as_str(), right, selected);
+            } else {
+                ui::draw_menu_row(display, y, "+ Add new key", "", selected);
+            }
+        }
+
+        let left_nav = if self.key_cursor == 0 { "<HOME" } else { "<UP" };
+        let right_nav = if self.key_cursor < num { "DOWN>" } else { "" };
+        ui::draw_footer(display, left_nav, "OPEN", right_nav);
+    }
+
+    fn render_key_detail<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let entry = &self.keys[self.key_cursor];
+        let mut title = String::<16>::new();
+        let _ = write!(&mut title, "KEY {}/{}", self.key_cursor + 1, self.keys.len());
+
+        match &entry.derived {
+            Some(d) => {
+                ui::begin_frame(display, title.as_str(), self.net_badge());
+                let start = self.key_menu_cursor.saturating_sub(2);
+                for slot in 0..3 {
+                    let idx = start + slot;
+                    if idx >= KEY_MENU_ITEMS {
+                        break;
+                    }
+                    let y = 14 + (slot as i32) * 13;
+                    let selected = idx == self.key_menu_cursor;
+                    let (left, right) = key_menu_parts(idx, d);
+                    ui::draw_menu_row(display, y, left.as_str(), right.as_str(), selected);
+                }
+                let left_nav = if self.key_menu_cursor == 0 {
+                    "<BACK"
+                } else {
+                    "<UP"
+                };
+                let right_nav = if self.key_menu_cursor + 1 < KEY_MENU_ITEMS {
+                    "DOWN>"
+                } else {
+                    ""
+                };
+                ui::draw_footer(display, left_nav, "OPEN", right_nav);
+            }
+            None => {
+                ui::begin_frame(display, title.as_str(), "LOCKED");
+                let mut lbl = String::<24>::new();
+                let _ = write!(&mut lbl, "{} ...", entry.label.as_str());
+                ui::text_body_center(display, lbl.as_str(), 20);
+                ui::text_small_center(display, "Passphrase required", 36);
+                ui::draw_footer_cta(display, "<BACK", "UNLOCK", "DEL>");
+            }
+        }
+    }
+
+    fn render_key_info<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let Some(d) = self.keys[self.key_cursor].derived.as_ref() else {
+            return;
+        };
+        let (title, val): (&str, &str) = match self.key_info_kind {
+            0 => ("P2WPKH", d.p2wpkh.as_str()),
+            1 => ("P2TR", d.p2tr.as_str()),
+            2 => ("P2PKH", d.p2pkh.as_str()),
+            _ => ("PUBKEY", d.pubkey.as_str()),
+        };
+
+        if self.key_info_qr {
+            let mut r0 = String::<16>::new();
+            let _ = write!(&mut r0, "KEY {}/{}", self.key_cursor + 1, self.keys.len());
+            let mut r2 = String::<16>::new();
+            let _ = write!(&mut r2, "{}/4", self.key_info_kind + 1);
+            if let Err(e) = qr::render_lines_low(
+                display,
+                val,
+                &[r0.as_str(), title, r2.as_str(), "OK=text", "NEXT BACK"],
+            ) {
+                ui::begin_frame(display, "QR ERROR", "");
+                ui::text_body_center(display, e.as_str(), 26);
+                ui::draw_footer(display, "<BACK", "", "");
+            }
+            return;
+        }
+
+        let mut hdr = String::<16>::new();
+        let _ = write!(&mut hdr, "{} {}/4", title, self.key_info_kind + 1);
+        ui::begin_frame(display, hdr.as_str(), self.net_badge());
+
+        if val.len() > 63 {
+            // 66-char PubKey fits cleanly across 4 lines of FONT_6X10 (y=13, 23, 33, 43).
+            ui::text_body(display, &val[..21], 1, 13);
+            ui::text_body(display, &val[21..42], 1, 23);
+            ui::text_body(display, &val[42..63], 1, 33);
+            ui::text_body(display, &val[63..], 1, 43);
+        } else if val.len() > 42 {
+            ui::text_body(display, &val[..21], 1, 16);
+            ui::text_body(display, &val[21..42], 1, 27);
+            ui::text_body(display, &val[42..], 1, 38);
+        } else {
+            ui::text_body(display, &val[..21.min(val.len())], 1, 20);
+            if val.len() > 21 {
+                ui::text_body(display, &val[21..], 1, 33);
+            }
+        }
+        ui::draw_footer(display, "<BACK", "QR", "TYPE>");
+    }
+
+    fn render_unlock<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut badge = String::<16>::new();
+        if self.passphrase.len() >= MAX_PASSPHRASE {
+            let _ = badge.push_str("FULL");
+        } else {
+            let _ = write!(&mut badge, "{}/{}", self.passphrase.len(), MAX_PASSPHRASE);
+        }
+        let mut title = String::<16>::new();
+        let _ = write!(&mut title, "PASS (K{})", self.key_cursor + 1);
+        ui::begin_frame(display, title.as_str(), badge.as_str());
+
+        if self.passphrase.is_empty() && self.seq.is_empty() {
+            ui::text_body_center(display, "Morse or OK=empty", 20);
+            ui::text_small_center(display, "---- del  ........ clr", 38);
+        } else {
+            let p = self.passphrase.as_str();
+            let max_p = if self.seq.is_empty() {
+                20
+            } else {
+                19usize.saturating_sub(self.seq.len())
+            };
+            let shown = if p.len() > max_p {
+                &p[p.len() - max_p..]
+            } else {
+                p
+            };
+            let mut l1 = String::<24>::new();
+            if self.seq.is_empty() {
+                let _ = l1.push_str(shown);
+            } else if shown.is_empty() {
+                let _ = l1.push_str(self.seq.as_str());
+            } else {
+                let _ = write!(&mut l1, "{} {}", shown, self.seq);
+            }
+            ui::text_body(display, l1.as_str(), 2, 20);
+            ui::text_small(display, "---- del  ........ clr", 2, 40);
+        }
+
+        ui::draw_footer_cta(display, "<CANCEL", "UNLOCK", "");
+    }
+
+    fn render_adding<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let cur = &self.words[self.idx as usize];
+        let mut cands: Vec<&str, 4> = Vec::new();
+        if !cur.is_empty() {
+            wordlist::candidates(cur.as_str(), &mut cands);
+        }
+
+        let mut title = String::<16>::new();
+        let _ = write!(&mut title, "WORD {}/{}", self.idx + 1, MNEMONIC_WORDS);
+        ui::begin_frame(display, title.as_str(), "MORSE");
+
+        let mut l1: String<32> = String::new();
+        if cur.is_empty() {
+            if self.seq.is_empty() {
+                let _ = l1.push_str("Tap Morse...");
+            } else {
+                let _ = write!(&mut l1, "{}", self.seq);
+            }
+        } else if self.seq.is_empty() {
+            let _ = l1.push_str(cur.as_str());
+        } else {
+            let _ = write!(&mut l1, "{} {}", cur, self.seq);
+        }
+        ui::text_body(display, l1.as_str(), 2, 14);
+
+        let mut c12: String<28> = String::new();
+        let mut c34: String<28> = String::new();
+        if let Some(c) = cands.first().copied() {
+            let _ = write!(&mut c12, "1:{c}");
+        }
+        if let Some(c) = cands.get(1).copied() {
+            let _ = write!(&mut c12, "  2:{c}");
+        }
+        if let Some(c) = cands.get(2).copied() {
+            let _ = write!(&mut c34, "3:{c}");
+        }
+        if let Some(c) = cands.get(3).copied() {
+            let _ = write!(&mut c34, "  4:{c}");
+        }
+        if !c12.is_empty() {
+            ui::text_small(display, c12.as_str(), 2, 30);
+        }
+        if !c34.is_empty() {
+            ui::text_small(display, c34.as_str(), 2, 41);
+        }
+
+        let left = if self.idx == 0 { "<CANCEL" } else { "<PREV" };
+        let right = if self.idx as usize == MNEMONIC_WORDS - 1 {
+            "SAVE>"
+        } else {
+            "NEXT>"
+        };
+        ui::draw_footer(display, left, "", right);
+    }
+
+    fn render_confirm_delete<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "! DELETE KEY !", "");
+        let mut step = String::<24>::new();
+        let _ = write!(&mut step, "Press NEXT x{}", self.confirm_count);
+        ui::text_body_center(display, step.as_str(), 20);
+        ui::text_small_center(display, "Erases key from flash", 37);
+        ui::draw_footer(display, "<NO", "", "YES>");
+    }
+}
+
+fn draw_wrapped_3lines<D: DrawTarget<Color = BinaryColor>>(display: &mut D, s: &str, y0: i32) {
+    let b = s.as_bytes();
+    for row in 0..3 {
+        let start = row * 21;
+        if start >= b.len() {
+            break;
+        }
+        let end = (start + 21).min(b.len());
+        if let Ok(chunk) = core::str::from_utf8(&b[start..end]) {
+            ui::text_body(display, chunk, 1, y0 + (row as i32) * 9);
+        }
+    }
+}
+
+fn key_menu_parts(idx: usize, d: &DerivedKey) -> (String<16>, String<16>) {
+    let mut left = String::<16>::new();
+    let mut right = String::<16>::new();
+    match idx {
+        0 => {
+            let _ = left.push_str("P2WPKH");
+            let v = d.p2wpkh.as_str();
+            let _ = right.push_str(&v[..10.min(v.len())]);
+        }
+        1 => {
+            let _ = left.push_str("P2TR");
+            let v = d.p2tr.as_str();
+            let _ = right.push_str(&v[..10.min(v.len())]);
+        }
+        2 => {
+            let _ = left.push_str("P2PKH");
+            let v = d.p2pkh.as_str();
+            let _ = right.push_str(&v[..10.min(v.len())]);
+        }
+        3 => {
+            let _ = left.push_str("PubKey");
+            let v = d.pubkey.as_str();
+            let _ = right.push_str(&v[..10.min(v.len())]);
+        }
+        4 => {
+            let _ = left.push_str("Rekey");
+            let _ = right.push_str("passphrase");
+        }
+        5 => {
+            let _ = left.push_str("Delete key");
+            let _ = right.push_str("erase");
+        }
+        _ => {}
+    }
+    (left, right)
+}
+
+fn render_receiving<D: DrawTarget<Color = BinaryColor>>(display: &mut D, rx: &FrameRx) {
+    let mut badge = String::<16>::new();
+    match rx.total_frames {
+        Some(n) => {
+            let _ = write!(&mut badge, "{}/{}", rx.received, n);
+        }
+        None => {
+            let _ = write!(&mut badge, "{}/?", rx.received);
+        }
+    }
+    ui::begin_frame(display, "IR RECEIVE", badge.as_str());
+
+    let max = rx.total_frames.map(|n| n as u32).unwrap_or(0);
+    ui::draw_progress_bar(display, 6, 18, 116, 11, rx.received as u32, max);
+
+    let mut info = String::<28>::new();
+    match rx.total_frames {
+        Some(n) if rx.received as usize >= n as usize => {
+            let _ = write!(&mut info, "All {} frames received", n);
+        }
+        Some(n) => {
+            let _ = write!(&mut info, "Receiving {} of {}...", rx.received, n);
+        }
+        None => {
+            let _ = info.push_str("Waiting for header...");
+        }
+    }
+    ui::text_small_center(display, info.as_str(), 36);
+
+    ui::draw_footer_cta(display, "<CANCEL", "VERIFY", "");
+}
+
+fn render_errors<D: DrawTarget<Color = BinaryColor>>(
+    display: &mut D,
+    bad: &Vec<u8, 32>,
+    missing: &Vec<u8, 32>,
+) {
+    let mut badge = String::<16>::new();
+    let _ = write!(&mut badge, "B:{} M:{}", bad.len(), missing.len());
+    ui::begin_frame(display, "! IR ERRORS !", badge.as_str());
+
+    let mut l1: String<28> = String::new();
+    let _ = write!(&mut l1, "Bad:  {:?}", bad);
+    let mut l2: String<28> = String::new();
+    let _ = write!(&mut l2, "Miss: {:?}", missing);
+    ui::text_small(display, &l1[..25.min(l1.len())], 2, 16);
+    ui::text_small(display, &l2[..25.min(l2.len())], 2, 28);
+    ui::text_small(display, "Resend batch then OK", 2, 42);
+    ui::draw_footer_cta(display, "<CANCEL", "RETRY", "");
+}
+
+fn do_sign(
+    rx: &FrameRx,
+    keys: &[KeyEntry],
+    network: Network,
+) -> Result<(AVec<u8>, AString, String<64>)> {
+    let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
+    let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
+    let mut tx = tx_json.to_transaction()?;
+    let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
+    for k in keys {
+        if let Some(d) = k.derived.as_ref() {
+            let _ = loaded.push(LoadedKey::from_secret(d.secret, network)?);
+        }
+    }
+    if loaded.is_empty() {
+        return Err(Error::msg("no unlocked key"));
+    }
+    let outcome = sign::sign_all(&tx_json, &mut tx, &loaded, EcdsaSighashType::All)?;
+    if !outcome.unrecognized.is_empty() {
+        return Err(Error::msg("key not found"));
+    }
+
+    let raw = serialize(&tx);
+    let mut hex = AString::with_capacity(raw.len() * 2);
+    for &b in &raw {
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    let mut txid = String::<64>::new();
+    let _ = write!(&mut txid, "{}", tx.compute_txid());
+    Ok((raw, hex, txid))
+}
+
+pub fn fmt_btc(sats: u64) -> String<24> {
+    let whole = sats / 100_000_000;
+    let frac = sats % 100_000_000;
+    let mut s = String::<24>::new();
+    let _ = write!(&mut s, "{}.{:08}", whole, frac);
+    s
+}
+
+struct ReviewInfo {
+    in_sats: u64,
+    out_sats: u64,
+    fee_sats: Option<u64>,
+    sha_s: String<24>,
+    in_count: usize,
+    out_count: usize,
+    sign_count: usize,
+    script_count: usize,
+    keep_count: usize,
+    unrec_count: usize,
+    non_all_sh_count: usize,
+    sh_l1: String<32>,
+    sh_l2: String<32>,
+    outputs: AVec<ReviewOutput>,
+}
+
+fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<ReviewInfo> {
+    let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
+    let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
+    sign::validate_tx_sighashes(&tx_json)?;
+
+    let mut total_in = 0u64;
+    let mut all_have_amount = true;
+    for input in &tx_json.input {
+        match input.prev_amount {
+            Some(a) => {
+                total_in = total_in
+                    .checked_add(a)
+                    .ok_or_else(|| Error::msg("in amount overflow"))?;
+            }
+            None => all_have_amount = false,
+        }
+    }
+    let mut total_out = 0u64;
+    for o in &tx_json.out {
+        total_out = total_out
+            .checked_add(o.amount)
+            .ok_or_else(|| Error::msg("out amount overflow"))?;
+    }
+    let fee = if all_have_amount {
+        let f = total_in
+            .checked_sub(total_out)
+            .ok_or_else(|| Error::msg("out exceeds in"))?;
+        Some(f)
+    } else {
+        None
+    };
+
+    let digest = Sha256::digest(rx.message());
+    let bytes = digest.as_slice();
+    let mut sha = String::<24>::new();
+    for &b in &bytes[..8] {
+        let _ = write!(&mut sha, "{:02x}", b);
+    }
+
+    let in_count = tx_json.input.len();
+    let out_count = tx_json.out.len();
+    let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
+    for k in keys {
+        if let Some(d) = k.derived.as_ref() {
+            let _ = loaded.push(LoadedKey::from_secret(d.secret, network)?);
+        }
+    }
+
+    let mut outputs = AVec::with_capacity(tx_json.out.len());
+    for o in &tx_json.out {
+        let spk_bytes = parse_hex(&o.script_pub_key)
+            .map_err(|_| Error::msg("bad output script"))?;
+        let spk = ScriptBuf::from_bytes(spk_bytes);
+        let info = inspect_script(spk.as_script(), network);
+        let is_self = sign::classify_any(spk.as_script(), &loaded).is_some();
+        let mut raw_hex_prefix = String::<44>::new();
+        for &b in spk.as_bytes().iter().take(21) {
+            let _ = write!(&mut raw_hex_prefix, "{:02x}", b);
+        }
+        outputs.push(ReviewOutput {
+            amount: o.amount,
+            kind: info.kind,
+            address: info.address,
+            op_return_utf8: info.op_return_utf8,
+            op_return_hex: info.op_return_hex,
+            raw_hex_prefix,
+            byte_len: info.byte_len,
+            is_self,
+        });
+    }
+
+    let inspections = sign::inspect_inputs(&tx_json, &loaded, network);
+    let mut sign_count = 0usize;
+    let mut script_count = 0usize;
+    let mut keep_count = 0usize;
+    let mut unrec_count = 0usize;
+    for insp in &inspections {
+        match &insp.status {
+            sign::InputMatchStatus::Signable { input_type, .. } => {
+                sign_count += 1;
+                if input_type.is_template() {
+                    script_count += 1;
+                }
+            }
+            sign::InputMatchStatus::Satisfied => keep_count += 1,
+            sign::InputMatchStatus::MissingKey { .. }
+            | sign::InputMatchStatus::PartialKey { .. }
+            | sign::InputMatchStatus::Unsupported { .. } => unrec_count += 1,
+            sign::InputMatchStatus::InvalidScript { error } => {
+                return Err(Error::owned(error.clone()));
+            }
+        }
+    }
+
+    let non_all_list = sign::collect_non_all_sighashes(&tx_json)?;
+    let non_all_sh_count = non_all_list.len();
+    let mut sh_l1 = String::<32>::new();
+    let mut sh_l2 = String::<32>::new();
+    for (i, &(idx, sh_code)) in non_all_list.iter().enumerate() {
+        let name = sign::sighash_code_short_name(sh_code);
+        if i == 0 {
+            let _ = write!(&mut sh_l1, "#{idx}:{name}");
+        } else if i == 1 {
+            let _ = write!(&mut sh_l2, "#{idx}:{name}");
+        }
+    }
+    if non_all_sh_count > 2 {
+        sh_l2.clear();
+        let _ = write!(&mut sh_l2, "+{} more non-ALL", non_all_sh_count - 1);
+    }
+
+    Ok(ReviewInfo {
+        in_sats: total_in,
+        out_sats: total_out,
+        fee_sats: fee,
+        sha_s: sha,
+        in_count,
+        out_count,
+        sign_count,
+        script_count,
+        keep_count,
+        unrec_count,
+        non_all_sh_count,
+        sh_l1,
+        sh_l2,
+        outputs,
+    })
+}
+
+fn zeroize_string<const N: usize>(s: &mut String<N>) {
+    unsafe {
+        zeroize_bytes(s.as_bytes_mut());
+    }
+    s.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use btcsigner_core::hex_util::encode_hex;
+    use btcsigner_core::model::{TxInJson, TxOutJson};
+    use btcsigner_core::script::{build_op_return, P2A_SCRIPT_BYTES};
+
+    struct MemStore {
+        saved: Vec<[u16; MNEMONIC_WORDS], MAX_KEYS>,
+    }
+
+    impl MemStore {
+        fn new() -> Self {
+            Self { saved: Vec::new() }
+        }
+    }
+
+    impl KeyStore for MemStore {
+        fn save_keys(&mut self, keys: &[[u16; MNEMONIC_WORDS]]) -> core::result::Result<(), ()> {
+            self.saved.clear();
+            for &k in keys {
+                self.saved.push(k).map_err(|_| ())?;
+            }
+            Ok(())
+        }
+    }
+
+    fn abandon_indices() -> [u16; 12] {
+        let mut idx = [0u16; 12];
+        idx[11] = wordlist::word_to_index("about").unwrap();
+        idx
+    }
+
+    #[test]
+    fn full_3button_review_outputs_and_sign_flow() {
+        let mut store = MemStore::new();
+        let mut app = App::new(&[]);
+        app.add_mnemonic_indices(abandon_indices(), &mut store)
+            .unwrap();
+        assert_eq!(app.key_count(), 1);
+        assert_eq!(app.unlocked_count(), 0);
+
+        app.unlock_key_direct(0, "").unwrap();
+        assert_eq!(app.unlocked_count(), 1);
+
+        let seed = bip39::mnemonic_to_seed(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "",
+        );
+        let mut sk = [0u8; 32];
+        sk.copy_from_slice(&seed[..32]);
+        let own_key = LoadedKey::from_secret(sk, Network::Bitcoin).unwrap();
+        let ext_key = LoadedKey::from_secret([0x42; 32], Network::Bitcoin).unwrap();
+
+        let tx_json = TxJson {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffd,
+                script_sig: AString::new(),
+                script_sig_items: vec![],
+                witness: vec![],
+                prev_script_pub_key: Some(encode_hex(own_key.p2wpkh_script().as_bytes())),
+                prev_amount: Some(100_000_000),
+                sighash: None,
+            }],
+            out: vec![
+                TxOutJson {
+                    amount: 50_000_000,
+                    script_pub_key: encode_hex(ext_key.p2tr_script().as_bytes()),
+                },
+                TxOutJson {
+                    amount: 49_989_760,
+                    script_pub_key: encode_hex(own_key.p2wpkh_script().as_bytes()),
+                },
+                TxOutJson {
+                    amount: 240,
+                    script_pub_key: encode_hex(&P2A_SCRIPT_BYTES),
+                },
+                TxOutJson {
+                    amount: 0,
+                    script_pub_key: encode_hex(
+                        build_op_return(b"This is a very long OP_RETURN message that exceeds sixty characters easily for truncation testing!").as_bytes(),
+                    ),
+                },
+            ],
+        };
+
+        let raw_json = tx_json.to_minified_json().unwrap();
+        assert!(app.inject_tx_bytes(raw_json.as_bytes()).redraw);
+        assert_eq!(app.ui(), Ui::Receiving);
+
+        assert!(app.handle_ok().redraw);
+        assert_eq!(app.ui(), Ui::Review);
+
+        assert!(app.handle_next(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::Summary);
+
+        // Output 0: external P2TR
+        assert!(app.handle_next(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::ReviewOut { idx: 0 });
+        assert!(!app.review_outputs()[0].is_self);
+        assert_eq!(app.review_outputs()[0].kind, ScriptKind::P2tr);
+
+        // OK must NOT sign while reviewing outputs!
+        assert!(!app.handle_ok().redraw);
+        assert_eq!(app.ui(), Ui::ReviewOut { idx: 0 });
+
+        // Output 1: self P2WPKH
+        assert!(app.handle_next(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::ReviewOut { idx: 1 });
+        assert!(app.review_outputs()[1].is_self);
+
+        // Output 2: P2A bc1pfeessrawgf
+        assert!(app.handle_next(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::ReviewOut { idx: 2 });
+        assert_eq!(app.review_outputs()[2].kind, ScriptKind::P2a);
+        assert_eq!(
+            app.review_outputs()[2].address.as_deref(),
+            Some("bc1pfeessrawgf")
+        );
+
+        // Output 3: long OP_RETURN
+        assert!(app.handle_next(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::ReviewOut { idx: 3 });
+        assert_eq!(app.review_outputs()[3].kind, ScriptKind::OpReturn);
+
+        // BACK & NEXT roundtrip to Confirm
+        assert!(app.handle_back().redraw);
+        assert_eq!(app.ui(), Ui::ReviewOut { idx: 2 });
+        app.handle_next(&mut store);
+        app.handle_next(&mut store);
+        assert_eq!(app.ui(), Ui::Confirm);
+
+        // OK on Confirm signs the transaction
+        let signed = app.handle_ok();
+        assert!(signed.redraw);
+        assert!(signed.signed_log.is_some());
+        assert_eq!(app.ui(), Ui::Signed);
+
+        struct SimFb {
+            lit: usize,
+        }
+        impl embedded_graphics::geometry::OriginDimensions for SimFb {
+            fn size(&self) -> embedded_graphics::geometry::Size {
+                embedded_graphics::geometry::Size::new(128, 64)
+            }
+        }
+        impl DrawTarget for SimFb {
+            type Color = BinaryColor;
+            type Error = core::convert::Infallible;
+            fn draw_iter<I>(&mut self, pixels: I) -> core::result::Result<(), Self::Error>
+            where
+                I: IntoIterator<Item = embedded_graphics::Pixel<Self::Color>>,
+            {
+                for embedded_graphics::Pixel(p, c) in pixels {
+                    if p.x >= 0 && p.x < 128 && p.y >= 0 && p.y < 64 && c == BinaryColor::On {
+                        self.lit += 1;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut fb = SimFb { lit: 0 };
+        app.render(&mut fb);
+        assert!(fb.lit > 0);
+
+        app.handle_next(&mut store);
+        assert_eq!(app.ui(), Ui::Qr);
+        fb.lit = 0;
+        app.render(&mut fb);
+        assert!(fb.lit > 100);
+
+        // Long-press OK on Idle wipes secrets & requests reset
+        app.handle_ok();
+        assert_eq!(app.ui(), Ui::Idle);
+        let r0 = app.poll_buttons(false, true, false, 1_000_000, &mut store);
+        assert!(!r0.request_reset);
+        let r1 = app.poll_buttons(false, true, false, 1_900_000, &mut store);
+        assert!(r1.request_reset);
+        assert_eq!(app.ui(), Ui::Restarting);
+        assert_eq!(app.unlocked_count(), 0);
+    }
+
+    #[test]
+    fn morse_mnemonic_completion_digit_and_next() {
+        let mut store = MemStore::new();
+        let mut app = App::new(&[]);
+        app.handle_next(&mut store); // -> Keys (+ Add new key)
+        app.handle_ok(); // -> AddingKey (word 1/12)
+        assert_eq!(app.ui(), Ui::AddingKey);
+
+        let mut t: u64 = 100_000;
+        let mut tap = |app: &mut App, hold_ms: u64, gap_ms: u64| {
+            app.tick_morse(true, t);
+            t += hold_ms * 1_000;
+            app.tick_morse(false, t);
+            t += 30_000;
+            app.tick_morse(false, t);
+            t += gap_ms * 1_000;
+            app.tick_morse(false, t);
+        };
+
+        // Tap 'a' (.-) then 'b' (-...) -> prefix "ab"
+        tap(&mut app, 60, 60);
+        tap(&mut app, 180, 600);
+        tap(&mut app, 180, 60);
+        tap(&mut app, 60, 60);
+        tap(&mut app, 60, 60);
+        tap(&mut app, 60, 600);
+        assert_eq!(app.words[0].as_str(), "ab");
+
+        // Tap Morse '4' (....-) -> selects 4th candidate "about"
+        tap(&mut app, 60, 60);
+        tap(&mut app, 60, 60);
+        tap(&mut app, 60, 60);
+        tap(&mut app, 60, 60);
+        tap(&mut app, 180, 600);
+        assert_eq!(app.words[0].as_str(), "about");
+
+        // NEXT advances to word 2/12
+        app.handle_next(&mut store);
+        assert_eq!(app.idx, 1);
+
+        // Tap 'a' (.-) then NEXT -> auto-completes candidate #1 ("abandon")
+        tap(&mut app, 60, 60);
+        tap(&mut app, 180, 600);
+        assert_eq!(app.words[1].as_str(), "a");
+        app.handle_next(&mut store);
+        assert_eq!(app.words[1].as_str(), "abandon");
+        assert_eq!(app.idx, 2);
+    }
+}

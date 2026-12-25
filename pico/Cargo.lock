@@ -211,6 +211,7 @@ version = "0.1.0"
 dependencies = [
  "bitcoin",
  "btcsigner-core",
+ "btcsigner-pico-app",
  "cortex-m",
  "cortex-m-rt",
  "defmt",
@@ -225,15 +226,24 @@ dependencies = [
  "embedded-alloc",
  "embedded-graphics",
  "heapless 0.9.4",
- "hex",
  "log",
  "panic-probe",
- "pbkdf2",
- "qrcodegen-no-heap",
- "serde",
- "serde_json",
  "sha2",
  "ssd1306-async",
+]
+
+[[package]]
+name = "btcsigner-pico-app"
+version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "btcsigner-core",
+ "embedded-graphics",
+ "heapless 0.9.4",
+ "pbkdf2",
+ "qrcodegen-no-heap",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

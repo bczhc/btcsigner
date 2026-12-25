@@ -24,25 +24,19 @@ embassy-usb-logger = "0.6.0"
 log = "0.4.33"
 heapless = "0.9.3"
 
-# shared no_std core (same TxJson / LoadedKey / P2WPKH+P2PKH signing as CLI & Web)
+# shared no_std core + platform-independent Pico app state machine / UI
 btcsigner-core = { path = "../crates/btcsigner-core" }
+btcsigner-pico-app = { path = "../crates/btcsigner-pico-app" }
 # crypto (all pure Rust, no_std)
 sha2 = "0.11"
-pbkdf2 = "0.13"
 # rust-bitcoin (same version as the host signer); default-features = false => no_std.
 # The secp256k1 C binding is cross-compiled by the cc crate + arm-none-eabi-gcc.
 bitcoin = { version = "=0.32.102", default-features = false }
-serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
-hex = { version = "0.4", default-features = false, features = ["alloc"] }
 embedded-alloc = "0.7.0"
 
 # SSD1306/SSD1315 OLED (async, embedded-graphics integration)
 ssd1306-async = { git = "https://github.com/kalkyl/ssd1306-async", rev = "21b611be2f0dc85cf7ff6dca01f53a71dbe1c622" }
 embedded-graphics = "0.8.2"
-
-# QR code (no_std, no_alloc, caller buffers)
-qrcodegen-no-heap = "1.8"
 
 # cargo build/run
 [profile.dev]

@@ -2,16 +2,12 @@
 
 extern crate alloc;
 
-pub mod bip39;
-pub mod debouncer;
 pub mod display;
-pub mod frame_rx;
-pub mod infrared;
-pub mod keyer;
-pub mod morse;
 pub mod qr;
 pub mod storage;
 pub mod wif2addr;
-pub mod wordlist;
 
-pub use btcsigner_core::{encode_hex, error, key, model, op_push_bytes, parse_hex, sign};
+pub use btcsigner_pico_app::{
+    app, bip39, debouncer, encode_hex, error, frame_rx, infrared, key, keyer, model, morse,
+    op_push_bytes, parse_hex, sign, ui, wordlist,
+};

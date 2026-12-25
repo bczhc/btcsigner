@@ -29,6 +29,14 @@ const MAX_BUF: usize = 4 + 1 + MAX_KEYS * ENTRY_SIZE;
 
 pub type BlockingFlash<'d> = Flash<'d, FLASH, Blocking, FLASH_SIZE>;
 
+pub struct FlashKeyStore<'d>(pub BlockingFlash<'d>);
+
+impl btcsigner_pico_app::app::KeyStore for FlashKeyStore<'_> {
+    fn save_keys(&mut self, keys: &[[u16; MNEMONIC_WORDS]]) -> Result<(), ()> {
+        save_keys(&mut self.0, keys)
+    }
+}
+
 /// Load the stored mnemonics (empty when there is no valid sector).
 pub fn load_keys(flash: &mut BlockingFlash<'_>) -> Vec<[u16; MNEMONIC_WORDS], MAX_KEYS> {
     let mut keys = Vec::new();

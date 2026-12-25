@@ -1,0 +1,15 @@
+[package]
+name = "btcsigner-pico-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+btcsigner-core = { path = "../btcsigner-core" }
+bitcoin = { version = "=0.32.102", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11", default-features = false }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+heapless = "0.9.3"
+embedded-graphics = "0.8.2"
+qrcodegen-no-heap = "1.8"

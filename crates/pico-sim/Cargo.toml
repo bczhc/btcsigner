@@ -1,0 +1,12 @@
+[package]
+name = "pico-sim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+btcsigner-core = { path = "../btcsigner-core" }
+btcsigner-pico-app = { path = "../btcsigner-pico-app" }
+bitcoin = { version = "=0.32.102", default-features = false }
+embedded-graphics = "0.8.2"
+embedded-graphics-simulator = "0.8.0"

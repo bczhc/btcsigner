@@ -33,6 +33,12 @@ pub struct FrameRx {
     pub received: u16,
 }
 
+impl Default for FrameRx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FrameRx {
     pub fn new() -> Self {
         Self {
@@ -84,6 +90,52 @@ impl FrameRx {
             }
         }
         done
+    }
+
+    /// Directly feed a complete message (chunked into `CHUNK`-byte frames with
+    /// valid checksums) — used by the desktop simulator and automated tests.
+    /// Returns `false` if `msg` is empty or exceeds the 255-frame IR limit (7905 B).
+    pub fn inject_message(&mut self, msg: &[u8]) -> bool {
+        if msg.is_empty() {
+            return false;
+        }
+        let chunks = msg.len().div_ceil(CHUNK);
+        if chunks > 255 || msg.len() > MAX_MSG {
+            return false;
+        }
+        self.reset();
+        // Header frame (seq = 0)
+        self.feed_raw_frame(0, &[chunks as u8]);
+        for (i, part) in msg.chunks(CHUNK).enumerate() {
+            self.feed_raw_frame((i + 1) as u8, part);
+        }
+        true
+    }
+
+    /// Feed one pre-framed packet `[seq][data][sha256(seq+data)[..4]]` directly
+    /// through the same `process_frame()` validation path as hardware IR.
+    pub fn feed_raw_frame(&mut self, seq: u8, data: &[u8]) {
+        self.frame.clear();
+        self.frame_overflow = false;
+        if self.frame.push(seq).is_err() {
+            self.frame_overflow = true;
+        }
+        for &b in data {
+            if self.frame.push(b).is_err() {
+                self.frame_overflow = true;
+            }
+        }
+        if !self.frame_overflow {
+            let h = Sha256::digest(&self.frame);
+            for &b in &h[..4] {
+                if self.frame.push(b).is_err() {
+                    self.frame_overflow = true;
+                }
+            }
+        }
+        self.process_frame();
+        self.frame.clear();
+        self.frame_overflow = false;
     }
 
     fn process_frame(&mut self) {
