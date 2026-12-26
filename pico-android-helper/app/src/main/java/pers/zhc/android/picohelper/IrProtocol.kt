@@ -21,6 +21,9 @@ object IrProtocol {
     const val MAX_CHUNKS = 255
     const val MAX_BYTES = CHUNK_SIZE * MAX_CHUNKS // 7905
     const val DEFAULT_INTER_FRAME_MS = 100L
+    /** Minimum safe inter-frame pause so Pico `IrDecoder` sees >6 ms idle gap reliably. */
+    const val MIN_INTER_FRAME_MS = 20L
+    const val MAX_INTER_FRAME_MS = 5000L
 
     const val NEC_HEADER_MARK_US = 9000
     const val NEC_HEADER_SPACE_US = 4500
@@ -75,6 +78,72 @@ object IrProtocol {
 
     fun chunkCount(byteLength: Int): Int =
         if (byteLength <= 0) 0 else (byteLength + CHUNK_SIZE - 1) / CHUNK_SIZE
+
+    fun isIntervalValid(ms: Long): Boolean = ms in MIN_INTER_FRAME_MS..MAX_INTER_FRAME_MS
+
+    fun clampIntervalMs(ms: Long): Long = ms.coerceIn(MIN_INTER_FRAME_MS, MAX_INTER_FRAME_MS)
+
+    /**
+     * Strips insignificant JSON whitespace outside quoted strings while preserving exact
+     * key order, number formatting, and string contents (so SHA-256 matches Web's canonical
+     * compact JSON byte-for-byte). Returns `null` if `input` is not a balanced JSON object
+     * or is already compact.
+     */
+    fun minifyJsonIfFormatted(input: String): String? {
+        val trimmed = input.trim()
+        if (trimmed.length < 2 || trimmed.first() != '{' || trimmed.last() != '}') {
+            return null
+        }
+        val out = StringBuilder(trimmed.length)
+        val stack = ArrayList<Char>(8)
+        var inString = false
+        var escaped = false
+
+        for (i in trimmed.indices) {
+            val c = trimmed[i]
+            if (inString) {
+                if (c < ' ') return null // unescaped control char inside JSON string
+                out.append(c)
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+            } else {
+                when (c) {
+                    ' ', '\t', '\r', '\n' -> Unit
+                    '"' -> {
+                        inString = true
+                        out.append(c)
+                    }
+                    '{' -> {
+                        stack.add('}')
+                        out.append(c)
+                    }
+                    '[' -> {
+                        stack.add(']')
+                        out.append(c)
+                    }
+                    '}', ']' -> {
+                        if (stack.isEmpty() || stack.removeAt(stack.lastIndex) != c) {
+                            return null
+                        }
+                        out.append(c)
+                        // Root object must only close on the very last non-whitespace char.
+                        if (stack.isEmpty() && i != trimmed.lastIndex) {
+                            return null
+                        }
+                    }
+                    else -> out.append(c)
+                }
+            }
+        }
+        if (inString || stack.isNotEmpty()) return null
+        val minified = out.toString()
+        return if (minified.length < input.length) minified else null
+    }
 
     fun extractChunk(payload: ByteArray, batchIndex: Int): ByteArray {
         val total = chunkCount(payload.size)

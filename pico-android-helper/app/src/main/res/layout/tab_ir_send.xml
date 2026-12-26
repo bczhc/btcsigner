@@ -173,6 +173,50 @@
                         android:scrollbars="vertical"
                         android:textSize="13sp" />
                 </com.google.android.material.textfield.TextInputLayout>
+
+                <!-- 1-tap JSON Minify Tip Banner (shown when input has formatting whitespace) -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/minifyBannerCard"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:visibility="gone"
+                    app:cardBackgroundColor="@color/status_warning_container"
+                    app:cardCornerRadius="12dp"
+                    app:cardElevation="0dp"
+                    app:strokeWidth="0dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="12dp"
+                        android:paddingVertical="8dp">
+
+                        <TextView
+                            android:id="@+id/minifyHintText"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:textAppearance="?attr/textAppearanceBodySmall"
+                            android:textColor="@color/status_on_warning_container" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/minifyButton"
+                            style="@style/Widget.Material3.Button.TonalButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="36dp"
+                            android:layout_marginStart="8dp"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:minWidth="0dp"
+                            android:paddingHorizontal="12dp"
+                            android:text="@string/ir_btn_minify"
+                            android:textSize="12sp"
+                            app:cornerRadius="10dp" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -375,8 +419,9 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        app:chipSpacingHorizontal="6dp"
+                        app:chipSpacingHorizontal="5dp"
                         app:chipSpacingVertical="4dp"
+                        app:singleLine="true"
                         app:singleSelection="true">
 
                         <com.google.android.material.chip.Chip
@@ -386,14 +431,17 @@
                             android:layout_height="wrap_content"
                             android:checkable="true"
                             android:fontFamily="monospace"
+                            android:minWidth="0dp"
                             android:text="@string/ir_interval_80"
                             android:textSize="12sp"
                             app:checkedIconVisible="false"
                             app:chipCornerRadius="10dp"
-                            app:chipEndPadding="6dp"
+                            app:chipEndPadding="4dp"
                             app:chipMinHeight="36dp"
-                            app:chipStartPadding="6dp"
-                            app:ensureMinTouchTargetSize="false" />
+                            app:chipStartPadding="4dp"
+                            app:ensureMinTouchTargetSize="false"
+                            app:textEndPadding="4dp"
+                            app:textStartPadding="4dp" />
 
                         <com.google.android.material.chip.Chip
                             android:id="@+id/chipInterval100"
@@ -403,14 +451,17 @@
                             android:checkable="true"
                             android:checked="true"
                             android:fontFamily="monospace"
+                            android:minWidth="0dp"
                             android:text="@string/ir_interval_100"
                             android:textSize="12sp"
                             app:checkedIconVisible="false"
                             app:chipCornerRadius="10dp"
-                            app:chipEndPadding="6dp"
+                            app:chipEndPadding="4dp"
                             app:chipMinHeight="36dp"
-                            app:chipStartPadding="6dp"
-                            app:ensureMinTouchTargetSize="false" />
+                            app:chipStartPadding="4dp"
+                            app:ensureMinTouchTargetSize="false"
+                            app:textEndPadding="4dp"
+                            app:textStartPadding="4dp" />
 
                         <com.google.android.material.chip.Chip
                             android:id="@+id/chipInterval150"
@@ -419,20 +470,23 @@
                             android:layout_height="wrap_content"
                             android:checkable="true"
                             android:fontFamily="monospace"
+                            android:minWidth="0dp"
                             android:text="@string/ir_interval_150"
                             android:textSize="12sp"
                             app:checkedIconVisible="false"
                             app:chipCornerRadius="10dp"
-                            app:chipEndPadding="6dp"
+                            app:chipEndPadding="4dp"
                             app:chipMinHeight="36dp"
-                            app:chipStartPadding="6dp"
-                            app:ensureMinTouchTargetSize="false" />
+                            app:chipStartPadding="4dp"
+                            app:ensureMinTouchTargetSize="false"
+                            app:textEndPadding="4dp"
+                            app:textStartPadding="4dp" />
                     </com.google.android.material.chip.ChipGroup>
 
                     <com.google.android.material.textfield.TextInputLayout
                         android:id="@+id/intervalInputLayout"
                         style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
-                        android:layout_width="94dp"
+                        android:layout_width="104dp"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"
                         android:hint="@string/ir_interval_custom_hint"
@@ -454,6 +508,15 @@
                             android:textSize="13sp" />
                     </com.google.android.material.textfield.TextInputLayout>
                 </LinearLayout>
+
+                <TextView
+                    android:id="@+id/intervalErrorText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:textAppearance="?attr/textAppearanceBodySmall"
+                    android:textColor="?attr/colorError"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:layout_width="match_parent"

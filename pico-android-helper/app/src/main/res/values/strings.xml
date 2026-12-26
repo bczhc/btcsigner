@@ -88,6 +88,10 @@
     <string name="ir_msg_pasted">已从剪贴板粘贴（%1$d 字节）</string>
     <string name="ir_msg_clipboard_empty">剪贴板中没有文本内容</string>
     <string name="ir_msg_cleared">已清空输入内容</string>
+    <string name="ir_btn_minify">一键压缩</string>
+    <string name="ir_minify_hint">含格式化空白，可压缩省 %1$d B（确保校验和与网页一致）</string>
+    <string name="ir_minify_hint_with_chunks">含格式化空白，可压缩省 %1$d B / 少发 %2$d 批</string>
+    <string name="ir_msg_minified">已压缩 JSON：节省 %1$d B（现 %2$d B）</string>
 
     <string name="ir_metric_size_label">有效载荷</string>
     <string name="ir_metric_size_value">%1$d / %2$d B</string>
@@ -106,7 +110,8 @@
     <string name="ir_interval_100">100ms</string>
     <string name="ir_interval_150">150ms</string>
     <string name="ir_interval_default_value">100</string>
-    <string name="ir_interval_custom_hint">自定义(ms)</string>
+    <string name="ir_interval_custom_hint">自定义 ms</string>
+    <string name="ir_interval_range_error">帧间隔需在 %1$d–%2$d ms 之间（Pico 红外解码至少需 &gt;6 ms 空闲间隔）</string>
 
     <string name="ir_btn_send_all">发送全部</string>
     <string name="ir_btn_resend">补发批次</string>

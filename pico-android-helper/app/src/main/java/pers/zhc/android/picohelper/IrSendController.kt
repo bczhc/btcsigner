@@ -46,6 +46,7 @@ class IrSendController(
     private var fullShaExpanded: Boolean = false
     private var syncingInterval: Boolean = false
     private var currentFullSha: String = ""
+    private var pendingMinifiedJson: String? = null
     private var activeDialog: AlertDialog? = null
 
     init {
@@ -157,6 +158,17 @@ class IrSendController(
             binding.progressCard.visibility = View.GONE
             showSnackbar(activity.getString(R.string.ir_msg_cleared))
         }
+
+        binding.minifyButton.setOnClickListener {
+            if (isSending) return@setOnClickListener
+            val minified = pendingMinifiedJson ?: return@setOnClickListener
+            val oldBytes = currentPayloadBytes().size
+            val newBytes = minified.toByteArray(Charsets.UTF_8).size
+            val saved = (oldBytes - newBytes).coerceAtLeast(0)
+            binding.payloadInput.setText(minified)
+            binding.payloadInput.setSelection(minified.length)
+            showSnackbar(activity.getString(R.string.ir_msg_minified, saved, newBytes))
+        }
     }
 
     private fun setupPayloadWatcher() {
@@ -228,8 +240,34 @@ class IrSendController(
                     else -> binding.intervalChipGroup.clearCheck()
                 }
                 syncingInterval = false
+                updateIntervalValidation()
+                updateControlEnabledStates()
             }
         })
+        updateIntervalValidation()
+    }
+
+    private fun parsedIntervalMs(): Long? {
+        val raw = binding.intervalInput.text?.toString()?.trim().orEmpty()
+        if (raw.isEmpty()) return IrProtocol.DEFAULT_INTER_FRAME_MS
+        return raw.toLongOrNull()
+    }
+
+    private fun isIntervalValid(): Boolean {
+        val v = parsedIntervalMs() ?: return false
+        return IrProtocol.isIntervalValid(v)
+    }
+
+    private fun updateIntervalValidation() {
+        val valid = isIntervalValid()
+        binding.intervalErrorText.visibility = if (valid) View.GONE else View.VISIBLE
+        if (!valid) {
+            binding.intervalErrorText.text = activity.getString(
+                R.string.ir_interval_range_error,
+                IrProtocol.MIN_INTER_FRAME_MS,
+                IrProtocol.MAX_INTER_FRAME_MS,
+            )
+        }
     }
 
     private fun setupSendControls() {
@@ -261,10 +299,27 @@ class IrSendController(
     }
 
     private fun updatePayloadInfo() {
-        val bytes = currentPayloadBytes()
+        val rawText = binding.payloadInput.text?.toString().orEmpty()
+        val bytes = rawText.toByteArray(Charsets.UTF_8)
         val byteLen = bytes.size
         val chunks = IrProtocol.chunkCount(byteLen)
         val overflow = byteLen > IrProtocol.MAX_BYTES
+
+        val minified = IrProtocol.minifyJsonIfFormatted(rawText)
+        pendingMinifiedJson = minified
+        if (minified != null) {
+            val minBytes = minified.toByteArray(Charsets.UTF_8).size
+            val savedBytes = (byteLen - minBytes).coerceAtLeast(0)
+            val savedChunks = (chunks - IrProtocol.chunkCount(minBytes)).coerceAtLeast(0)
+            binding.minifyBannerCard.visibility = View.VISIBLE
+            binding.minifyHintText.text = if (savedChunks > 0) {
+                activity.getString(R.string.ir_minify_hint_with_chunks, savedBytes, savedChunks)
+            } else {
+                activity.getString(R.string.ir_minify_hint, savedBytes)
+            }
+        } else {
+            binding.minifyBannerCard.visibility = View.GONE
+        }
 
         binding.sizeMetricText.text = activity.getString(
             R.string.ir_metric_size_value,
@@ -316,11 +371,12 @@ class IrSendController(
 
     private fun updateControlEnabledStates() {
         val bytes = currentPayloadBytes()
-        val valid = bytes.isNotEmpty() && bytes.size <= IrProtocol.MAX_BYTES
+        val valid = bytes.isNotEmpty() && bytes.size <= IrProtocol.MAX_BYTES && isIntervalValid()
 
         binding.scanQrInputButton.isEnabled = !isSending
         binding.pasteButton.isEnabled = !isSending
         binding.clearButton.isEnabled = !isSending && bytes.isNotEmpty()
+        binding.minifyButton.isEnabled = !isSending && pendingMinifiedJson != null
         binding.payloadInput.isEnabled = !isSending
         binding.intervalInput.isEnabled = !isSending
         binding.chipInterval80.isEnabled = !isSending
@@ -342,6 +398,16 @@ class IrSendController(
                     R.string.ir_error_too_large,
                     IrProtocol.MAX_BYTES,
                     IrProtocol.MAX_CHUNKS,
+                )
+            )
+            return false
+        }
+        if (!isIntervalValid()) {
+            showSnackbar(
+                activity.getString(
+                    R.string.ir_interval_range_error,
+                    IrProtocol.MIN_INTER_FRAME_MS,
+                    IrProtocol.MAX_INTER_FRAME_MS,
                 )
             )
             return false
@@ -634,8 +700,7 @@ class IrSendController(
         binding.payloadInput.text?.toString().orEmpty().toByteArray(Charsets.UTF_8)
 
     private fun currentIntervalMs(): Long =
-        binding.intervalInput.text?.toString()?.trim()?.toLongOrNull()?.coerceAtLeast(0L)
-            ?: IrProtocol.DEFAULT_INTER_FRAME_MS
+        IrProtocol.clampIntervalMs(parsedIntervalMs() ?: IrProtocol.DEFAULT_INTER_FRAME_MS)
 
     private fun getIrManager(): ConsumerIrManager? =
         activity.getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager

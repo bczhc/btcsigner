@@ -253,11 +253,11 @@ class QrReceiveController(
     }
 
     private fun handleScanError(message: String) {
+        handler.removeCallbacks(relaunchRunnable)
         lastIsError = true
         lastSubtitle = message
         render()
         showSnackbar(message)
-        scheduleRelaunch()
     }
 
     private fun reset(silent: Boolean) {
@@ -438,6 +438,14 @@ class QrReceiveController(
                 )
             }
         }
+
+        binding.statusSubtitle.setTextColor(
+            if (lastIsError) {
+                attrColor(com.google.android.material.R.attr.colorError)
+            } else {
+                attrColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
+            }
+        )
 
         // 2. Magic type pill
         val magic = assembler.magic

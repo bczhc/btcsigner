@@ -2,6 +2,8 @@ package pers.zhc.android.picohelper
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -16,6 +18,38 @@ class IrProtocolTest {
         assertEquals(255, IrProtocol.MAX_CHUNKS)
         assertEquals(7905, IrProtocol.MAX_BYTES)
         assertEquals(100L, IrProtocol.DEFAULT_INTER_FRAME_MS)
+        assertEquals(20L, IrProtocol.MIN_INTER_FRAME_MS)
+    }
+
+    @Test
+    fun intervalValidationAndClampingEnforcesSafeFloor() {
+        assertFalse(IrProtocol.isIntervalValid(0L))
+        assertFalse(IrProtocol.isIntervalValid(5L))
+        assertFalse(IrProtocol.isIntervalValid(19L))
+        assertTrue(IrProtocol.isIntervalValid(20L))
+        assertTrue(IrProtocol.isIntervalValid(100L))
+        assertTrue(IrProtocol.isIntervalValid(5000L))
+        assertFalse(IrProtocol.isIntervalValid(5001L))
+
+        assertEquals(20L, IrProtocol.clampIntervalMs(0L))
+        assertEquals(20L, IrProtocol.clampIntervalMs(-10L))
+        assertEquals(100L, IrProtocol.clampIntervalMs(100L))
+        assertEquals(5000L, IrProtocol.clampIntervalMs(9999L))
+    }
+
+    @Test
+    fun minifyJsonPreservesKeyOrderAndStrings() {
+        val pretty = "{\n  \"version\": 2,\n  \"msg\": \"hello   world \\\"quoted\\\"\",\n  \"in\": [\n    {\"outpointIndex\": 0}\n  ]\n}\n"
+        val expected = "{\"version\":2,\"msg\":\"hello   world \\\"quoted\\\"\",\"in\":[{\"outpointIndex\":0}]}"
+        assertEquals(expected, IrProtocol.minifyJsonIfFormatted(pretty))
+        // Already compact returns null
+        assertNull(IrProtocol.minifyJsonIfFormatted(expected))
+        // Trailing newline alone is caught
+        assertEquals(expected, IrProtocol.minifyJsonIfFormatted("$expected\n"))
+        // Non-JSON or unbalanced input returns null
+        assertNull(IrProtocol.minifyJsonIfFormatted("not json"))
+        assertNull(IrProtocol.minifyJsonIfFormatted("{\"a\":1}{\"b\":2}"))
+        assertNull(IrProtocol.minifyJsonIfFormatted("{\"a\":[1,2}"))
     }
 
     @Test
