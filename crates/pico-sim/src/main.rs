@@ -640,9 +640,18 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "24_keygen_word.png");
 
-    // Advance through 12 words -> Save choice
+    // Advance through 12 words -> KeyGenVerify -> KeyGenSave
     for _ in 0..12 {
         app.handle_next(&mut store);
+    }
+    save_screen(&app, &mut display, settings, dir, "34_keygen_verify.png");
+    for _ in 0..2 {
+        if let Some(target) = app.keygen_verify_correct_cursor() {
+            for _ in 0..target {
+                app.handle_next(&mut store);
+            }
+            app.handle_ok(&mut store);
+        }
     }
     save_screen(&app, &mut display, settings, dir, "25_keygen_save.png");
 
@@ -738,8 +747,40 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     save_screen(&app, &mut display, settings, dir, "31_partial_confirm.png");
     app.handle_ok(&mut store); // Signed (PARTIAL SIGN)
     save_screen(&app, &mut display, settings, dir, "32_partial_signed.png");
-    app.handle_next(&mut store); // QR (BTCP1 1/1)
+    app.handle_ok(&mut store); // QR (BTCP1 1/1) — now OK opens QR!
     save_screen(&app, &mut display, settings, dir, "33_partial_qr.png");
+
+    // 35..36. LockTime warning + extreme large BTC Confirm screen
+    app.handle_ok(&mut store); // -> Idle
+    let lock_tx = TxJson {
+        version: 2,
+        lock_time: 1_999_999_999,
+        input: vec![TxInJson {
+            outpoint_tx_id:
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+            outpoint_index: 0,
+            sequence: 0xffff_fffe,
+            script_sig: String::new(),
+            script_sig_items: vec![],
+            witness: vec![],
+            prev_script_pub_key: Some(encode_hex(own.p2wpkh_script().as_bytes())),
+            prev_amount: Some(21_000_000_000_000), // 210,000 BTC
+            sighash: None,
+        }],
+        out: vec![TxOutJson {
+            amount: 20_999_999_990_000,
+            script_pub_key: encode_hex(ext.p2tr_script().as_bytes()),
+        }],
+    };
+    let lock_json = lock_tx.to_minified_json().unwrap();
+    app.inject_tx_bytes(lock_json.as_bytes());
+    app.handle_ok(&mut store); // Review
+    app.handle_next(&mut store); // Summary
+    app.handle_next(&mut store); // LockTimeWarn
+    save_screen(&app, &mut display, settings, dir, "35_locktime_warn.png");
+    app.handle_next(&mut store); // ReviewOut(0)
+    app.handle_next(&mut store); // Confirm (210,000 BTC)
+    save_screen(&app, &mut display, settings, dir, "36_confirm_large_btc.png");
 }
 
 fn main() {

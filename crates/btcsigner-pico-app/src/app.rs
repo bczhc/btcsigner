@@ -7,10 +7,11 @@
 //!   `Receiving` --(OK)--> `Review` (SHA-256)
 //!     --(NEXT)--> `Summary` (in/out/sign/keep/no-key)
 //!     --(NEXT)--> [`SighashWarn` (if non-ALL)]
+//!     --(NEXT)--> [`LockTimeWarn` (if lockTime != 0)]
 //!     --(NEXT)--> `ReviewOut(0)` -> `ReviewOut(1)` -> ... -> `ReviewOut(N-1)`
 //!     --(NEXT)--> [`HighFeeWarn` (if fee > 100k sat or > 10% of input)]
 //!     --(NEXT)--> `Confirm` (network + total in/out/fee)
-//!     --(OK)  --> `Signed` --(NEXT)--> `Qr`
+//!     --(OK)  --> `Signed` --(NEXT/OK)--> `Qr`
 
 use alloc::string::String as AString;
 use alloc::vec::Vec as AVec;
@@ -111,6 +112,7 @@ pub enum Ui {
     Review,
     Summary,
     SighashWarn,
+    LockTimeWarn,
     ReviewOut { idx: usize },
     HighFeeWarn,
     Confirm,
@@ -121,6 +123,7 @@ pub enum Ui {
     About,
     KeyGenEntropy,
     KeyGenShow,
+    KeyGenVerify,
     KeyGenSave,
     Keys,
     KeyDetail,
@@ -257,6 +260,7 @@ pub struct App {
     review_out_sats: u64,
     review_fee_sats: Option<u64>,
     review_high_fee: bool,
+    review_lock_time: u32,
     review_sha: String<24>,
     review_in_count: usize,
     review_out_count: usize,
@@ -298,6 +302,11 @@ pub struct App {
     keygen_bits: String<16>,
     keygen_words: [u16; MNEMONIC_WORDS],
     keygen_idx: u8,
+    keygen_verify_step: u8,
+    keygen_verify_cursor: u8,
+    keygen_verify_wrong: bool,
+    keygen_verify_positions: [u8; 2],
+    keygen_verify_options: [[u16; 3]; 2],
     keygen_save_cursor: u8,
     last_activity_us: Option<u64>,
     screen_off: bool,
@@ -326,6 +335,7 @@ impl App {
             review_out_sats: 0,
             review_fee_sats: None,
             review_high_fee: false,
+            review_lock_time: 0,
             review_sha: String::new(),
             review_in_count: 0,
             review_out_count: 0,
@@ -367,6 +377,11 @@ impl App {
             keygen_bits: String::new(),
             keygen_words: [0u16; MNEMONIC_WORDS],
             keygen_idx: 0,
+            keygen_verify_step: 0,
+            keygen_verify_cursor: 0,
+            keygen_verify_wrong: false,
+            keygen_verify_positions: [0, 6],
+            keygen_verify_options: [[0; 3]; 2],
             keygen_save_cursor: 0,
             last_activity_us: None,
             screen_off: false,
@@ -397,6 +412,20 @@ impl App {
 
     pub fn is_screen_off(&self) -> bool {
         self.screen_off
+    }
+
+    /// Simulator/test helper: returns the correct menu cursor (`0..3`) on `Ui::KeyGenVerify`.
+    pub fn keygen_verify_correct_cursor(&self) -> Option<u8> {
+        if self.ui != Ui::KeyGenVerify {
+            return None;
+        }
+        let step = (self.keygen_verify_step as usize).min(1);
+        let pos = self.keygen_verify_positions[step] as usize;
+        let expected = self.keygen_words[pos];
+        self.keygen_verify_options[step]
+            .iter()
+            .position(|&w| w == expected)
+            .map(|i| i as u8)
     }
 
     /// Return the current `BTCP1:<HEX>` signature patch string (available after both
@@ -479,10 +508,21 @@ impl App {
                 core::ptr::write_volatile(w, 0);
             }
         }
+        for opts in self.keygen_verify_options.iter_mut() {
+            for w in opts.iter_mut() {
+                unsafe {
+                    core::ptr::write_volatile(w, 0);
+                }
+            }
+        }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         self.keygen_flips = 0;
         self.keygen_bits.clear();
         self.keygen_idx = 0;
+        self.keygen_verify_step = 0;
+        self.keygen_verify_cursor = 0;
+        self.keygen_verify_wrong = false;
+        self.keygen_verify_positions = [0, 6];
         self.keygen_save_cursor = 0;
     }
 
@@ -847,6 +887,48 @@ impl App {
         self.ui = Ui::KeyGenShow;
     }
 
+    fn setup_keygen_verify(&mut self) {
+        let mut h = Sha256::new();
+        h.update(b"btcsigner-verify-v1");
+        for &w in &self.keygen_words {
+            h.update(w.to_le_bytes());
+        }
+        let d = h.finalize();
+        let bytes = d.as_slice();
+
+        let p0 = (bytes[0] % 6) as u8;
+        let p1 = 6 + (bytes[1] % 6) as u8;
+        self.keygen_verify_positions = [p0, p1];
+
+        for step in 0..2usize {
+            let pos = self.keygen_verify_positions[step] as usize;
+            let correct = self.keygen_words[pos];
+            let base = 2 + step * 8;
+            let mut d1 = u16::from_le_bytes([bytes[base], bytes[base + 1]]) % 2048;
+            while d1 == correct {
+                d1 = (d1 + 17) % 2048;
+            }
+            let mut d2 = u16::from_le_bytes([bytes[base + 2], bytes[base + 3]]) % 2048;
+            while d2 == correct || d2 == d1 {
+                d2 = (d2 + 31) % 2048;
+            }
+            let slot = (bytes[base + 4] % 3) as usize;
+            let opts = match slot {
+                0 => [correct, d1, d2],
+                1 => [d1, correct, d2],
+                _ => [d1, d2, correct],
+            };
+            self.keygen_verify_options[step] = opts;
+        }
+        self.keygen_verify_step = 0;
+        self.keygen_verify_cursor = 0;
+        self.keygen_verify_wrong = false;
+    }
+
+    fn summary_can_sign(&self) -> bool {
+        self.unlocked_count() > 0 && (self.review_sign > 0 || self.review_part > 0)
+    }
+
     /// Execute deferred blocking work (PBKDF2 key derivation) after the caller has
     /// flushed the `"computing..."` frame to the display.
     pub fn run_pending_work(&mut self) -> StepResult {
@@ -951,8 +1033,8 @@ impl App {
         match self.ui {
             Ui::Idle
             | Ui::Review
-            | Ui::Summary
             | Ui::SighashWarn
+            | Ui::LockTimeWarn
             | Ui::ReviewOut { .. }
             | Ui::HighFeeWarn
             | Ui::About
@@ -961,6 +1043,15 @@ impl App {
             | Ui::BadMnemonic
             | Ui::ComputingUnlock
             | Ui::Restarting => {}
+            Ui::Summary => {
+                if !self.summary_can_sign() {
+                    self.rx.reset();
+                    self.rx_errors = None;
+                    self.review_outputs.clear();
+                    self.ui = Ui::Keys;
+                    res.redraw = true;
+                }
+            }
             Ui::AddingKey => {
                 let idx = self.idx as usize;
                 if !self.words[idx].is_empty() {
@@ -1010,6 +1101,24 @@ impl App {
                     self.finalize_keygen();
                     res.redraw = true;
                 }
+            }
+            Ui::KeyGenVerify => {
+                let step = (self.keygen_verify_step as usize).min(1);
+                let pos = self.keygen_verify_positions[step] as usize;
+                let chosen = self.keygen_verify_options[step][(self.keygen_verify_cursor as usize).min(2)];
+                if chosen == self.keygen_words[pos] {
+                    self.keygen_verify_wrong = false;
+                    if self.keygen_verify_step == 0 {
+                        self.keygen_verify_step = 1;
+                        self.keygen_verify_cursor = 0;
+                    } else {
+                        self.keygen_save_cursor = 0;
+                        self.ui = Ui::KeyGenSave;
+                    }
+                } else {
+                    self.keygen_verify_wrong = true;
+                }
+                res.redraw = true;
             }
             Ui::KeyGenSave => match self.keygen_save_cursor {
                 0 => {
@@ -1061,6 +1170,7 @@ impl App {
                             self.review_out_sats = r.out_sats;
                             self.review_fee_sats = r.fee_sats;
                             self.review_high_fee = r.high_fee;
+                            self.review_lock_time = r.lock_time;
                             self.review_sha = r.sha_s;
                             self.review_in_count = r.in_count;
                             self.review_out_count = r.out_count;
@@ -1123,7 +1233,11 @@ impl App {
                     self.qr_index = 0;
                     res.redraw = true;
                 } else {
-                    self.clear_signed_and_idle();
+                    // On partial-sign screen, OK opens QR (same as NEXT) so muscle memory
+                    // never accidentally wipes the freshly signed BTCP1 patch.
+                    self.qr_index = 0;
+                    self.qr_total = self.active_qr_total();
+                    self.ui = Ui::Qr;
                     res.redraw = true;
                 }
             }
@@ -1211,9 +1325,19 @@ impl App {
                 self.ui = Ui::Summary;
                 res.redraw = true;
             }
+            Ui::LockTimeWarn => {
+                if self.review_non_all_sh > 0 {
+                    self.ui = Ui::SighashWarn;
+                } else {
+                    self.ui = Ui::Summary;
+                }
+                res.redraw = true;
+            }
             Ui::ReviewOut { idx } => {
                 if idx > 0 {
                     self.ui = Ui::ReviewOut { idx: idx - 1 };
+                } else if self.review_lock_time != 0 {
+                    self.ui = Ui::LockTimeWarn;
                 } else if self.review_non_all_sh > 0 {
                     self.ui = Ui::SighashWarn;
                 } else {
@@ -1226,6 +1350,8 @@ impl App {
                     self.ui = Ui::ReviewOut {
                         idx: self.review_outputs.len() - 1,
                     };
+                } else if self.review_lock_time != 0 {
+                    self.ui = Ui::LockTimeWarn;
                 } else if self.review_non_all_sh > 0 {
                     self.ui = Ui::SighashWarn;
                 } else {
@@ -1240,6 +1366,8 @@ impl App {
                     self.ui = Ui::ReviewOut {
                         idx: self.review_outputs.len() - 1,
                     };
+                } else if self.review_lock_time != 0 {
+                    self.ui = Ui::LockTimeWarn;
                 } else if self.review_non_all_sh > 0 {
                     self.ui = Ui::SighashWarn;
                 } else {
@@ -1270,6 +1398,17 @@ impl App {
                 } else {
                     self.clear_keygen_buffers();
                     self.ui = Ui::Tools;
+                }
+                res.redraw = true;
+            }
+            Ui::KeyGenVerify => {
+                if self.keygen_verify_cursor > 0 {
+                    self.keygen_verify_cursor -= 1;
+                    self.keygen_verify_wrong = false;
+                } else {
+                    self.keygen_idx = (MNEMONIC_WORDS - 1) as u8;
+                    self.keygen_verify_wrong = false;
+                    self.ui = Ui::KeyGenShow;
                 }
                 res.redraw = true;
             }
@@ -1358,8 +1497,13 @@ impl App {
                 res.redraw = true;
             }
             Ui::Summary => {
+                if !self.summary_can_sign() {
+                    return res;
+                }
                 if self.review_non_all_sh > 0 {
                     self.ui = Ui::SighashWarn;
+                } else if self.review_lock_time != 0 {
+                    self.ui = Ui::LockTimeWarn;
                 } else if !self.review_outputs.is_empty() {
                     self.ui = Ui::ReviewOut { idx: 0 };
                 } else if self.review_high_fee {
@@ -1370,6 +1514,18 @@ impl App {
                 res.redraw = true;
             }
             Ui::SighashWarn => {
+                if self.review_lock_time != 0 {
+                    self.ui = Ui::LockTimeWarn;
+                } else if !self.review_outputs.is_empty() {
+                    self.ui = Ui::ReviewOut { idx: 0 };
+                } else if self.review_high_fee {
+                    self.ui = Ui::HighFeeWarn;
+                } else {
+                    self.ui = Ui::Confirm;
+                }
+                res.redraw = true;
+            }
+            Ui::LockTimeWarn => {
                 if !self.review_outputs.is_empty() {
                     self.ui = Ui::ReviewOut { idx: 0 };
                 } else if self.review_high_fee {
@@ -1406,10 +1562,17 @@ impl App {
                 if (self.keygen_idx as usize) + 1 < MNEMONIC_WORDS {
                     self.keygen_idx += 1;
                 } else {
-                    self.keygen_save_cursor = 0;
-                    self.ui = Ui::KeyGenSave;
+                    self.setup_keygen_verify();
+                    self.ui = Ui::KeyGenVerify;
                 }
                 res.redraw = true;
+            }
+            Ui::KeyGenVerify => {
+                if self.keygen_verify_cursor < 2 {
+                    self.keygen_verify_cursor += 1;
+                    self.keygen_verify_wrong = false;
+                    res.redraw = true;
+                }
             }
             Ui::KeyGenSave => {
                 if self.keygen_save_cursor + 1 < KEYGEN_SAVE_ITEMS {
@@ -1715,6 +1878,7 @@ impl App {
             Ui::Review => self.render_review_sha(display),
             Ui::Summary => self.render_summary(display),
             Ui::SighashWarn => self.render_sighash_warn(display),
+            Ui::LockTimeWarn => self.render_locktime_warn(display),
             Ui::ReviewOut { idx } => self.render_review_out(display, idx),
             Ui::HighFeeWarn => self.render_high_fee_warn(display),
             Ui::Confirm => self.render_confirm(display),
@@ -1725,6 +1889,7 @@ impl App {
             Ui::About => self.render_about(display),
             Ui::KeyGenEntropy => self.render_keygen_entropy(display),
             Ui::KeyGenShow => self.render_keygen_show(display),
+            Ui::KeyGenVerify => self.render_keygen_verify(display),
             Ui::KeyGenSave => self.render_keygen_save(display),
             Ui::Keys => self.render_keys(display),
             Ui::KeyDetail => self.render_key_detail(display),
@@ -1811,18 +1976,40 @@ impl App {
             ui::text_body(display, l1.as_str(), 2, 27);
         }
 
+        if self.unlocked_count() == 0 {
+            ui::draw_warning_pill(display, "! NO UNLOCKED KEY !", 40);
+            ui::draw_footer_cta(display, "<BACK", "KEYS", "");
+            return;
+        }
+        if !self.summary_can_sign() {
+            let msg = if self.review_unrec > 0 {
+                "! NO MATCHING KEY !"
+            } else {
+                "! NOTHING TO SIGN !"
+            };
+            ui::draw_warning_pill(display, msg, 40);
+            ui::draw_footer_cta(display, "<BACK", "KEYS", "");
+            return;
+        }
+
         if self.review_is_partial {
             ui::draw_warning_pill(display, "PARTIAL SIGN (BTCP1)", 40);
         } else if self.review_unrec > 0 {
             let mut warn = String::<24>::new();
             let _ = write!(&mut warn, "! NO-KEY: {} !", self.review_unrec);
             ui::draw_warning_pill(display, warn.as_str(), 40);
+        } else if self.review_lock_time != 0 {
+            let mut lt = String::<24>::new();
+            let _ = write!(&mut lt, "LockTime: {}", self.review_lock_time);
+            ui::text_small(display, lt.as_str(), 2, 41);
         } else {
             ui::text_small(display, "No-key: 0 (all matched)", 2, 41);
         }
 
         let right = if self.review_non_all_sh > 0 {
             "!SH>"
+        } else if self.review_lock_time != 0 {
+            "!LT>"
         } else if !self.review_outputs.is_empty() {
             "OUTS>"
         } else {
@@ -1838,6 +2025,32 @@ impl App {
             ui::text_body(display, self.review_sh_l2.as_str(), 2, 28);
         }
         ui::text_small(display, "Verify sighash carefully", 2, 42);
+        let right = if self.review_lock_time != 0 {
+            "!LT>"
+        } else if self.review_outputs.is_empty() {
+            "FEE>"
+        } else {
+            "OUTS>"
+        };
+        ui::draw_footer(display, "<BACK", "", right);
+    }
+
+    fn render_locktime_warn<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "! LOCKTIME SET !", self.net_badge());
+        let lt = self.review_lock_time;
+        if lt < 500_000_000 {
+            let mut l0 = String::<24>::new();
+            let _ = write!(&mut l0, "Block #{}", lt);
+            ui::text_body_center(display, l0.as_str(), 16);
+            ui::draw_warning_pill(display, "TIMELOCKED HEIGHT", 29);
+        } else {
+            let date = format_unix_utc_date(lt);
+            ui::text_body_center(display, date.as_str(), 15);
+            let mut l1 = String::<24>::new();
+            let _ = write!(&mut l1, "Unix: {}", lt);
+            ui::text_small_center(display, l1.as_str(), 29);
+        }
+        ui::text_small_center(display, "Cannot confirm earlier", 42);
         let right = if self.review_outputs.is_empty() {
             "FEE>"
         } else {
@@ -1874,7 +2087,7 @@ impl App {
             let high_amt = o.amount > P2A_WARN_SATS;
             let badge = if high_amt { "!ANYONE!" } else { "P2A ANCHOR" };
             ui::begin_frame(display, title.as_str(), badge);
-            ui::text_body(display, amt_line.as_str(), 2, 14);
+            draw_output_amount(display, amt_line.as_str(), 14);
             if let Some(addr) = o.address.as_deref() {
                 ui::text_body(display, addr, 2, 26);
             }
@@ -1898,7 +2111,7 @@ impl App {
             }
             ui::begin_frame(display, title.as_str(), badge.as_str());
 
-            ui::text_body(display, amt_line.as_str(), 2, 13);
+            draw_output_amount(display, amt_line.as_str(), 13);
             if addr.len() <= 42 {
                 ui::text_body(display, &addr[..21.min(addr.len())], 1, 26);
                 if addr.len() > 21 {
@@ -1980,7 +2193,7 @@ impl App {
 
         // Case 4: Unknown / non-standard scriptPubKey
         ui::begin_frame(display, title.as_str(), "!UNKNOWN!");
-        ui::text_body(display, amt_line.as_str(), 2, 13);
+        draw_output_amount(display, amt_line.as_str(), 13);
         let mut meta = String::<24>::new();
         let _ = write!(&mut meta, "Raw script ({} B):", o.byte_len);
         ui::text_small(display, meta.as_str(), 2, 25);
@@ -2043,23 +2256,23 @@ impl App {
 
         let in_s = fmt_btc(self.review_in_sats);
         let out_s = fmt_btc(self.review_out_sats);
-        let mut in_val = String::<20>::new();
+        let mut in_val = String::<24>::new();
         let _ = write!(&mut in_val, "{} BTC", in_s);
-        let mut out_val = String::<20>::new();
+        let mut out_val = String::<24>::new();
         let _ = write!(&mut out_val, "{} BTC", out_s);
 
         ui::text_small(display, "IN", 2, 16);
-        ui::text_body_right(display, in_val.as_str(), 126, 14);
+        draw_confirm_amount(display, in_val.as_str(), 14);
 
         ui::text_small(display, "OUT", 2, 29);
-        ui::text_body_right(display, out_val.as_str(), 126, 27);
+        draw_confirm_amount(display, out_val.as_str(), 27);
 
         ui::text_small(display, "FEE", 2, 42);
         match self.review_fee_sats {
             Some(f) => {
-                let mut fee_val = String::<20>::new();
+                let mut fee_val = String::<24>::new();
                 let _ = write!(&mut fee_val, "{} BTC", fmt_btc(f));
-                ui::text_body_right(display, fee_val.as_str(), 126, 40);
+                draw_confirm_amount(display, fee_val.as_str(), 40);
             }
             None => {
                 ui::text_body_right(display, "? UNKNOWN", 126, 40);
@@ -2095,7 +2308,7 @@ impl App {
             let _ = write!(&mut chunks, "Patch QR: {} (BTCP1)", self.active_qr_total());
             ui::text_small_center(display, chunks.as_str(), 36);
 
-            ui::draw_footer_cta(display, "<HOME", "DONE", "QR>");
+            ui::draw_footer_cta(display, "<HOME", "QR", "");
             return;
         }
 
@@ -2241,11 +2454,11 @@ impl App {
         }
 
         if self.keygen_flips >= KEYGEN_MIN_FLIPS {
-            ui::text_small_center(display, "Ready! OK=gen or more", 40);
-            ui::draw_footer_cta(display, "0/ESC*", "GEN", "1");
+            ui::text_small_center(display, "OK=gen | Hold BACK=ESC", 40);
+            ui::draw_footer_cta(display, "<0", "GEN", "1>");
         } else {
-            ui::text_small_center(display, "Min 32 flips (+ROSC)", 40);
-            ui::draw_footer(display, "0/ESC*", "", "1");
+            ui::text_small_center(display, "Min 32 | Hold BACK=ESC", 40);
+            ui::draw_footer(display, "<0", "", "1>");
         }
     }
 
@@ -2265,11 +2478,45 @@ impl App {
             "<PREV"
         };
         let right = if (self.keygen_idx as usize) + 1 == MNEMONIC_WORDS {
-            "DONE>"
+            "VERIFY>"
         } else {
             "NEXT>"
         };
         ui::draw_footer(display, left, "", right);
+    }
+
+    fn render_keygen_verify<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let step = (self.keygen_verify_step as usize).min(1);
+        let word_num = self.keygen_verify_positions[step] + 1;
+        let mut title = String::<20>::new();
+        let _ = write!(&mut title, "CHECK WORD #{}", word_num);
+        let mut badge = String::<12>::new();
+        if self.keygen_verify_wrong {
+            let _ = badge.push_str("!WRONG!");
+        } else {
+            let _ = write!(&mut badge, "{}/2", step + 1);
+        }
+        ui::begin_frame(display, title.as_str(), badge.as_str());
+
+        for idx in 0..3u8 {
+            let y = 14 + (idx as i32) * 13;
+            let selected = idx == self.keygen_verify_cursor;
+            let w = wordlist::index_to_word(self.keygen_verify_options[step][idx as usize])
+                .unwrap_or("?");
+            ui::draw_menu_row(display, y, w, "", selected);
+        }
+
+        let left_nav = if self.keygen_verify_cursor == 0 {
+            "<WORDS"
+        } else {
+            "<UP"
+        };
+        let right_nav = if self.keygen_verify_cursor < 2 {
+            "DOWN>"
+        } else {
+            ""
+        };
+        ui::draw_footer(display, left_nav, "PICK", right_nav);
     }
 
     fn render_keygen_save<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -2317,7 +2564,7 @@ impl App {
                 let _ = write!(&mut left, "{}: {}", entry + 1, &lbl[..12.min(lbl.len())]);
                 let right = match (self.keys[entry].ephemeral, self.keys[entry].derived.is_some()) {
                     (true, true) => "RAM",
-                    (true, false) => "TMP",
+                    (true, false) => "RAM-L",
                     (false, true) => "RDY",
                     (false, false) => "LCK",
                 };
@@ -2335,7 +2582,11 @@ impl App {
     fn render_key_detail<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         let entry = &self.keys[self.key_cursor];
         let mut title = String::<16>::new();
-        let _ = write!(&mut title, "KEY {}/{}", self.key_cursor + 1, self.keys.len());
+        if entry.ephemeral {
+            let _ = write!(&mut title, "RAM KEY {}/{}", self.key_cursor + 1, self.keys.len());
+        } else {
+            let _ = write!(&mut title, "KEY {}/{}", self.key_cursor + 1, self.keys.len());
+        }
 
         match &entry.derived {
             Some(d) => {
@@ -2368,7 +2619,12 @@ impl App {
                 let mut lbl = String::<24>::new();
                 let _ = write!(&mut lbl, "{} ...", entry.label.as_str());
                 ui::text_body_center(display, lbl.as_str(), 20);
-                ui::text_small_center(display, "Passphrase required", 36);
+                let hint = if entry.ephemeral {
+                    "RAM only | Passphrase"
+                } else {
+                    "Passphrase required"
+                };
+                ui::text_small_center(display, hint, 36);
                 ui::draw_footer_cta(display, "<BACK", "UNLOCK", "DEL>");
             }
         }
@@ -2393,7 +2649,7 @@ impl App {
             if let Err(e) = qr::render_lines_low(
                 display,
                 val,
-                &[r0.as_str(), title, r2.as_str(), "OK=text", "NEXT BACK"],
+                &[r0.as_str(), title, r2.as_str(), "OK=text", "<BACK NXT>"],
             ) {
                 ui::begin_frame(display, "QR ERROR", "");
                 ui::text_body_center(display, e.as_str(), 26);
@@ -2541,6 +2797,87 @@ impl App {
     }
 }
 
+fn draw_confirm_amount<D: DrawTarget<Color = BinaryColor>>(
+    display: &mut D,
+    val: &str,
+    y: i32,
+) {
+    if val.len() > 17 {
+        ui::text_small_right(display, val, 126, y + 2);
+    } else {
+        ui::text_body_right(display, val, 126, y);
+    }
+}
+
+fn draw_output_amount<D: DrawTarget<Color = BinaryColor>>(display: &mut D, val: &str, y: i32) {
+    if val.len() > 20 {
+        ui::text_small(display, val, 2, y + 1);
+    } else {
+        ui::text_body(display, val, 2, y);
+    }
+}
+
+/// Convert a Unix timestamp (seconds since 1970-01-01 UTC) to `YYYY-MM-DD UTC`
+/// using Howard Hinnant's civil-from-days integer algorithm (`no_std`).
+fn format_unix_utc_date(ts: u32) -> String<20> {
+    let z = (ts as i64 / 86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    let mut s = String::<20>::new();
+    let _ = write!(&mut s, "{:04}-{:02}-{:02} UTC", y, m, d);
+    s
+}
+
+/// Format a batch-number list within `max_chars` without ever slicing a number in half.
+/// Overflowing items are summarized with ` +N` after the last complete number.
+fn format_batch_list(prefix: &str, items: &[u8], max_chars: usize) -> String<32> {
+    let mut out = String::<32>::new();
+    let _ = out.push_str(prefix);
+    if items.is_empty() {
+        let _ = out.push_str("none");
+        return out;
+    }
+
+    let mut shown = 0usize;
+    for (i, &num) in items.iter().enumerate() {
+        let mut tok = String::<8>::new();
+        let _ = write!(&mut tok, "{}", num);
+        let sep_len = if shown > 0 { 1 } else { 0 };
+        let rem_after = items.len() - (i + 1);
+        let suffix_len = if rem_after == 0 {
+            0
+        } else {
+            let mut suf = String::<8>::new();
+            let _ = write!(&mut suf, " +{}", rem_after);
+            suf.len()
+        };
+        if out.len() + sep_len + tok.len() + suffix_len <= max_chars {
+            if shown > 0 {
+                let _ = out.push(',');
+            }
+            let _ = out.push_str(tok.as_str());
+            shown += 1;
+        } else {
+            break;
+        }
+    }
+
+    let rem = items.len() - shown;
+    if rem > 0 {
+        let _ = write!(&mut out, " +{}", rem);
+    }
+    out
+}
+
 fn draw_wrapped_3lines<D: DrawTarget<Color = BinaryColor>>(display: &mut D, s: &str, y0: i32) {
     let b = s.as_bytes();
     for row in 0..3 {
@@ -2633,12 +2970,10 @@ fn render_errors<D: DrawTarget<Color = BinaryColor>>(
     let _ = write!(&mut badge, "B:{} M:{}", bad.len(), missing.len());
     ui::begin_frame(display, "! IR ERRORS !", badge.as_str());
 
-    let mut l1: String<28> = String::new();
-    let _ = write!(&mut l1, "Bad:  {:?}", bad);
-    let mut l2: String<28> = String::new();
-    let _ = write!(&mut l2, "Miss: {:?}", missing);
-    ui::text_small(display, &l1[..25.min(l1.len())], 2, 16);
-    ui::text_small(display, &l2[..25.min(l2.len())], 2, 28);
+    let l1 = format_batch_list("Bad:  ", bad.as_slice(), 24);
+    let l2 = format_batch_list("Miss: ", missing.as_slice(), 24);
+    ui::text_small(display, l1.as_str(), 2, 16);
+    ui::text_small(display, l2.as_str(), 2, 28);
     ui::text_small(display, "Resend batch then OK", 2, 42);
     ui::draw_footer_cta(display, "<CANCEL", "RETRY", "");
 }
@@ -2716,6 +3051,7 @@ struct ReviewInfo {
     out_sats: u64,
     fee_sats: Option<u64>,
     high_fee: bool,
+    lock_time: u32,
     sha_s: String<24>,
     in_count: usize,
     out_count: usize,
@@ -2851,6 +3187,7 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
         out_sats: total_out,
         fee_sats: fee,
         high_fee,
+        lock_time: tx_json.lock_time,
         sha_s: sha,
         in_count,
         out_count,
@@ -3226,9 +3563,35 @@ mod tests {
         assert_eq!(app.ui(), Ui::KeyGenShow);
         assert!(bip39::verify_checksum_12(&app.keygen_words));
 
-        // Walk through 12 words -> KeyGenSave
+        // Walk through 12 words -> KeyGenVerify (2-word spot-check)
         for _ in 0..12 {
             app.handle_next(&mut store);
+        }
+        assert_eq!(app.ui(), Ui::KeyGenVerify);
+
+        // Wrong pick stays on KeyGenVerify with wrong flag
+        let right0 = app.keygen_verify_correct_cursor().unwrap();
+        let wrong0 = (right0 + 1) % 3;
+        while app.keygen_verify_cursor < wrong0 {
+            app.handle_next(&mut store);
+        }
+        while app.keygen_verify_cursor > wrong0 {
+            app.handle_back();
+        }
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::KeyGenVerify);
+        assert!(app.keygen_verify_wrong);
+
+        // Correct picks for both steps -> KeyGenSave
+        for _step in 0..2 {
+            let target = app.keygen_verify_correct_cursor().unwrap();
+            while app.keygen_verify_cursor < target {
+                app.handle_next(&mut store);
+            }
+            while app.keygen_verify_cursor > target {
+                app.handle_back();
+            }
+            app.handle_ok(&mut store);
         }
         assert_eq!(app.ui(), Ui::KeyGenSave);
 
@@ -3380,10 +3743,11 @@ mod tests {
             assert!(pico.signed_is_partial);
             assert!(pico.signed_use_patch);
 
-            // Enter QR mode and verify single-QR BTCP1 payload reassembly + SHA-16 checksum!
-            pico.handle_next(store);
+            // Enter QR mode via OK (P1-5 fix: OK on PARTIAL SIGN opens QR instead of wiping!)
+            pico.handle_ok(store);
             assert_eq!(pico.ui(), Ui::Qr);
             assert_eq!(pico.qr_total, 1, "1 @sig slot must fit in a single BTCP1 QR!");
+            assert!(pico.signed_patch_text().is_some());
 
             let mut payload = String::<256>::new();
             qr::build_payload_with_magic(
@@ -3428,5 +3792,94 @@ mod tests {
         let mut tampered = draft.clone();
         tampered.out[0].amount -= 1;
         assert!(apply_sig_patch(&tampered, &SigPatch::decode_text(&btcp1_bob).unwrap()).is_err());
+    }
+
+    #[test]
+    fn format_batch_list_never_slices_numbers_and_counts_overflow() {
+        assert_eq!(format_batch_list("Bad:  ", &[], 24).as_str(), "Bad:  none");
+        assert_eq!(
+            format_batch_list("Bad:  ", &[3, 5, 7], 24).as_str(),
+            "Bad:  3,5,7"
+        );
+        let many: [u8; 15] = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 27];
+        let s = format_batch_list("Miss: ", &many, 24);
+        assert!(s.len() <= 24, "len {} > 24: {s}", s.len());
+        assert!(s.ends_with(" +8"), "expected +8 suffix, got: {s}");
+        assert_eq!(s.as_str(), "Miss: 1,2,4,6,8,10,12 +8");
+
+        // 3-digit batch numbers must never be clipped mid-number
+        let big: [u8; 6] = [100, 132, 188, 205, 240, 255];
+        let s2 = format_batch_list("Bad:  ", &big, 24);
+        assert!(s2.len() <= 24, "len {} > 24: {s2}", s2.len());
+        assert_eq!(s2.as_str(), "Bad:  100,132,188,205 +2");
+    }
+
+    #[test]
+    fn locktime_warn_and_no_unlocked_key_early_block() {
+        assert_eq!(format_unix_utc_date(1_999_999_999).as_str(), "2033-05-18 UTC");
+        assert_eq!(format_unix_utc_date(1_700_000_000).as_str(), "2023-11-14 UTC");
+
+        let mut store = MemStore::new();
+        let mut app = App::new(&[]);
+        app.add_mnemonic_indices(abandon_indices(), &mut store)
+            .unwrap();
+
+        let seed = bip39::mnemonic_to_seed(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "",
+        );
+        let mut sk = [0u8; 32];
+        sk.copy_from_slice(&seed[..32]);
+        let own_key = LoadedKey::from_secret(sk, Network::Bitcoin).unwrap();
+        let ext_key = LoadedKey::from_secret([0x42; 32], Network::Bitcoin).unwrap();
+
+        let tx_json = TxJson {
+            version: 2,
+            lock_time: 1_999_999_999,
+            input: vec![TxInJson {
+                outpoint_tx_id:
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                outpoint_index: 0,
+                sequence: 0xffff_fffe,
+                script_sig: AString::new(),
+                script_sig_items: vec![],
+                witness: vec![],
+                prev_script_pub_key: Some(encode_hex(own_key.p2wpkh_script().as_bytes())),
+                prev_amount: Some(1_000_000),
+                sighash: None,
+            }],
+            out: vec![TxOutJson {
+                amount: 990_000,
+                script_pub_key: encode_hex(ext_key.p2tr_script().as_bytes()),
+            }],
+        };
+        let raw_json = tx_json.to_minified_json().unwrap();
+
+        // With 0 unlocked keys, Summary blocks NEXT and OK jumps straight to Keys!
+        app.inject_tx_bytes(raw_json.as_bytes());
+        app.handle_ok(&mut store); // Review
+        app.handle_next(&mut store); // Summary
+        assert_eq!(app.ui(), Ui::Summary);
+        assert!(!app.handle_next(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::Summary);
+        assert!(app.handle_ok(&mut store).redraw);
+        assert_eq!(app.ui(), Ui::Keys);
+
+        // Unlock key and re-inject: Summary -> LockTimeWarn -> ReviewOut(0) -> Confirm
+        app.unlock_key_direct(0, "").unwrap();
+        app.handle_back(); // Idle
+        app.inject_tx_bytes(raw_json.as_bytes());
+        app.handle_ok(&mut store); // Review
+        app.handle_next(&mut store); // Summary
+        app.handle_next(&mut store); // LockTimeWarn!
+        assert_eq!(app.ui(), Ui::LockTimeWarn);
+        // OK does not sign on LockTimeWarn
+        assert!(!app.handle_ok(&mut store).redraw);
+        app.handle_next(&mut store);
+        assert_eq!(app.ui(), Ui::ReviewOut { idx: 0 });
+        app.handle_back();
+        assert_eq!(app.ui(), Ui::LockTimeWarn);
+        app.handle_back();
+        assert_eq!(app.ui(), Ui::Summary);
     }
 }
