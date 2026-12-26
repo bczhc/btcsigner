@@ -12,9 +12,15 @@ use crate::sign::{
     self, is_non_all_sighash, sighash_code_short_name, InputMatchStatus, InputType,
     SigSlotInspection, SlotLocation,
 };
+use btcsigner_core::script::{inspect_script, ScriptKind};
+
+const HIGH_FEE_ABS_SATS: u64 = 100_000;
+const HIGH_FEE_PCT_NUM: u64 = 10;
+const P2A_WARN_SATS: u64 = 1_000;
 
 pub struct Summary {
     pub network: Network,
+    pub lock_time: u32,
     pub keys: Vec<KeyInfo>,
     pub inputs: Vec<InputLine>,
     pub outputs: Vec<OutputLine>,
@@ -56,11 +62,13 @@ pub struct OutputLine {
     pub address: Option<String>,
     pub amount: u64,
     pub op_return: Option<String>,
+    pub is_p2a: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeInfo {
     Known(u64),
+    Negative(u64),
     Unknown,
 }
 
@@ -148,9 +156,11 @@ pub fn build(
         .enumerate()
         .map(|(i, o)| {
             let script = o.script_pubkey.as_script();
+            let info = inspect_script(script, network);
             let address = Address::from_script(script, network)
                 .ok()
-                .map(|a| a.to_string());
+                .map(|a| a.to_string())
+                .or(info.address);
             let op_return = crate::extract_op_return(script)
                 .map(|d| String::from_utf8_lossy(&d).into_owned());
             OutputLine {
@@ -158,6 +168,7 @@ pub fn build(
                 address,
                 amount: o.value.to_sat(),
                 op_return,
+                is_p2a: info.kind == ScriptKind::P2a,
             }
         })
         .collect();
@@ -165,12 +176,15 @@ pub fn build(
     let total_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
     let (total_in, complete) = tx_json.input.iter().fold((0u64, true), |(acc, ok), x| {
         match x.prev_amount {
-            Some(v) => (acc + v, ok),
+            Some(v) => (acc.saturating_add(v), ok),
             None => (acc, false),
         }
     });
     let fee = if complete {
-        FeeInfo::Known(total_in.saturating_sub(total_out))
+        match total_in.checked_sub(total_out) {
+            Some(f) => FeeInfo::Known(f),
+            None => FeeInfo::Negative(total_out - total_in),
+        }
     } else {
         FeeInfo::Unknown
     };
@@ -189,6 +203,7 @@ pub fn build(
 
     Summary {
         network,
+        lock_time: tx_json.lock_time,
         keys: key_infos,
         inputs,
         outputs,
@@ -202,6 +217,14 @@ impl Summary {
     pub fn render(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "Network: {}", network_name(self.network));
+        if self.lock_time != 0 {
+            let kind = if self.lock_time < 500_000_000 {
+                "block height"
+            } else {
+                "unix timestamp"
+            };
+            let _ = writeln!(s, "LockTime: {} ({})", self.lock_time, kind);
+        }
         let _ = writeln!(s, "Signing keys ({}):", self.keys.len());
         for k in &self.keys {
             match (&k.p2wpkh, &k.p2tr) {
@@ -302,17 +325,44 @@ impl Summary {
 
         let _ = writeln!(s);
         let _ = writeln!(s, "Outputs ({}):", self.outputs.len());
+        let mut warnings: Vec<String> = Vec::new();
         for o in &self.outputs {
             let dest = match (&o.address, &o.op_return) {
                 (Some(a), _) => a.clone(),
                 (None, Some(d)) => format!("OP_RETURN \"{d}\""),
                 (None, None) => "unknown script".to_string(),
             };
-            let _ = writeln!(s, "  #{:<2} {}  {}", o.index, dest, crate::fmt_btc(o.amount));
+            let tag = if o.op_return.is_some() && o.amount > 0 {
+                warnings.push(format!(
+                    "Output #{} is an OP_RETURN carrying {} (permanently burns BTC)!",
+                    o.index,
+                    crate::fmt_btc(o.amount)
+                ));
+                "  !! BURNS BTC"
+            } else if o.is_p2a && o.amount > P2A_WARN_SATS {
+                warnings.push(format!(
+                    "Output #{} is P2A (anyone-can-spend) carrying {}!",
+                    o.index,
+                    crate::fmt_btc(o.amount)
+                ));
+                "  !! P2A ANYONE-CAN-SPEND"
+            } else if o.is_p2a {
+                "  [P2A anchor]"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                s,
+                "  #{:<2} {}  {}{}",
+                o.index,
+                dest,
+                crate::fmt_btc(o.amount),
+                tag
+            );
         }
 
         let _ = writeln!(s);
-        let complete = matches!(self.fee, FeeInfo::Known(_));
+        let complete = !matches!(self.fee, FeeInfo::Unknown);
         let total_in = crate::fmt_btc(self.total_in);
         if complete {
             let _ = writeln!(s, "Total in:  {total_in}");
@@ -323,16 +373,41 @@ impl Summary {
         match self.fee {
             FeeInfo::Known(f) => {
                 let _ = writeln!(s, "Fee:       {}", crate::fmt_btc(f));
+                if f > HIGH_FEE_ABS_SATS
+                    || (self.total_in > 0
+                        && (f as u128) * 100 > (self.total_in as u128) * (HIGH_FEE_PCT_NUM as u128))
+                {
+                    warnings.push(format!("High fee: {}!", crate::fmt_btc(f)));
+                }
+            }
+            FeeInfo::Negative(deficit) => {
+                let _ = writeln!(
+                    s,
+                    "Fee:       INVALID (outputs exceed inputs by {})",
+                    crate::fmt_btc(deficit)
+                );
             }
             FeeInfo::Unknown => {
                 let _ = writeln!(s, "Fee:       unknown");
             }
         }
         if has_non_all_sighash {
-            let _ = writeln!(
-                s,
-                "\nWARNING: one or more inputs use a non-SIGHASH_ALL flag (verify carefully before signing)!"
+            warnings.push(
+                "one or more inputs use a non-SIGHASH_ALL flag (verify carefully before signing)!"
+                    .to_string(),
             );
+        }
+        if self.lock_time != 0 {
+            warnings.push(format!(
+                "non-zero lockTime ({}) is set on this transaction!",
+                self.lock_time
+            ));
+        }
+        if !warnings.is_empty() {
+            let _ = writeln!(s);
+            for w in warnings {
+                let _ = writeln!(s, "WARNING: {w}");
+            }
         }
         s
     }

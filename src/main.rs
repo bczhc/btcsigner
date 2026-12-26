@@ -63,7 +63,9 @@ fn parse_args() -> Result<Args> {
                 print_help();
                 std::process::exit(0);
             }
-            other if !other.starts_with('-') && a.input.is_empty() => a.input = other.to_string(),
+            other if (other == "-" || !other.starts_with('-')) && a.input.is_empty() => {
+                a.input = other.to_string()
+            }
             other => return Err(anyhow!("unexpected argument: {other}")),
         }
     }
@@ -103,7 +105,17 @@ fn run() -> Result<()> {
         None => None,
     };
 
-    print!("{}", summary::build(&tx_json, &tx, &keys, forced_sighash).render());
+    let sum = summary::build(&tx_json, &tx, &keys, forced_sighash);
+    print!("{}", sum.render());
+
+    if let summary::FeeInfo::Negative(deficit) = sum.fee {
+        return Err(anyhow!(
+            "output total ({}) exceeds input total ({}) by {}",
+            btcsigner::fmt_btc(sum.total_out),
+            btcsigner::fmt_btc(sum.total_in),
+            btcsigner::fmt_btc(deficit),
+        ));
+    }
 
     if !args.yes {
         print!("Sign this transaction? [y/N] ");
