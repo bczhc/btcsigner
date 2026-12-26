@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/nav_qr"
+        android:icon="@drawable/ic_qr_scanner"
+        android:title="@string/nav_qr_receive" />
+    <item
+        android:id="@+id/nav_ir"
+        android:icon="@drawable/ic_ir_send"
+        android:title="@string/nav_ir_send" />
+</menu>

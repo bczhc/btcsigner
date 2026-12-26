@@ -1,38 +1,143 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Pico Signer Helper</string>
+    <string name="app_name">Pico 签名助手</string>
 
-    <string name="status_ready">Press Scan to start scanning the signed transaction QR codes.</string>
-    <string name="status_cancelled">Scanning cancelled.</string>
-    <string name="status_scanned">Scanned chunk %1$d.</string>
-    <string name="status_duplicate">Chunk %1$d already scanned.</string>
-    <string name="status_verified">Checksum verified.</string>
-    <string name="status_patch_verified">Signature patch (BTCP1) verified.</string>
+    <!-- Navigation & Toolbar -->
+    <string name="nav_qr_receive">扫码接收</string>
+    <string name="nav_ir_send">红外发送</string>
+    <string name="toolbar_subtitle_qr">扫描 Pico 签名二维码（BTC1 / BTCP1）</string>
+    <string name="toolbar_subtitle_qr_progress">扫码接收中 · %1$d/%2$d 片</string>
+    <string name="toolbar_subtitle_ir">红外发送未签名交易（38 kHz NEC）</string>
+    <string name="toolbar_subtitle_ir_sending">红外传输中 · %1$d/%2$d 帧</string>
 
-    <string name="progress_none">0/0 chunks scanned</string>
-    <string name="progress">%1$d/%2$d chunks scanned</string>
+    <!-- QR Receive Tab -->
+    <string name="qr_title_idle">等待扫码接收</string>
+    <string name="qr_subtitle_idle">点击下方“开始扫码”，依次扫描 Pico 屏幕上的签名二维码分片。</string>
+    <string name="qr_title_scanning">正在接收分片（%1$d/%2$d）</string>
+    <string name="qr_title_verified_tx">完整交易校验通过</string>
+    <string name="qr_title_verified_patch">签名补丁校验通过</string>
+    <string name="qr_title_failed">校验失败</string>
 
-    <string name="scan">扫描签名 (QR)</string>
-    <string name="send_ir">发送未签名交易 (IR)</string>
-    <string name="restart">Restart</string>
-    <string name="copy">Copy</string>
-    <string name="copied">Copied</string>
+    <string name="qr_status_cancelled">已暂停扫描，点击“继续扫描”可接着接收剩余分片。</string>
+    <string name="qr_status_cancelled_idle">已取消扫描。</string>
+    <string name="qr_status_scanned">已接收第 %1$d 片，共 %2$d/%3$d 片。</string>
+    <string name="qr_status_duplicate">第 %1$d 片已扫描过，请扫描其余分片。</string>
+    <string name="qr_status_verified_tx">共 %1$d 片（%2$d 字节），SHA-256 前 8 字节校验一致。</string>
+    <string name="qr_status_verified_patch">共 %1$d 片（%2$d 字节），BTCP1 签名补丁校验一致。</string>
 
-    <string name="signed_transaction">Signed transaction</string>
-    <string name="result_placeholder">The reassembled signed transaction will appear here after all chunks are scanned and the checksum verifies.</string>
-    <string name="checksum_summary">Chunks: %1$d   SHA-256(8): %2$s</string>
+    <string name="qr_type_tx">BTC1 完整交易</string>
+    <string name="qr_type_patch">BTCP1 签名补丁</string>
+    <string name="qr_progress_none">尚未扫描分片</string>
+    <string name="qr_progress_detail">%1$d / %2$d 片 · 待扫：%3$s</string>
+    <string name="qr_progress_complete">%1$d / %2$d 片 · 已全部接收</string>
+    <string name="qr_chunk_done">%1$d ✓</string>
+    <string name="qr_chunk_missing">%1$d</string>
 
-    <string name="scan_prompt_first">Scan the first QR chunk</string>
-    <string name="scan_prompt">Scan chunk %1$d/%2$d</string>
-    <string name="scan_prompt_rescan">Scan a missing chunk</string>
+    <string name="qr_btn_start_scan">开始扫码</string>
+    <string name="qr_btn_continue_scan">继续扫描</string>
+    <string name="qr_btn_rescan">重新扫码</string>
+    <string name="qr_btn_reset">重置</string>
 
-    <string name="toast_verified">Signed transaction assembled and verified.</string>
-    <string name="toast_patch_verified">Signature patch assembled and verified.</string>
-    <string name="toast_copied">Copied to clipboard.</string>
+    <string name="qr_result_header">重组结果</string>
+    <string name="qr_result_header_tx">已签名交易（BTC1）</string>
+    <string name="qr_result_header_patch">签名补丁（BTCP1）</string>
+    <string name="qr_result_placeholder">扫描完所有分片并通过校验后，重组结果将显示在此处，支持复制、分享或生成二维码。</string>
+    <string name="qr_sha_badge">SHA-256(8) %1$s</string>
 
-    <string name="error_invalid_qr">Invalid QR code - expected a BTC signer chunk.</string>
-    <string name="error_magic_mismatch">QR type mismatch (cannot mix BTC1 and BTCP1 chunks).</string>
-    <string name="error_total_mismatch">Chunk says %1$d total, but earlier chunks said %2$d.</string>
-    <string name="error_checksum_mismatch">Checksum does not match earlier chunks.</string>
-    <string name="error_conflict">Chunk %1$d was already scanned with different data.</string>
-    <string name="error_verification_failed">Verification failed - checksum mismatch. Restart and rescan.</string>
+    <string name="action_copy">复制</string>
+    <string name="action_copied">已复制</string>
+    <string name="action_share">分享</string>
+    <string name="action_show_qr">显示二维码</string>
+    <string name="share_chooser_title">分享签名数据</string>
+    <string name="clipboard_label_signed_tx">Pico 签名结果</string>
+    <string name="clipboard_label_sha256">交易 SHA-256</string>
+    <string name="msg_copied">已复制到剪贴板</string>
+    <string name="msg_sha_copied">已复制完整 SHA-256</string>
+    <string name="msg_qr_reset">已清空当前扫码进度</string>
+
+    <string name="qr_scan_prompt_first">对准 Pico 屏幕上的签名二维码（BTC1 / BTCP1）</string>
+    <string name="qr_scan_prompt_next">请扫描第 %1$d/%2$d 片（已收 %3$d/%2$d）</string>
+    <string name="qr_scan_prompt_missing">请扫描缺失的二维码分片</string>
+
+    <string name="qr_error_invalid">无法识别的二维码，请扫描 Pico 签名分片（BTC1 / BTCP1）。</string>
+    <string name="qr_error_magic_mismatch">分片类型不匹配，不能混扫 BTC1 与 BTCP1。</string>
+    <string name="qr_error_total_mismatch">分片总数不一致：当前为 %1$d 片，此前为 %2$d 片。</string>
+    <string name="qr_error_checksum_mismatch">校验和与此前分片不一致，请确认来自同一笔交易。</string>
+    <string name="qr_error_conflict">第 %1$d 片内容与先前扫描结果冲突。</string>
+    <string name="qr_error_verification_failed">完整数据 SHA-256 校验失败（期望 %1$s，实际 %2$s），请重置后重新扫描。</string>
+
+    <!-- QR Preview Dialog -->
+    <string name="qr_dialog_title">签名结果二维码</string>
+    <string name="qr_dialog_meta">%1$s · %2$d 字符 · SHA-256(8): %3$s</string>
+    <string name="qr_dialog_close">关闭</string>
+    <string name="qr_dialog_generate_failed">内容过长，无法生成单张二维码，请使用“复制”或“分享”。</string>
+
+    <!-- IR Send Tab -->
+    <string name="ir_hw_ready">红外发射器就绪 · 38 kHz NEC 协议</string>
+    <string name="ir_hw_missing">当前设备无红外发射器（仍可预览分包与校验和）</string>
+
+    <string name="ir_section_payload">未签名交易内容</string>
+    <string name="ir_btn_scan_qr">扫码填入</string>
+    <string name="ir_btn_paste">粘贴</string>
+    <string name="ir_btn_clear">清空</string>
+    <string name="ir_input_hint">输入或扫码填入未签名交易 JSON</string>
+    <string name="ir_input_helper">UTF-8 编码，按 31 字节分包，每帧末尾附加 4 字节 SHA-256 校验</string>
+    <string name="ir_input_overflow_error">内容超过红外协议上限 %1$d 字节（当前 %2$d 字节）</string>
+    <string name="ir_scan_prompt">扫描未签名交易 JSON 二维码</string>
+    <string name="ir_msg_scanned_bytes">已扫码填入（%1$d 字节，%2$d 批）</string>
+    <string name="ir_msg_pasted">已从剪贴板粘贴（%1$d 字节）</string>
+    <string name="ir_msg_clipboard_empty">剪贴板中没有文本内容</string>
+    <string name="ir_msg_cleared">已清空输入内容</string>
+
+    <string name="ir_metric_size_label">有效载荷</string>
+    <string name="ir_metric_size_value">%1$d / %2$d B</string>
+    <string name="ir_metric_batches_label">分包数量</string>
+    <string name="ir_metric_batches_value">%1$d 批</string>
+    <string name="ir_metric_batches_empty">0 批</string>
+
+    <string name="ir_checksum_label">Pico 核对校验和（TX CHECKSUM 前 16 位）</string>
+    <string name="ir_checksum_placeholder">-------- --------</string>
+    <string name="ir_checksum_expand">完整 SHA-256</string>
+    <string name="ir_checksum_collapse">收起 SHA-256</string>
+    <string name="ir_checksum_copy_desc">复制完整 SHA-256</string>
+
+    <string name="ir_interval_label">帧间隔</string>
+    <string name="ir_interval_80">80ms</string>
+    <string name="ir_interval_100">100ms</string>
+    <string name="ir_interval_150">150ms</string>
+    <string name="ir_interval_default_value">100</string>
+    <string name="ir_interval_custom_hint">自定义(ms)</string>
+
+    <string name="ir_btn_send_all">发送全部</string>
+    <string name="ir_btn_resend">补发批次</string>
+    <string name="ir_btn_stop">停止</string>
+
+    <string name="ir_error_no_emitter">当前设备不支持红外发射</string>
+    <string name="ir_error_empty">请先输入或扫码填入未签名交易 JSON</string>
+    <string name="ir_error_too_large">内容超过上限（最大 %1$d 字节 / %2$d 批）</string>
+
+    <string name="ir_progress_sending_header">正在发送头部帧（seq=0，共 %1$d 批）…</string>
+    <string name="ir_progress_sending_batch">正在发送第 %1$d 批（进度 %2$d/%3$d 帧）</string>
+    <string name="ir_progress_eta">帧间隔 %1$d ms · 预计剩余 %2$.1f 秒</string>
+    <string name="ir_progress_done_all">发送完成 · 已发送头部帧及全部 %1$d 批</string>
+    <string name="ir_progress_done_resend">补发完成 · 共发送 %1$d 帧（%2$s）</string>
+    <string name="ir_progress_done_detail">请在 Pico 屏幕核对 TX CHECKSUM：%1$s</string>
+    <string name="ir_progress_cancelled">已停止发送（已发出 %1$d/%2$d 帧）</string>
+    <string name="ir_progress_failed">发送失败：%1$s</string>
+
+    <!-- Resend Batches Dialog -->
+    <string name="resend_dialog_title">补发指定批次</string>
+    <string name="resend_dialog_desc">对照 Pico 屏幕上的 Bad / Miss 编号勾选或输入，支持逗号与区间（例如 2, 5, 7-9）。</string>
+    <string name="resend_input_hint">批次编号（1–%1$d）</string>
+    <string name="resend_chips_label">点击快速勾选批次（共 %1$d 批）</string>
+    <string name="resend_include_header">同时补发头部帧（seq=0）</string>
+    <string name="resend_btn_confirm">开始补发</string>
+    <string name="resend_btn_cancel">取消</string>
+    <string name="resend_error_empty">请至少输入或勾选一个批次，或勾选补发头部帧</string>
+    <string name="resend_error_invalid_token">格式无效，请使用数字、逗号或区间（如 2, 5-7）</string>
+    <string name="resend_error_invalid_range">区间无效，起始编号不能大于结束编号</string>
+    <string name="resend_error_out_of_range">批次编号超出范围，仅支持 1–%1$d</string>
+    <string name="resend_summary_header_only">仅头部帧 #0</string>
+    <string name="resend_summary_with_header">头部帧 #0 + 批次 %1$s</string>
+    <string name="resend_summary_batches_only">批次 %1$s</string>
 </resources>
