@@ -2107,8 +2107,7 @@ impl App {
         let _ = write!(&mut chunks, "QR: {}  (OK=switch)", self.active_qr_total());
         ui::text_small_center(display, chunks.as_str(), 40);
 
-        let center = if self.signed_use_patch { "FULL" } else { "PATCH" };
-        ui::draw_footer(display, "<HOME", center, "QR>");
+        ui::draw_footer(display, "<HOME", "MODE", "QR>");
     }
 
     fn render_qr<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
