@@ -647,6 +647,7 @@ dependencies = [
  "embedded-graphics-simulator",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

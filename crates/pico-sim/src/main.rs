@@ -3,6 +3,8 @@
 //! Runs the exact same `no_std` state machine, Morse keyer, BIP39 derivation,
 //! Bitcoin signing, and 128x64 `embedded-graphics` renderer as the Pico hardware.
 
+mod script;
+
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
@@ -142,15 +144,16 @@ enum SimTxEntry {
     Inline(TxJson),
 }
 
-struct LoadedTx {
-    label: String,
-    source: Option<PathBuf>,
-    minified_json: String,
+pub(crate) struct LoadedTx {
+    pub label: String,
+    pub source: Option<PathBuf>,
+    pub minified_json: String,
 }
 
 struct Args {
     flash_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    script_path: Option<String>,
     tx_paths: Vec<PathBuf>,
     tx_dir: Option<PathBuf>,
     mnemonic: Option<String>,
@@ -165,6 +168,7 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         flash_path: Some(PathBuf::from(".pico-sim-flash.bin")),
         config_path: None,
+        script_path: None,
         tx_paths: Vec::new(),
         tx_dir: None,
         mnemonic: None,
@@ -188,6 +192,10 @@ fn parse_args() -> Result<Args, String> {
             "--config" => {
                 let v = it.next().ok_or("--config needs a JSON config path")?;
                 args.config_path = Some(PathBuf::from(v));
+            }
+            "--script" => {
+                let v = it.next().ok_or("--script needs a file path or '-' for stdin")?;
+                args.script_path = Some(v);
             }
             "--tx" => {
                 let v = it.next().ok_or("--tx needs a JSON file path")?;
@@ -238,6 +246,7 @@ Usage:
 Options:
   --demo                 Load crates/pico-sim/demos/demo-config.json (key + 6 demo TX JSONs)
   --config <sim.json>    Load simulator config (network, keys, list of TX JSON files or inline TXs)
+  --script <file|->      Headless hardware-accurate script driver (buttons/morse/IR/wait/shot/state)
   --tx <file.json>       Add unsigned TX JSON file to playlist (repeatable)
   --tx-dir <dir>         Load all *.json TX files in <dir> (excluding *-config.json)
   --dump-screens <dir>   Headlessly render all UI screens to PNGs in <dir> and exit
@@ -264,7 +273,7 @@ Controls:
     );
 }
 
-fn load_tx_file(path: &Path) -> Result<LoadedTx, String> {
+pub(crate) fn load_tx_file(path: &Path) -> Result<LoadedTx, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let tx: TxJson = serde_json::from_str(&raw)
@@ -334,7 +343,7 @@ fn inject_playlist_tx(app: &mut App, playlist: &mut [LoadedTx], idx: usize) -> S
     app.inject_tx_bytes(item.minified_json.as_bytes())
 }
 
-fn sample_os_entropy(out: &mut [u8]) {
+pub(crate) fn sample_os_entropy(out: &mut [u8]) {
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(out).is_ok() {
@@ -888,6 +897,20 @@ fn main() {
             Ok(item) => playlist.push(item),
             Err(e) => eprintln!("warning: {e}"),
         }
+    }
+
+    if let Some(script_arg) = &args.script_path {
+        if let Err(e) = script::run_script(
+            script_arg,
+            &mut app,
+            &mut store,
+            &mut playlist,
+            &output_settings,
+        ) {
+            eprintln!("script error: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     let mut active_tx_idx: usize = 0;
