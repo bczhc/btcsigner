@@ -645,6 +645,8 @@ dependencies = [
  "btcsigner-pico-app",
  "embedded-graphics",
  "embedded-graphics-simulator",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

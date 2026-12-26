@@ -1,0 +1,19 @@
+{
+  "network": "mainnet",
+  "ephemeral": true,
+  "keys": [
+    {
+      "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "passphrase": "",
+      "unlock": true
+    }
+  ],
+  "txs": [
+    "01_basic.json",
+    "02_multisig_2sig.json",
+    "03_multisig_partial.json",
+    "04_multi_in.json",
+    "05_mixed_partial.json",
+    "06_warnings.json"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "lockTime": 0,
+  "in": [
+    {
+      "outpointTxId": "1111111111111111111111111111111111111111111111111111111111111111",
+      "outpointIndex": 0,
+      "sequence": 4294967293,
+      "scriptSig": "",
+      "witness": [
+        "@sig:029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24",
+        "@sig:029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24",
+        "21029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24ad21029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24ac"
+      ],
+      "prevScriptPubKey": "002072edc06bc5ca6eae787ef12b47198ddb6f775de3095806a66ca158c6347e1546",
+      "prevAmount": 5000000
+    }
+  ],
+  "out": [
+    {
+      "amount": 4990000,
+      "scriptPubKey": "5120806c7c1c99c0423285d2505b9db646d857f3fd4f6f49301e0ea30e5c98022ac8"
+    }
+  ]
+}

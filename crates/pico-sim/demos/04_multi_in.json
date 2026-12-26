@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "lockTime": 0,
+  "in": [
+    {
+      "outpointTxId": "3333333333333333333333333333333333333333333333333333333333333331",
+      "outpointIndex": 0,
+      "sequence": 4294967293,
+      "scriptSig": "",
+      "witness": [],
+      "prevScriptPubKey": "0014b9434b7a15b91719361435d5e85a130b95c14248",
+      "prevAmount": 3000000
+    },
+    {
+      "outpointTxId": "3333333333333333333333333333333333333333333333333333333333333332",
+      "outpointIndex": 1,
+      "sequence": 4294967293,
+      "scriptSig": "",
+      "witness": [],
+      "prevScriptPubKey": "5120806c7c1c99c0423285d2505b9db646d857f3fd4f6f49301e0ea30e5c98022ac8",
+      "prevAmount": 4000000
+    },
+    {
+      "outpointTxId": "3333333333333333333333333333333333333333333333333333333333333333",
+      "outpointIndex": 2,
+      "sequence": 4294967293,
+      "scriptSig": "",
+      "witness": [],
+      "prevScriptPubKey": "76a914b9434b7a15b91719361435d5e85a130b95c1424888ac",
+      "prevAmount": 3000000
+    }
+  ],
+  "out": [
+    {
+      "amount": 7500000,
+      "scriptPubKey": "51203c290579497bd757ebad069edf55fdf9d3776624c34da3b2f5ce7dc3da667fe0"
+    },
+    {
+      "amount": 2480000,
+      "scriptPubKey": "5120806c7c1c99c0423285d2505b9db646d857f3fd4f6f49301e0ea30e5c98022ac8"
+    }
+  ]
+}

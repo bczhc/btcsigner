@@ -1,0 +1,15 @@
+{
+  "network": "mainnet",
+  "ephemeral": true,
+  "keys": [
+    {
+      "mnemonic": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+      "passphrase": "",
+      "unlock": true
+    }
+  ],
+  "txs": [
+    "03_multisig_partial.json",
+    "05_mixed_partial.json"
+  ]
+}

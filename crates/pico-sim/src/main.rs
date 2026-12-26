@@ -28,6 +28,7 @@ use embedded_graphics_simulator::{
     BinaryColorTheme, OutputSettings, OutputSettingsBuilder, SimulatorDisplay, SimulatorEvent,
     Window,
 };
+use serde::Deserialize;
 
 const MAGIC: [u8; 4] = *b"BTCM";
 const WORDLIST_LEN: u16 = 2048;
@@ -107,9 +108,51 @@ fn encode_flash_buf(keys: &[[u16; MNEMONIC_WORDS]]) -> [u8; MAX_BUF] {
     buf
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SimConfig {
+    #[serde(default)]
+    network: Option<String>,
+    #[serde(default)]
+    ephemeral: Option<bool>,
+    #[serde(default)]
+    keys: Vec<SimKeyConfig>,
+    #[serde(default)]
+    txs: Vec<SimTxEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SimKeyConfig {
+    mnemonic: String,
+    #[serde(default)]
+    passphrase: String,
+    #[serde(default = "default_true")]
+    unlock: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SimTxEntry {
+    Path(String),
+    Inline(TxJson),
+}
+
+struct LoadedTx {
+    label: String,
+    source: Option<PathBuf>,
+    minified_json: String,
+}
+
 struct Args {
     flash_path: Option<PathBuf>,
-    tx_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    tx_paths: Vec<PathBuf>,
+    tx_dir: Option<PathBuf>,
     mnemonic: Option<String>,
     passphrase: Option<String>,
     dump_screens: Option<PathBuf>,
@@ -121,7 +164,9 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         flash_path: Some(PathBuf::from(".pico-sim-flash.bin")),
-        tx_path: None,
+        config_path: None,
+        tx_paths: Vec::new(),
+        tx_dir: None,
         mnemonic: None,
         passphrase: None,
         dump_screens: None,
@@ -140,9 +185,17 @@ fn parse_args() -> Result<Args, String> {
             "--ephemeral" => {
                 args.flash_path = None;
             }
+            "--config" => {
+                let v = it.next().ok_or("--config needs a JSON config path")?;
+                args.config_path = Some(PathBuf::from(v));
+            }
             "--tx" => {
                 let v = it.next().ok_or("--tx needs a JSON file path")?;
-                args.tx_path = Some(PathBuf::from(v));
+                args.tx_paths.push(PathBuf::from(v));
+            }
+            "--tx-dir" => {
+                let v = it.next().ok_or("--tx-dir needs a directory path")?;
+                args.tx_dir = Some(PathBuf::from(v));
             }
             "--mnemonic" => {
                 args.mnemonic = Some(it.next().ok_or("--mnemonic needs a 12-word string")?);
@@ -183,8 +236,10 @@ Usage:
   cargo run -p pico-sim -- [options]
 
 Options:
-  --demo                 Start in ephemeral mode with a test key unlocked + demo tx ready
-  --tx <file.json>       Unsigned transaction JSON file (inject on start & with key 'I')
+  --demo                 Load crates/pico-sim/demos/demo-config.json (key + 6 demo TX JSONs)
+  --config <sim.json>    Load simulator config (network, keys, list of TX JSON files or inline TXs)
+  --tx <file.json>       Add unsigned TX JSON file to playlist (repeatable)
+  --tx-dir <dir>         Load all *.json TX files in <dir> (excluding *-config.json)
   --dump-screens <dir>   Headlessly render all UI screens to PNGs in <dir> and exit
   --flash <path>         Simulated flash file (default: .pico-sim-flash.bin)
   --ephemeral            Keep simulated flash in RAM only (no disk file)
@@ -199,13 +254,84 @@ Controls:
   Down  / Enter     / S  : GP2 (OK)    — hold 0.8s on Idle to wipe RAM & reboot
   Right / D              : GP3 (NEXT)
   Space                  : GP9 (Morse straight key, 20 WPM)
-  I                      : Inject --tx JSON into IR FrameRx (works on Idle/Receiving)
-  T                      : Inject built-in demo TX (P2TR + P2WPKH self + P2A + OP_RETURN)
+  T                      : Cycle & inject next TX from loaded playlist (re-reads file on disk)
+  1..9                   : Directly inject TX #1..#9 from loaded playlist
+  I                      : Re-inject currently selected TX
   Z                      : Fast-forward idle clock by +2 min (test auto-sleep / auto-lock)
   P                      : Save current 128x64 screen to pico-sim-shot.png
   Esc / Q                : Quit
 "
     );
+}
+
+fn load_tx_file(path: &Path) -> Result<LoadedTx, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let tx: TxJson = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid TxJson in {}: {e}", path.display()))?;
+    let minified = tx
+        .to_minified_json()
+        .map_err(|e| format!("serialize {}: {e}", path.display()))?;
+    let label = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    Ok(LoadedTx {
+        label,
+        source: Some(path.to_path_buf()),
+        minified_json: minified,
+    })
+}
+
+fn load_tx_dir(dir: &Path) -> Result<Vec<LoadedTx>, String> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read dir {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("json")
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("-config.json"))
+        })
+        .collect();
+    paths.sort();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        out.push(load_tx_file(&p)?);
+    }
+    Ok(out)
+}
+
+fn default_demo_config_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("demos")
+        .join("demo-config.json")
+}
+
+fn inject_playlist_tx(app: &mut App, playlist: &mut [LoadedTx], idx: usize) -> StepResult {
+    let total = playlist.len();
+    let Some(item) = playlist.get_mut(idx) else {
+        return StepResult::default();
+    };
+    // Re-read from disk if backed by a file so live edits to the JSON file take effect immediately!
+    if let Some(src) = &item.source {
+        if let Ok(reloaded) = load_tx_file(src) {
+            item.minified_json = reloaded.minified_json;
+        }
+    }
+    println!(
+        "\n[sim] injected TX [{}/{}] {} ({} B)",
+        idx + 1,
+        total,
+        item.label,
+        item.minified_json.len()
+    );
+    if let Some(src) = &item.source {
+        println!("[sim] file: {}", src.display());
+    }
+    println!("[sim] draft JSON:\n{}", item.minified_json);
+    app.inject_tx_bytes(item.minified_json.as_bytes())
 }
 
 fn sample_os_entropy(out: &mut [u8]) {
@@ -631,20 +757,103 @@ fn main() {
         return;
     }
 
-    let mut store = FileKeyStore::open(args.flash_path.clone());
+    let effective_config = args
+        .config_path
+        .clone()
+        .or_else(|| args.demo.then(default_demo_config_path));
+
+    let loaded_config: Option<(PathBuf, SimConfig)> = if let Some(cfg_path) = effective_config {
+        let raw = fs::read_to_string(&cfg_path).unwrap_or_else(|e| {
+            eprintln!("error: failed to read config {}: {e}", cfg_path.display());
+            std::process::exit(2);
+        });
+        let cfg: SimConfig = serde_json::from_str(&raw).unwrap_or_else(|e| {
+            eprintln!("error: invalid sim config {}: {e}", cfg_path.display());
+            std::process::exit(2);
+        });
+        Some((cfg_path, cfg))
+    } else {
+        None
+    };
+
+    let flash_path = if loaded_config
+        .as_ref()
+        .and_then(|(_, c)| c.ephemeral)
+        .unwrap_or(false)
+    {
+        None
+    } else {
+        args.flash_path.clone()
+    };
+
+    let mut store = FileKeyStore::open(flash_path.clone());
     let mut app = App::new(store.initial_keys());
     let mut init_ent = [0u8; 32];
     sample_os_entropy(&mut init_ent);
     app.feed_entropy(&init_ent);
 
-    if args.demo && app.key_count() == 0 {
-        let idx = parse_mnemonic_12(
-            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
-        )
-        .unwrap();
-        let _ = app.add_mnemonic_indices(idx, &mut store);
-        let _ = app.unlock_key_direct(0, "");
-    } else if let Some(mn) = &args.mnemonic {
+    let mut playlist: Vec<LoadedTx> = Vec::new();
+
+    if let Some((cfg_path, cfg)) = &loaded_config {
+        if let Some(net) = &cfg.network {
+            if net.eq_ignore_ascii_case("testnet4") && app.network() == Network::Bitcoin {
+                app.toggle_network();
+            }
+        }
+        for k in &cfg.keys {
+            match parse_mnemonic_12(&k.mnemonic) {
+                Ok(idx) => {
+                    let pos = if let Some(existing) =
+                        app.key_words().iter().position(|w| w == &idx)
+                    {
+                        existing
+                    } else {
+                        if let Err(e) = app.add_mnemonic_indices(idx, &mut store) {
+                            eprintln!("warning: failed to add config key: {e}");
+                            continue;
+                        }
+                        app.key_count() - 1
+                    };
+                    if k.unlock {
+                        if let Err(e) = app.unlock_key_direct(pos, &k.passphrase) {
+                            eprintln!("warning: failed to unlock config key #{}: {e}", pos + 1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: invalid mnemonic in {}: {e}", cfg_path.display());
+                    std::process::exit(2);
+                }
+            }
+        }
+        let base_dir = cfg_path.parent().unwrap_or_else(|| Path::new("."));
+        for (i, entry) in cfg.txs.iter().enumerate() {
+            match entry {
+                SimTxEntry::Path(rel) => {
+                    let p = Path::new(rel);
+                    let resolved = if p.is_absolute() || p.exists() {
+                        p.to_path_buf()
+                    } else {
+                        base_dir.join(p)
+                    };
+                    match load_tx_file(&resolved) {
+                        Ok(t) => playlist.push(t),
+                        Err(e) => eprintln!("warning: {e}"),
+                    }
+                }
+                SimTxEntry::Inline(tx) => match tx.to_minified_json() {
+                    Ok(minified_json) => playlist.push(LoadedTx {
+                        label: format!("inline #{}", i + 1),
+                        source: None,
+                        minified_json,
+                    }),
+                    Err(e) => eprintln!("warning: inline tx #{}: {e}", i + 1),
+                },
+            }
+        }
+    }
+
+    if let Some(mn) = &args.mnemonic {
         match parse_mnemonic_12(mn) {
             Ok(idx) => {
                 if !app.key_words().iter().any(|k| k == &idx) {
@@ -668,35 +877,48 @@ fn main() {
         }
     }
 
-    if let Some(tx_path) = &args.tx_path {
-        match fs::read(tx_path) {
-            Ok(bytes) => {
-                let _ = app.inject_tx_bytes(&bytes);
-            }
-            Err(e) => eprintln!("warning: failed to read {}: {e}", tx_path.display()),
+    if let Some(dir) = &args.tx_dir {
+        match load_tx_dir(dir) {
+            Ok(items) => playlist.extend(items),
+            Err(e) => eprintln!("warning: {e}"),
         }
-    } else if args.demo {
-        let demo = build_demo_tx(app.network());
-        let _ = app.inject_tx_bytes(&demo);
+    }
+    for tx_path in &args.tx_paths {
+        match load_tx_file(tx_path) {
+            Ok(item) => playlist.push(item),
+            Err(e) => eprintln!("warning: {e}"),
+        }
+    }
+
+    let mut active_tx_idx: usize = 0;
+    if !playlist.is_empty() {
+        let _ = inject_playlist_tx(&mut app, &mut playlist, active_tx_idx);
     }
 
     let mut display = SimulatorDisplay::<BinaryColor>::new(Size::new(128, 64));
     let mut window = Window::new("btcsigner Pico Simulator (128x64)", &output_settings);
 
-    println!("btcsigner Pico Simulator running.");
+    println!("\nbtcsigner Pico Simulator running.");
     println!("  [Left/Backspace/A] BACK (hold 0.8s on Idle = Tools menu)");
     println!("  [Down/Enter/S]     OK   (hold 0.8s on Idle = wipe & reboot)");
     println!("  [Right/D]          NEXT");
     println!("  [Space]            Morse key (20 WPM)");
-    println!("  [I]                Inject --tx JSON file");
-    println!("  [T]                Inject demo TX (P2TR + P2WPKH self + P2A + OP_RETURN)");
+    println!("  [T]                Cycle & inject next TX in playlist");
+    println!("  [1..9]             Inject TX #1..#9 directly");
+    println!("  [I]                Re-inject active TX (re-reads JSON file)");
     println!("  [Z]                Fast-forward idle clock +2 min (test sleep/lock)");
     println!("  [P]                Save current screen to pico-sim-shot.png");
     println!("  [Esc/Q]            Quit");
-    if let Some(p) = &args.flash_path {
+    if let Some(p) = &flash_path {
         println!("  Flash file: {}", p.display());
     } else {
         println!("  Flash mode: ephemeral (RAM only)");
+    }
+    if !playlist.is_empty() {
+        println!("  Loaded TX playlist ({}):", playlist.len());
+        for (i, item) in playlist.iter().enumerate() {
+            println!("    [{}] {}", i + 1, item.label);
+        }
     }
 
     let start = Instant::now();
@@ -726,22 +948,48 @@ fn main() {
                     Keycode::Right | Keycode::D => btn_next = true,
                     Keycode::Space => btn_morse = true,
                     Keycode::I if !repeat => {
-                        if let Some(path) = &args.tx_path {
-                            match fs::read(path) {
-                                Ok(bytes) => {
-                                    println!("[sim] injected {} ({} B)", path.display(), bytes.len());
-                                    step.merge(app.inject_tx_bytes(&bytes));
-                                }
-                                Err(e) => eprintln!("[sim] failed to read {}: {e}", path.display()),
-                            }
+                        if !playlist.is_empty() {
+                            step.merge(inject_playlist_tx(&mut app, &mut playlist, active_tx_idx));
                         } else {
-                            println!("[sim] no --tx file specified; pass --tx <file.json> or press T for demo tx");
+                            println!("[sim] playlist empty; pass --tx <file.json>, --tx-dir <dir>, --config <sim.json>, or --demo");
                         }
                     }
                     Keycode::T if !repeat => {
-                        let demo = build_demo_tx(app.network());
-                        println!("[sim] injected demo TX ({} B)", demo.len());
-                        step.merge(app.inject_tx_bytes(&demo));
+                        if !playlist.is_empty() {
+                            active_tx_idx = (active_tx_idx + 1) % playlist.len();
+                            step.merge(inject_playlist_tx(&mut app, &mut playlist, active_tx_idx));
+                        } else {
+                            let demo = build_demo_tx(app.network());
+                            println!("[sim] injected built-in fallback demo TX ({} B)", demo.len());
+                            step.merge(app.inject_tx_bytes(&demo));
+                        }
+                    }
+                    Keycode::Num1
+                    | Keycode::Num2
+                    | Keycode::Num3
+                    | Keycode::Num4
+                    | Keycode::Num5
+                    | Keycode::Num6
+                    | Keycode::Num7
+                    | Keycode::Num8
+                    | Keycode::Num9
+                        if !repeat =>
+                    {
+                        let idx = match keycode {
+                            Keycode::Num1 => 0,
+                            Keycode::Num2 => 1,
+                            Keycode::Num3 => 2,
+                            Keycode::Num4 => 3,
+                            Keycode::Num5 => 4,
+                            Keycode::Num6 => 5,
+                            Keycode::Num7 => 6,
+                            Keycode::Num8 => 7,
+                            _ => 8,
+                        };
+                        if idx < playlist.len() {
+                            active_tx_idx = idx;
+                            step.merge(inject_playlist_tx(&mut app, &mut playlist, active_tx_idx));
+                        }
                     }
                     Keycode::Z if !repeat => {
                         time_offset_us = time_offset_us.saturating_add(SCREEN_OFF_MICROS);
@@ -783,7 +1031,12 @@ fn main() {
 
         if let Some((hex, txid)) = step.signed_log {
             println!("\n[sim] signed txid: {txid}");
-            println!("[sim] signed hex:\n{hex}\n");
+            if txid != "PARTIAL" {
+                println!("[sim] signed hex:\n{hex}");
+            }
+            if let Some(patch) = app.signed_patch_text() {
+                println!("[sim] BTCP1 patch:\n{patch}\n");
+            }
         }
 
         if let Some(on) = step.display_power {
@@ -824,5 +1077,56 @@ fn main() {
         }
 
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use btcsigner_core::patch::{apply_sig_patch, sign_to_patch};
+
+    #[test]
+    fn all_demo_configs_and_tx_jsons_validate_and_sign() {
+        let cfg_a_path = default_demo_config_path();
+        let cfg_a: SimConfig =
+            serde_json::from_str(&fs::read_to_string(&cfg_a_path).unwrap()).unwrap();
+        assert_eq!(cfg_a.keys.len(), 1);
+        assert_eq!(cfg_a.txs.len(), 6);
+
+        let cfg_b_path = cfg_a_path.parent().unwrap().join("cosigner-b-config.json");
+        let cfg_b: SimConfig =
+            serde_json::from_str(&fs::read_to_string(&cfg_b_path).unwrap()).unwrap();
+        assert_eq!(cfg_b.keys.len(), 1);
+
+        let load_key = |k: &SimKeyConfig| -> LoadedKey {
+            let seed = bip39::mnemonic_to_seed(&k.mnemonic, &k.passphrase);
+            let mut sk = [0u8; 32];
+            sk.copy_from_slice(&seed[..32]);
+            LoadedKey::from_secret(sk, Network::Bitcoin).unwrap()
+        };
+        let key_a = load_key(&cfg_a.keys[0]);
+        let key_b = load_key(&cfg_b.keys[0]);
+
+        let dir = cfg_a_path.parent().unwrap();
+        let txs = load_tx_dir(dir).unwrap();
+        assert_eq!(txs.len(), 6);
+
+        for item in &txs {
+            let tx_json: TxJson = serde_json::from_str(&item.minified_json).unwrap();
+            let out_a = sign_to_patch(&tx_json, core::slice::from_ref(&key_a), &[]).unwrap();
+            if item.label.contains("partial") {
+                assert!(!out_a.complete, "{} should be partial for Key A", item.label);
+                let out_b = sign_to_patch(&tx_json, core::slice::from_ref(&key_b), &[]).unwrap();
+                assert!(!out_b.complete, "{} should be partial for Key B", item.label);
+                // Parallel merge: B first, then A -> complete!
+                let m1 = apply_sig_patch(&tx_json, &out_b.patch).unwrap();
+                assert!(!m1.complete);
+                let m2 = apply_sig_patch(&m1.tx_json, &out_a.patch).unwrap();
+                assert!(m2.complete, "{} should be complete after A+B", item.label);
+                assert!(m2.signed_hex.is_some());
+            } else {
+                assert!(out_a.complete, "{} should be complete for Key A", item.label);
+            }
+        }
     }
 }

@@ -399,6 +399,20 @@ impl App {
         self.screen_off
     }
 
+    /// Return the current `BTCP1:<HEX>` signature patch string (available after both
+    /// full and partial signing, until returning to Idle).
+    pub fn signed_patch_text(&self) -> Option<AString> {
+        if self.signed_patch_raw.is_empty() {
+            return None;
+        }
+        let mut s = AString::with_capacity(6 + self.signed_patch_raw.len() * 2);
+        s.push_str("BTCP1:");
+        for &b in &self.signed_patch_raw {
+            let _ = write!(&mut s, "{:02X}", b);
+        }
+        Some(s)
+    }
+
     /// Returns `true` when the offline Key Generator is actively collecting entropy.
     pub fn needs_entropy(&self) -> bool {
         self.ui == Ui::KeyGenEntropy
