@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { NetworkId, OpReturnEncoding, OutputMode, UiOutput } from '../types'
+import type { NetworkId, OpReturnEncoding, OutputMode, ScriptKind, UiOutput } from '../types'
 import {
   addressToScript,
   buildOpReturnHex,
@@ -79,14 +79,30 @@ function setMode(o: UiOutput, mode: OutputMode) {
 
 function onAddressChange(o: UiOutput, addr: string) {
   let scriptPubKey = ''
+  let isP2a = false
   if (addr.trim()) {
     try {
-      scriptPubKey = addressToScript(addr, props.network).scriptPubKey
+      const r = addressToScript(addr, props.network)
+      scriptPubKey = r.scriptPubKey
+      isP2a = r.kind === 'P2A'
     } catch {
       scriptPubKey = ''
     }
   }
-  patchOutput(o.id, { address: addr, scriptPubKey })
+  const patch: Partial<UiOutput> = { address: addr, scriptPubKey }
+  if (isP2a && o.isChange) {
+    patch.isChange = false
+  }
+  patchOutput(o.id, patch)
+}
+
+function onRawScriptChange(o: UiOutput, spk: string) {
+  const clean = spk.replace(/\s+/g, '').toLowerCase()
+  const patch: Partial<UiOutput> = { scriptPubKey: spk }
+  if ((clean === '51024e73' || clean.startsWith('6a')) && o.isChange) {
+    patch.isChange = false
+  }
+  patchOutput(o.id, patch)
 }
 
 function onOpReturnChange(o: UiOutput, encoding: OpReturnEncoding, value: string) {
@@ -113,6 +129,7 @@ function toggleChange(id: string) {
 }
 
 function validateOutput(o: UiOutput): {
+  kind?: ScriptKind
   kindName?: string
   dustLimit?: number
   asm?: string
@@ -127,6 +144,7 @@ function validateOutput(o: UiOutput): {
     try {
       const r = addressToScript(o.address, props.network)
       return {
+        kind: r.kind,
         kindName: r.kindName,
         dustLimit: r.dustLimit,
         address: r.address,
@@ -143,6 +161,7 @@ function validateOutput(o: UiOutput): {
           ? buildOpReturnUtf8(o.opReturnValue)
           : buildOpReturnHex(o.opReturnValue)
       return {
+        kind: 'OPRETURN',
         kindName: 'OP_RETURN',
         dustLimit: 0,
         asm: r.asm,
@@ -158,6 +177,7 @@ function validateOutput(o: UiOutput): {
   try {
     const r = inspectScriptHex(o.scriptPubKey, props.network)
     return {
+      kind: r.kind,
       kindName: r.kindName,
       dustLimit: r.dustLimit,
       asm: r.asm,
@@ -239,7 +259,7 @@ function commitAmountExpr(o: UiOutput) {
                 "
               />
               <button
-                v-if="out.mode !== 'op_return'"
+                v-if="out.mode !== 'op_return' && (meta.kind !== 'P2A' || out.isChange)"
                 class="btn btn-sm"
                 :class="out.isChange ? 'btn-success' : ''"
                 @click="toggleChange(out.id)"
@@ -320,7 +340,7 @@ function commitAmountExpr(o: UiOutput) {
             <input
               class="input mono"
               :value="out.scriptPubKey"
-              @input="patchOutput(out.id, { scriptPubKey: ($event.target as HTMLInputElement).value })"
+              @input="onRawScriptChange(out, ($event.target as HTMLInputElement).value)"
             />
             <div v-if="meta.asm" class="muted mono" style="font-size: 12.5px">ASM: {{ meta.asm }}</div>
             <div v-if="meta.address" class="addr-out mono">
@@ -357,6 +377,18 @@ function commitAmountExpr(o: UiOutput) {
               :value="computedChangeSat !== null ? String(computedChangeSat) : ''"
             />
             <div v-if="out.isChange && changeError" class="alert alert-danger">{{ changeError }}</div>
+            <div
+              v-else-if="meta.kind === 'OPRETURN' && displayAmount(out) !== null && displayAmount(out)! > 0"
+              class="alert alert-danger"
+            >
+              烧币警告：OP_RETURN 输出带有 {{ displayAmount(out) }} sat，这些 BTC 将被永久销毁！
+            </div>
+            <div
+              v-else-if="meta.kind === 'P2A' && displayAmount(out) !== null && displayAmount(out)! > 1000"
+              class="alert alert-warning"
+            >
+              高额 P2A 警告：P2A (Anyone-Can-Spend) 锚点任何人均可花走，请确认金额（通常仅需 240 sat）！
+            </div>
             <div
               v-else-if="
                 meta.dustLimit !== undefined &&

@@ -38,6 +38,10 @@
   box-sizing: border-box;
 }
 
+html {
+  scroll-padding-top: 64px;
+}
+
 html,
 body {
   margin: 0;
@@ -63,9 +67,9 @@ select {
   word-break: break-all;
 }
 
-/* Clean semantic address colors: input = red, output = green, no box clutter */
+/* Clean semantic address colors: neutral input source, green output destination */
 .addr-in {
-  color: var(--danger);
+  color: var(--text-secondary);
   font-size: 12.5px;
 }
 
@@ -469,6 +473,12 @@ select {
   background: var(--success-bg);
   border-color: var(--success-border);
   color: var(--success);
+}
+
+.alert-info {
+  background: var(--primary-soft);
+  border-color: #bfdbfe;
+  color: var(--primary);
 }
 
 /* Sub-cards (Inputs / Outputs) */

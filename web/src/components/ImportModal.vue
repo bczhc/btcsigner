@@ -8,6 +8,7 @@ const props = defineProps<{
   open: boolean
   network: NetworkId
   apiBaseUrl: string
+  offlineMode: boolean
 }>()
 
 const emit = defineEmits<{
@@ -170,9 +171,12 @@ async function submitTxidToEditor() {
         </template>
 
         <template v-else>
+          <div v-if="offlineMode" class="alert alert-warning">
+            当前处于离线模式，已禁用从链上按 TXID 拉取交易。
+          </div>
           <div class="field">
             <label class="field-label">TXID（{{ network }}）</label>
-            <input v-model="txidInput" class="input mono" @keyup.enter="submitTxidToEditor" />
+            <input v-model="txidInput" class="input mono" :disabled="offlineMode" @keyup.enter="!offlineMode && submitTxidToEditor()" />
           </div>
           <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
             <input v-model="fetchPrevouts" type="checkbox" />
@@ -201,12 +205,12 @@ async function submitTxidToEditor() {
           </button>
         </template>
         <template v-else>
-          <button class="btn" :disabled="loading || !txidInput.trim()" @click="submitTxidToVerify">
+          <button class="btn" :disabled="offlineMode || loading || !txidInput.trim()" @click="submitTxidToVerify">
             {{ loading ? '拉取中...' : '解码核对' }}
           </button>
           <button
             class="btn btn-primary"
-            :disabled="loading || !txidInput.trim()"
+            :disabled="offlineMode || loading || !txidInput.trim()"
             @click="submitTxidToEditor"
           >
             {{ loading ? '拉取中...' : '载入编辑器' }}

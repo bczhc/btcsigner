@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type {
   EstimateReport,
   LoadedPubkeyOption,
@@ -49,10 +49,15 @@ import ScriptAddressModal from './components/ScriptAddressModal.vue'
 // Non-secret UI config persisted in localStorage
 const LS_NETWORK = 'btcsigner_network'
 const LS_API_MAP = 'btcsigner_api_urls'
+const LS_OFFLINE = 'btcsigner_offline_mode'
 
 function loadSavedNetwork(): NetworkId {
   const v = localStorage.getItem(LS_NETWORK)
   return v === 'testnet4' ? 'testnet4' : 'mainnet'
+}
+
+function loadSavedOfflineMode(): boolean {
+  return localStorage.getItem(LS_OFFLINE) === '1'
 }
 
 function loadSavedApiMap(): Record<NetworkId, string> {
@@ -81,7 +86,8 @@ const apiBaseUrl = computed({
   },
 })
 
-// API verification & manual fee rate
+// API verification, offline toggle & manual fee rate
+const offlineMode = ref<boolean>(loadSavedOfflineMode())
 const apiStatus = ref<'idle' | 'checking' | 'ok' | 'mismatch' | 'error'>('idle')
 const apiStatusText = ref('')
 const targetFeeRate = ref('1')
@@ -120,6 +126,7 @@ function notify(msg: string) {
 }
 
 async function checkApi() {
+  if (offlineMode.value) return
   apiStatus.value = 'checking'
   apiStatusText.value = '检查端点...'
   const base = normalizeBaseUrl(apiBaseUrl.value)
@@ -143,6 +150,21 @@ async function checkApi() {
   }
 }
 
+function toggleOfflineMode() {
+  offlineMode.value = !offlineMode.value
+  if (offlineMode.value) {
+    localStorage.setItem(LS_OFFLINE, '1')
+    apiStatus.value = 'idle'
+    apiStatusText.value = ''
+    notify('已切换为离线模式（不会发送任何外部网络请求）')
+  } else {
+    localStorage.removeItem(LS_OFFLINE)
+    apiStatus.value = 'idle'
+    apiStatusText.value = ''
+    notify('已退出离线模式（可按需点击「检测」或查询链上 UTXO）')
+  }
+}
+
 function switchNetwork(next: NetworkId) {
   if (network.value === next) return
   network.value = next
@@ -157,17 +179,15 @@ function switchNetwork(next: NetworkId) {
       return { ...o, scriptPubKey: '' }
     }
   })
-  checkApi()
+  apiStatus.value = 'idle'
+  apiStatusText.value = ''
 }
 
 function resetApiUrl() {
   apiBaseUrl.value = DEFAULT_API_URLS[network.value]
-  checkApi()
+  apiStatus.value = 'idle'
+  apiStatusText.value = ''
 }
-
-onMounted(() => {
-  checkApi()
-})
 
 interface BuiltState {
   txJson: TxJson | null
@@ -499,9 +519,25 @@ const built = computed<BuiltState>(() => {
       }
     }
     for (const oc of report.outputs) {
+      if (oc.kind === 'OPRETURN' && oc.amount > 0) {
+        warnings.push(
+          `Output #${oc.index}: OP_RETURN 金额为 ${formatSats(oc.amount)}，这些 BTC 将被永久销毁！`,
+        )
+      }
+      if (oc.kind === 'P2A' && oc.amount > 1000) {
+        warnings.push(
+          `Output #${oc.index}: P2A (Anyone-Can-Spend) 金额高达 ${formatSats(oc.amount)}，任何人/矿工均可直接花走！`,
+        )
+      }
+      if (oc.kind === 'P2A' && outputs.value[oc.index]?.isChange) {
+        blockingErrors.push(`Output #${oc.index}: 禁止将 P2A (Anyone-Can-Spend) 设为找零输出`)
+      }
       if (oc.isDust) {
         warnings.push(`Output #${oc.index} 低于 ${oc.kindName} Dust 阈值（${oc.dustLimit} sat）`)
       }
+    }
+    if (lt !== null && lt !== 0) {
+      warnings.push(`交易设置了非零 lockTime（${lt}），请确认时间锁符合预期`)
     }
     for (const ic of report.inputs) {
       if (ic.templateSlots > 0) {
@@ -686,6 +722,8 @@ function onImportJson(payload: { txJson: TxJson; append: boolean }) {
     rbfEnabled.value = txJson.in.length > 0 && txJson.in.every((i) => i.sequence < 0xfffffffe)
     inputs.value = importedIns
     outputs.value = importedOuts
+    signedHex.value = ''
+    showJsonQr.value = false
     notify(`已导入 ${importedIns.length} 条输入、${importedOuts.length} 条输出`)
   }
 }
@@ -786,12 +824,13 @@ function resetTx() {
           <input
             v-model="apiBaseUrl"
             class="input input-sm mono"
-            title="Mempool / Esplora API Base URL"
-            @change="checkApi"
+            :disabled="offlineMode"
+            title="Mempool / Esplora API Base URL（仅按需连接）"
+            @change="apiStatus = 'idle'"
           />
-          <button class="btn btn-sm" @click="checkApi">检测</button>
+          <button class="btn btn-sm" :disabled="offlineMode" @click="checkApi">检测</button>
           <button
-            v-if="normalizeBaseUrl(apiBaseUrl) !== DEFAULT_API_URLS[network]"
+            v-if="!offlineMode && normalizeBaseUrl(apiBaseUrl) !== DEFAULT_API_URLS[network]"
             class="btn btn-sm"
             @click="resetApiUrl"
           >
@@ -800,13 +839,21 @@ function resetTx() {
         </div>
 
         <div class="topbar-actions">
-          <span v-if="apiStatus === 'ok'" class="badge badge-green" :title="apiStatusText">
+          <button
+            class="btn btn-sm"
+            :class="offlineMode ? 'btn-primary' : ''"
+            :title="offlineMode ? '已禁用所有外部 API 请求，点击恢复在线查询' : '点击切换为纯离线模式'"
+            @click="toggleOfflineMode"
+          >
+            {{ offlineMode ? '离线模式 ✓' : '离线模式' }}
+          </button>
+          <span v-if="!offlineMode && apiStatus === 'ok'" class="badge badge-green" :title="apiStatusText">
             API ✓
           </span>
-          <span v-else-if="apiStatus === 'mismatch'" class="badge badge-red" :title="apiStatusText">
+          <span v-else-if="!offlineMode && apiStatus === 'mismatch'" class="badge badge-red" :title="apiStatusText">
             API 跨网
           </span>
-          <span v-else-if="apiStatus === 'error'" class="badge badge-amber" :title="apiStatusText">
+          <span v-else-if="!offlineMode && apiStatus === 'error'" class="badge badge-amber" :title="apiStatusText">
             API 离线
           </span>
           <button class="btn btn-sm" @click="showScriptAddrModal = true">脚本构造</button>
@@ -830,6 +877,7 @@ function resetTx() {
           v-model:lock-time="lockTime"
           :network="network"
           :api-base-url="apiBaseUrl"
+          :offline-mode="offlineMode"
           :loaded-pubkeys="loadedPubkeys"
           @inspect="openScriptInspector"
           @notify="notify"
@@ -945,6 +993,7 @@ function resetTx() {
           v-model="signedHex"
           :network="network"
           :api-base-url="apiBaseUrl"
+          :offline-mode="offlineMode"
           :draft-tx-json="built.txJson"
           @inspect="openScriptInspector"
           @load-partial-json="onLoadPartialJson"
@@ -957,6 +1006,7 @@ function resetTx() {
       :open="showImportModal"
       :network="network"
       :api-base-url="apiBaseUrl"
+      :offline-mode="offlineMode"
       @close="showImportModal = false"
       @import-json="onImportJson"
       @import-signed-hex-for-verify="onImportSignedHexForVerify"

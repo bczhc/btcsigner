@@ -28,11 +28,16 @@ const emit = defineEmits<{
 const changeOutputIndex = computed(() => props.outputs.findIndex((o) => o.isChange))
 
 const adjustableOutput = computed(() => {
-  // Prefer existing change output; otherwise last non-OP_RETURN output
-  const ch = props.outputs.find((o) => o.isChange)
-  if (ch) return ch
+  // Prefer existing non-P2A change output; otherwise last non-OP_RETURN, non-P2A output
+  const isP2aAt = (idx: number, o: UiOutput): boolean => {
+    if (props.report?.outputs[idx]?.kind === 'P2A') return true
+    return o.scriptPubKey.replace(/\s+/g, '').toLowerCase() === '51024e73'
+  }
+  const chIdx = props.outputs.findIndex((o) => o.isChange)
+  if (chIdx >= 0 && !isP2aAt(chIdx, props.outputs[chIdx])) return props.outputs[chIdx]
   for (let i = props.outputs.length - 1; i >= 0; i--) {
-    if (props.outputs[i].mode !== 'op_return') return props.outputs[i]
+    const o = props.outputs[i]
+    if (o.mode !== 'op_return' && !isP2aAt(i, o)) return o
   }
   return null
 })

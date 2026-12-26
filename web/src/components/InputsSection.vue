@@ -38,6 +38,7 @@ const props = defineProps<{
   inputs: UiInput[]
   network: NetworkId
   apiBaseUrl: string
+  offlineMode: boolean
   rbfEnabled: boolean
   version: string
   lockTime: string
@@ -473,8 +474,22 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           <input type="checkbox" :checked="rbfEnabled" @change="toggleGlobalRbf" />
           <span>RBF</span>
         </label>
-        <button class="btn btn-sm btn-primary" @click="showAddrModal = true">按地址查 UTXO</button>
-        <button class="btn btn-sm" @click="showBatchBox = true">批量追加 txid:vout</button>
+        <button
+          class="btn btn-sm btn-primary"
+          :disabled="offlineMode"
+          :title="offlineMode ? '离线模式已禁用链上查询' : undefined"
+          @click="showAddrModal = true"
+        >
+          按地址查 UTXO
+        </button>
+        <button
+          class="btn btn-sm"
+          :disabled="offlineMode"
+          :title="offlineMode ? '离线模式已禁用链上查询' : undefined"
+          @click="showBatchBox = true"
+        >
+          批量追加 txid:vout
+        </button>
         <button class="btn btn-sm" @click="addManualInput('sign')">+ 手动输入</button>
       </div>
     </div>
@@ -549,7 +564,12 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
             </span>
           </div>
           <div class="row">
-            <button class="btn btn-sm" :disabled="inp.fetching" @click="fetchSingleInput(inp)">
+            <button
+              class="btn btn-sm"
+              :disabled="inp.fetching || offlineMode"
+              :title="offlineMode ? '离线模式已禁用链上拉取' : undefined"
+              @click="fetchSingleInput(inp)"
+            >
               {{ inp.fetching ? '拉取中...' : '拉取链上数据' }}
             </button>
             <button class="btn btn-sm" @click="updateField(inp.id, 'showAdvanced', !inp.showAdvanced)">
@@ -584,12 +604,25 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
         <div class="grid-2">
           <div class="field">
             <label class="field-label">
-              <span>
-                PrevAmount (sat){{
-                  inp.mode === 'custom' && countTemplateSlots(inp) === 0 ? '（计费参考）' : ''
-                }}
+              <span
+                style="white-space: nowrap"
+                :title="
+                  inp.mode === 'custom' && countTemplateSlots(inp) === 0
+                    ? '透传输入的金额仅用于矿工费参考计算'
+                    : undefined
+                "
+              >
+                PrevAmount (sat)<template
+                  v-if="inp.mode === 'custom' && countTemplateSlots(inp) === 0"
+                >
+                  <span class="muted" style="font-weight: 400"> (参考)</span>
+                </template>
               </span>
-              <span v-if="(parseUInt(inp.prevAmount) ?? evalSatExpression(inp.prevAmount)) !== null" class="muted">
+              <span
+                v-if="(parseUInt(inp.prevAmount) ?? evalSatExpression(inp.prevAmount)) !== null"
+                class="muted"
+                style="white-space: nowrap"
+              >
                 <template v-if="isArithmeticExpr(inp.prevAmount)">
                   = {{ evalSatExpression(inp.prevAmount) }} sat ·
                 </template>
@@ -607,11 +640,13 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
 
           <div class="field">
             <div class="field-label">
-              <span class="label-inline">
+              <span class="label-inline" style="white-space: nowrap">
                 <span>
-                  PrevScriptPubKey (hex){{
-                    inp.mode === 'custom' && countTemplateSlots(inp) === 0 ? '（可选）' : ''
-                  }}
+                  PrevScriptPubKey (hex)<template
+                    v-if="inp.mode === 'custom' && countTemplateSlots(inp) === 0"
+                  >
+                    <span class="muted" style="font-weight: 400"> (可选)</span>
+                  </template>
                 </span>
                 <IconBtn
                   v-if="inp.prevScriptPubKey.trim()"
@@ -633,11 +668,11 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           </div>
         </div>
 
-        <!-- Decoded prevout source address (plain red line) -->
+        <!-- Decoded prevout source address (neutral info line) -->
         <template v-if="inp.prevScriptPubKey.trim()">
           <template v-for="res in [inspectPrevScript(inp.prevScriptPubKey)]" :key="inp.id">
             <div v-if="res.info?.address" class="addr-in mono">
-              来源地址：{{ res.info.address }}
+              <span class="badge" style="margin-right: 6px">来源</span>{{ res.info.address }}
             </div>
             <div
               v-if="inp.mode === 'sign' && res.info && !isAutoSignableKind(res.info.kind)"
