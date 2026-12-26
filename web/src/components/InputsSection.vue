@@ -737,6 +737,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                     <input
                       class="input input-sm mono"
                       style="flex: 1; min-width: 0"
+                      placeholder="签名者公钥 hex (33B 压缩 / 65B 非压缩)"
                       :value="parseSigPlaceholderUi(item)?.pubkey ?? ''"
                       @input="
                         updateSigSlotPart(inp.id, 'scriptSigItems', si, item, {
@@ -818,6 +819,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                   <input
                     class="input input-sm mono"
                     style="flex: 1; min-width: 0"
+                    placeholder="签名者压缩公钥 hex (33B，02/03 开头)"
                     :value="parseSigPlaceholderUi(w)?.pubkey ?? ''"
                     @input="
                       updateSigSlotPart(inp.id, 'witness', wi, w, {
