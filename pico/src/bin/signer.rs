@@ -20,6 +20,7 @@ extern crate alloc;
 
 use defmt::info;
 use embassy_executor::Spawner;
+use embassy_rp::adc::{self, Adc, Blocking, Channel};
 use embassy_rp::bind_interrupts;
 use embassy_rp::clocks::RoscRng;
 use embassy_rp::flash::Flash;
@@ -68,12 +69,23 @@ async fn main(_spawner: Spawner) {
     let initial_keys = storage::load_keys(&mut flash.0);
     let mut app = App::new(&initial_keys);
 
-    // Seed the offline Key Generator entropy pool with 32 bytes from RP2040 ROSC noise.
-    let mut rosc_seed = [0u8; 32];
-    for b in rosc_seed.iter_mut() {
-        *b = RoscRng::next_u8();
+    // Multi-source hardware entropy collector: RP2040 ROSC ring-oscillator noise
+    // interleaved with 5-channel 12-bit ADC noise (on-die thermal sensor + 3 floating
+    // analog pins GP26..28 + VSYS/3 power-rail ripple on GP29).
+    let mut adc = Adc::new_blocking(p.ADC, adc::Config::default());
+    let mut adc_chs = [
+        Channel::new_temp_sensor(p.ADC_TEMP_SENSOR),
+        Channel::new_pin(p.PIN_26, Pull::None),
+        Channel::new_pin(p.PIN_27, Pull::None),
+        Channel::new_pin(p.PIN_28, Pull::None),
+        Channel::new_pin(p.PIN_29, Pull::None),
+    ];
+
+    // Seed the offline Key Generator entropy pool at boot (32 interleaved rounds:
+    // 160 decorrelated ROSC bytes + 160 raw 12-bit ADC readings across 5 channels).
+    for _ in 0..32 {
+        sample_hw_entropy_round(&mut adc, &mut adc_chs, &mut app);
     }
-    app.feed_entropy(&rosc_seed);
 
     app.render(&mut display);
     let _ = display.flush().await;
@@ -87,10 +99,11 @@ async fn main(_spawner: Spawner) {
         let now = Instant::now().as_micros();
         let mut step = StepResult::default();
 
-        // Continuously mix RP2040 ROSC noise while the user is flipping coins in Key Generator.
+        // Continuously mix interleaved RP2040 ROSC + 5-channel ADC noise while in KeyGen,
+        // and throttle ambient OLED visualization redraws to ~8 FPS (~120 ms).
         if app.needs_entropy() {
-            let sample = [RoscRng::next_u8(), RoscRng::next_u8()];
-            app.feed_entropy(&sample);
+            sample_hw_entropy_round(&mut adc, &mut adc_chs, &mut app);
+            step.merge(app.tick_keygen_vis(now));
         }
 
         // IR polling for the unsigned tx.
@@ -140,6 +153,22 @@ async fn main(_spawner: Spawner) {
 
         Timer::after_secs(0).await;
     }
+}
+
+fn sample_hw_entropy_round(
+    adc: &mut Adc<'_, Blocking>,
+    chs: &mut [Channel<'_>; 5],
+    app: &mut App,
+) {
+    let mut adc_vals = [0u16; 5];
+    let mut rosc_vals = [0u8; 5];
+    for i in 0..5 {
+        // Each 12-bit SAR ADC conversion (~2 us) naturally spaces out consecutive ROSC reads.
+        adc_vals[i] = adc.blocking_read(&mut chs[i]).unwrap_or(0);
+        rosc_vals[i] = RoscRng::next_u8();
+    }
+    app.feed_entropy(&rosc_vals);
+    app.feed_adc_entropy(&adc_vals);
 }
 
 fn enter_bootsel() -> ! {

@@ -362,6 +362,14 @@ pub(crate) fn sample_os_entropy(out: &mut [u8]) {
     }
 }
 
+pub(crate) fn sample_sim_adc_entropy(out: &mut [u16; 5]) {
+    let mut raw = [0u8; 10];
+    sample_os_entropy(&mut raw);
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]) & 0x0FFF;
+    }
+}
+
 fn parse_mnemonic_12(s: &str) -> Result<[u16; MNEMONIC_WORDS], String> {
     let words: Vec<&str> = s.split_whitespace().collect();
     if words.len() != MNEMONIC_WORDS {
@@ -624,17 +632,30 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     app.poll_buttons(false, false, false, 1_950_000, &mut store);
     save_screen(&app, &mut display, settings, dir, "21_tools.png");
 
-    // Enter Key Generator (item 1)
+    // Enter Key Generator (item 1) with simulated ROSC + 5-channel ADC hardware noise active
+    app.feed_entropy(b"pico-sim-demo-rosc-seed-bytes-01");
+    app.feed_adc_entropy(&[1820, 412, 955, 2104, 3011]);
+    app.feed_adc_entropy(&[1821, 415, 952, 2107, 3008]);
     app.handle_next(&mut store);
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "22_keygen_start.png");
 
-    // Mix 32 deterministic flips -> Ready!
-    app.feed_entropy(b"pico-sim-demo-rosc-seed");
-    for i in 0..32u64 {
-        app.push_keygen_bit((i & 1) == 1 || (i % 3 == 0), 2_000_000 + i * 17_321);
+    // Simulate 16 varied Morse taps (= 32 edges) + 1 active press (33/128, MORSE pill lit, [GEN] ready!)
+    let mut kt: u64 = 2_000_000;
+    for i in 0..16u64 {
+        app.tick_morse(true, kt);
+        kt += 38_000 + (i * 19_421) % 140_000;
+        app.tick_morse(true, kt);
+        kt += 12_000;
+        app.tick_morse(false, kt);
+        kt += 42_000 + (i * 27_913) % 165_000;
+        app.tick_morse(false, kt);
     }
+    // Hold Morse key down on tap #17 so the live MORSE pill lights up in the screenshot
+    app.tick_morse(true, kt + 53_719);
     save_screen(&app, &mut display, settings, dir, "23_keygen_ready.png");
+    app.tick_morse(true, kt + 95_000);
+    app.tick_morse(false, kt + 120_000);
 
     // Generate -> Word 1/12
     app.handle_ok(&mut store);
@@ -841,6 +862,11 @@ fn main() {
     let mut init_ent = [0u8; 32];
     sample_os_entropy(&mut init_ent);
     app.feed_entropy(&init_ent);
+    let mut init_adc = [0u16; 5];
+    for _ in 0..4 {
+        sample_sim_adc_entropy(&mut init_adc);
+        app.feed_adc_entropy(&init_adc);
+    }
 
     let mut playlist: Vec<LoadedTx> = Vec::new();
 
@@ -1085,9 +1111,13 @@ fn main() {
 
         let now_us = (start.elapsed().as_micros() as u64).saturating_add(time_offset_us);
         if app.needs_entropy() {
-            let mut sample = [0u8; 4];
+            let mut sample = [0u8; 5];
             sample_os_entropy(&mut sample);
             app.feed_entropy(&sample);
+            let mut adc_sample = [0u16; 5];
+            sample_sim_adc_entropy(&mut adc_sample);
+            app.feed_adc_entropy(&adc_sample);
+            step.merge(app.tick_keygen_vis(now_us));
         }
         step.merge(app.tick_morse(btn_morse, now_us));
         step.merge(app.poll_buttons(btn_back, btn_ok, btn_next, now_us, &mut store));
@@ -1131,6 +1161,11 @@ fn main() {
             let mut reseed = [0u8; 32];
             sample_os_entropy(&mut reseed);
             app.feed_entropy(&reseed);
+            let mut adc_reseed = [0u16; 5];
+            for _ in 0..4 {
+                sample_sim_adc_entropy(&mut adc_reseed);
+                app.feed_adc_entropy(&adc_reseed);
+            }
             btn_back = false;
             btn_ok = false;
             btn_next = false;

@@ -272,3 +272,128 @@ where
         }
     }
 }
+
+/// Draw a horizontal progress bar with a 1px vertical milestone tick mark at `tick / max`.
+pub fn draw_progress_bar_with_tick<D>(
+    display: &mut D,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    cur: u32,
+    max: u32,
+    tick: u32,
+) where
+    D: DrawTarget<Color = BinaryColor>,
+{
+    draw_progress_bar(display, x, y, w, h, cur, max);
+    if max > 0 && tick > 0 && tick < max && w > 4 && h > 2 {
+        let inner_w = w - 4;
+        let tx = x + 2 + ((inner_w * tick) / max) as i32;
+        let _ = Line::new(Point::new(tx, y), Point::new(tx, y + (h as i32) - 1))
+            .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
+            .draw(display);
+    }
+}
+
+/// Draw a compact status pill (`FONT_5X8`): solid inverted when `active`, 1px outline otherwise.
+pub fn draw_status_pill<D>(
+    display: &mut D,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    label: &str,
+    active: bool,
+) where
+    D: DrawTarget<Color = BinaryColor>,
+{
+    let fg = if active {
+        let _ = Rectangle::new(Point::new(x, y), Size::new(w, h))
+            .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+            .draw(display);
+        BinaryColor::Off
+    } else {
+        let _ = Rectangle::new(Point::new(x, y), Size::new(w, h))
+            .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
+            .draw(display);
+        BinaryColor::On
+    };
+    let style = MonoTextStyle::new(&FONT_5X8, fg);
+    let ts = TextStyleBuilder::new()
+        .baseline(Baseline::Top)
+        .alignment(Alignment::Center)
+        .build();
+    let _ = Text::with_text_style(label, Point::new(x + (w as i32) / 2, y + 1), style, ts)
+        .draw(display);
+}
+
+/// Draw a live 34x34px framed 16x16 bitmap of all 256 bits in a SHA-256 entropy pool
+/// (each `1` bit renders as a crisp 2x2 white pixel block).
+pub fn draw_entropy_matrix<D>(display: &mut D, x: i32, y: i32, pool: &[u8; 32])
+where
+    D: DrawTarget<Color = BinaryColor>,
+{
+    let _ = Rectangle::new(Point::new(x, y), Size::new(34, 34))
+        .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
+        .draw(display);
+    let fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    for row in 0..16i32 {
+        let b0 = pool[(row as usize) * 2];
+        let b1 = pool[(row as usize) * 2 + 1];
+        let bits = ((b0 as u16) << 8) | (b1 as u16);
+        for col in 0..16i32 {
+            if ((bits >> (15 - col)) & 1) != 0 {
+                let _ = Rectangle::new(Point::new(x + 1 + col * 2, y + 1 + row * 2), Size::new(2, 2))
+                    .into_styled(fill)
+                    .draw(display);
+            }
+        }
+    }
+}
+
+/// Draw a live oscilloscope/sparkline box of recent Morse edge timing jitter bars.
+/// Shows `empty_hint` centered inside the box until the first sample arrives.
+pub fn draw_entropy_wave<D>(
+    display: &mut D,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    bars: &[u8],
+    empty_hint: &str,
+) where
+    D: DrawTarget<Color = BinaryColor>,
+{
+    let _ = Rectangle::new(Point::new(x, y), Size::new(w, h))
+        .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
+        .draw(display);
+    if bars.is_empty() {
+        let style = MonoTextStyle::new(&FONT_5X8, BinaryColor::On);
+        let ts = TextStyleBuilder::new()
+            .baseline(Baseline::Top)
+            .alignment(Alignment::Center)
+            .build();
+        let _ = Text::with_text_style(
+            empty_hint,
+            Point::new(x + (w as i32) / 2, y + ((h as i32 - 8).max(2) / 2)),
+            style,
+            ts,
+        )
+        .draw(display);
+        return;
+    }
+    let inner_h = (h as i32 - 4).max(1);
+    let floor_y = y + (h as i32) - 2; // exclusive bottom (last pixel is floor_y - 1)
+    let fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let max_bars = ((w as i32 - 4) / 3).max(1) as usize;
+    let start = bars.len().saturating_sub(max_bars);
+    for (i, &lvl) in bars[start..].iter().enumerate() {
+        let bh = (lvl as i32).clamp(1, inner_h);
+        let bx = x + 2 + (i as i32) * 3;
+        let by = floor_y - bh;
+        let _ = Rectangle::new(Point::new(bx, by), Size::new(2, bh as u32))
+            .into_styled(fill)
+            .draw(display);
+    }
+}

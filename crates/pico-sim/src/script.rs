@@ -19,7 +19,7 @@ use embedded_graphics::prelude::DrawTarget;
 use embedded_graphics_simulator::{OutputSettings, SimulatorDisplay};
 use sha2::{Digest, Sha256};
 
-use crate::{load_tx_file, sample_os_entropy, LoadedTx};
+use crate::{load_tx_file, sample_os_entropy, sample_sim_adc_entropy, LoadedTx};
 
 const IR_CHUNK: usize = 31;
 
@@ -85,6 +85,11 @@ impl<'a> Runner<'a> {
             let mut reseed = [0u8; 32];
             sample_os_entropy(&mut reseed);
             self.app.feed_entropy(&reseed);
+            let mut adc_reseed = [0u16; 5];
+            for _ in 0..4 {
+                sample_sim_adc_entropy(&mut adc_reseed);
+                self.app.feed_adc_entropy(&adc_reseed);
+            }
             self.now_us += 200_000;
             let _ = self.app.tick_idle(self.now_us);
             self.app.render(&mut self.display);
@@ -94,9 +99,31 @@ impl<'a> Runner<'a> {
 
     fn feed_hw_entropy_if_needed(&mut self) {
         if self.app.needs_entropy() {
-            let mut sample = [0u8; 4];
+            let mut sample = [0u8; 5];
             sample_os_entropy(&mut sample);
             self.app.feed_entropy(&sample);
+            let mut adc_sample = [0u16; 5];
+            sample_sim_adc_entropy(&mut adc_sample);
+            self.app.feed_adc_entropy(&adc_sample);
+        }
+    }
+
+    fn tap_morse_free(&mut self, count: usize) {
+        for i in 0..count {
+            self.feed_hw_entropy_if_needed();
+            let s0 = self.app.tick_morse(true, self.now_us);
+            self.apply_step(s0);
+            let hold_us = 35_000 + ((i as u64) * 19_421) % 130_000;
+            self.now_us += hold_us;
+            let s1 = self.app.tick_morse(true, self.now_us);
+            self.apply_step(s1);
+            self.now_us += 12_000;
+            let s2 = self.app.tick_morse(false, self.now_us);
+            self.apply_step(s2);
+            let gap_us = 40_000 + ((i as u64) * 27_913) % 150_000;
+            self.now_us += gap_us;
+            let s3 = self.app.tick_morse(false, self.now_us);
+            self.apply_step(s3);
         }
     }
 
@@ -364,6 +391,14 @@ impl<'a> Runner<'a> {
             "morse-raw" => {
                 let pat = rest.first().ok_or("morse-raw requires dot/dash pattern")?;
                 self.tap_morse_pattern(pat)?;
+            }
+            "morse-tap" => {
+                let count: usize = rest
+                    .first()
+                    .map(|s| s.parse::<usize>().map_err(|_| format!("bad count: {s}")))
+                    .transpose()?
+                    .unwrap_or(1);
+                self.tap_morse_free(count);
             }
             "ir-send" => self.cmd_ir_send(&rest)?,
             "ir-resend" => self.cmd_ir_resend(&rest)?,
