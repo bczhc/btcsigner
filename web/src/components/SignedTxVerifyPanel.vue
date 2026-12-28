@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { DecodedTx, NetworkId, TxJson } from '../types'
-import { applySigPatchToTxJson, decodeRawTxHex } from '../wasmClient'
+import { applySigPatchToTxJson, auditSignedTx, decodeRawTxHex } from '../wasmClient'
 import { broadcastTxHex, explorerTxUrl } from '../mempoolApi'
 import {
   copyToClipboard,
@@ -19,6 +19,8 @@ const props = defineProps<{
   apiBaseUrl: string
   offlineMode: boolean
   draftTxJson: TxJson | null
+  signingDraft: TxJson | null
+  hasDraft: boolean
 }>()
 
 const emit = defineEmits<{
@@ -40,7 +42,7 @@ const isSigPatchInput = computed(() => /^BTCP1:/i.test(props.modelValue.trim()))
 const draftKey = computed(() => {
   const d = props.draftTxJson
   if (!d) return ''
-  const ins = d.in.map((i) => `${i.outpointTxId.toLowerCase()}:${i.outpointIndex}`).join(',')
+  const ins = d.in.map((i) => `${i.outpointTxId.toLowerCase()}:${i.outpointIndex}:${i.sequence}:${i.prevAmount}:${i.prevScriptPubKey}`).join(',')
   const outs = d.out.map((o) => `${o.amount}:${o.scriptPubKey.toLowerCase()}`).join(',')
   return `${d.version}|${d.lockTime}|${ins}|${outs}`
 })
@@ -84,13 +86,17 @@ function onApplySigPatch() {
   }
   try {
     const res = applySigPatchToTxJson(props.draftTxJson, props.modelValue.trim(), props.network)
+    if (res.appliedEntries === 0) {
+      emit('notify', '补丁内容已存在，草稿未修改')
+      return
+    }
     const key = draftKey.value
     emit('loadPartialJson', res.txJson)
     if (res.complete && res.signedHex) {
       lastPatchMergeNote.value = ''
       lastPatchDraftKey.value = ''
       emit('update:modelValue', res.signedHex)
-      emit('notify', `已合并 ${res.appliedEntries} 条签名，全部签满，已生成可广播交易！`)
+      emit('notify', `新增 ${res.appliedEntries} 条签名已验签，待签项已填满。请核对交易。`)
     } else {
       const rem = Math.max(res.remainingSlots, res.remainingInputs)
       lastPatchDraftKey.value = key
@@ -114,82 +120,29 @@ const decodeResult = computed<{ decoded: DecodedTx | null; error: string }>(() =
   }
 })
 
-const feeAudit = computed<{
-  matchedDraft: boolean
-  inputsDiffer: boolean
-  outputsDiffer: boolean
-  actualFee: number | null
-  actualFeeRate: number | null
-}>(() => {
+const draftIssues = computed(() => {
+  if (!decodeResult.value.decoded) return []
+  if (!props.draftTxJson) {
+    return props.hasDraft || props.signingDraft ? ['当前草稿有错误，无法核对。请修正或清空草稿。'] : []
+  }
+  try {
+    const hex = props.modelValue.trim()
+    const issues = auditSignedTx(props.draftTxJson, hex)
+    if (issues.length || !props.signingDraft) return issues
+    return auditSignedTx(props.signingDraft, hex).map(issue => `合并前草稿 · ${issue}`)
+  } catch (e: unknown) {
+    return [String(e)]
+  }
+})
+
+const feeAudit = computed(() => {
   const dec = decodeResult.value.decoded
   const draft = props.draftTxJson
-  if (!dec || !draft) {
-    return {
-      matchedDraft: false,
-      inputsDiffer: false,
-      outputsDiffer: false,
-      actualFee: null,
-      actualFeeRate: null,
-    }
+  if (!draft || !dec || draftIssues.value.length || draft.in.some(i => i.prevAmount === undefined)) {
+    return { actualFee: null, actualFeeRate: null }
   }
-
-  let outputsDiffer = dec.outputs.length !== draft.out.length
-  if (!outputsDiffer) {
-    for (let i = 0; i < dec.outputs.length; i++) {
-      if (
-        dec.outputs[i].amount !== draft.out[i].amount ||
-        dec.outputs[i].scriptPubKey.toLowerCase() !== draft.out[i].scriptPubKey.toLowerCase()
-      ) {
-        outputsDiffer = true
-        break
-      }
-    }
-  }
-
-  let inputsDiffer = dec.inputs.length !== draft.in.length
-  let totalIn = 0
-  let allHaveAmount = true
-  if (!inputsDiffer) {
-    for (let i = 0; i < dec.inputs.length; i++) {
-      const di = dec.inputs[i]
-      const ji = draft.in[i]
-      if (
-        di.txid.toLowerCase() !== ji.outpointTxId.trim().toLowerCase() ||
-        di.vout !== ji.outpointIndex
-      ) {
-        inputsDiffer = true
-        break
-      }
-      if (ji.prevAmount === undefined) {
-        allHaveAmount = false
-      } else {
-        totalIn += ji.prevAmount
-      }
-    }
-  }
-
-  if (inputsDiffer) {
-    return {
-      matchedDraft: false,
-      inputsDiffer: true,
-      outputsDiffer,
-      actualFee: null,
-      actualFeeRate: null,
-    }
-  }
-  if (!allHaveAmount) {
-    return {
-      matchedDraft: true,
-      inputsDiffer: false,
-      outputsDiffer,
-      actualFee: null,
-      actualFeeRate: null,
-    }
-  }
-
-  const actualFee = totalIn - dec.totalOut
-  const actualFeeRate = dec.vsize > 0 ? actualFee / dec.vsize : 0
-  return { matchedDraft: true, inputsDiffer: false, outputsDiffer, actualFee, actualFeeRate }
+  const actualFee = draft.in.reduce((sum, i) => sum + i.prevAmount!, 0) - dec.totalOut
+  return { actualFee, actualFeeRate: dec.vsize ? actualFee / dec.vsize : 0 }
 })
 
 const unsignedInputsCount = computed(() => {
@@ -214,7 +167,7 @@ function onDownloadHex() {
 
 async function onBroadcast() {
   const clean = props.modelValue.replace(/\s+/g, '')
-  if (!clean || !decodeResult.value.decoded) return
+  if (!clean || !decodeResult.value.decoded || props.offlineMode || draftIssues.value.length) return
   if (props.network === 'mainnet') {
     const ok = window.confirm(
       `确认向 mainnet 广播该交易？\n\nTXID: ${decodeResult.value.decoded.txid}\n总输出: ${formatBtc(decodeResult.value.decoded.totalOut)}`,
@@ -298,14 +251,14 @@ async function onBroadcast() {
         <div v-if="unsignedInputsCount > 0" class="alert alert-warning">
           有 {{ unsignedInputsCount }} 条输入不含 scriptSig / witness 数据。
         </div>
-        <div v-if="feeAudit.inputsDiffer" class="alert alert-danger">
-          <strong>交易不匹配警告：</strong>解码出的输入与当前草稿不一致{{
-            feeAudit.outputsDiffer ? '（输出也不一致）' : ''
-          }}！请确认是否为其他交易，切勿盲目广播。
+        <div v-if="draftIssues.length" class="alert alert-danger">
+          <strong>草稿核对失败，已禁用广播</strong>
+          <div v-for="issue in draftIssues" :key="issue" class="mono">{{ issue }}</div>
         </div>
-        <div v-else-if="feeAudit.outputsDiffer" class="alert alert-warning">
-          解码出的输出与当前草稿不完全一致，请逐条核对。
+        <div v-else-if="draftTxJson" class="alert alert-info">
+          与草稿一致。已核对待签项的签名，透传数据仅比对字节。未执行脚本或检查链上状态。
         </div>
+        <div v-else class="alert alert-warning">没有可用草稿，仅解码交易，未核对签名。</div>
 
         <div class="kv-box">
           <div class="kv-row">
@@ -396,7 +349,7 @@ async function onBroadcast() {
         <button
           class="btn btn-success"
           style="width: 100%"
-          :disabled="broadcasting || offlineMode"
+          :disabled="broadcasting || offlineMode || draftIssues.length > 0"
           :title="offlineMode ? '离线模式已禁用广播' : undefined"
           @click="onBroadcast"
         >

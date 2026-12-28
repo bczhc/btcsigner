@@ -33,8 +33,8 @@ pub struct SigPlaceholder {
 /// Returns `true` if `item` is a `@sig:...` placeholder.
 pub fn is_sig_placeholder(item: &str) -> bool {
     let t = item.trim();
-    t.len() >= SIG_PLACEHOLDER_PREFIX.len()
-        && t[..SIG_PLACEHOLDER_PREFIX.len()].eq_ignore_ascii_case(SIG_PLACEHOLDER_PREFIX)
+    t.get(..SIG_PLACEHOLDER_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SIG_PLACEHOLDER_PREFIX))
 }
 
 /// Canonical symbolic name for an ECDSA sighash type (used inside `@sig:` placeholders).
@@ -150,7 +150,7 @@ pub fn parse_sig_placeholder(raw: &str) -> Result<SigPlaceholder> {
         if p.is_empty() {
             return Err(Error::msg("@sig placeholder has empty trailing segment"));
         }
-        if p.len() >= 3 && p[..3].eq_ignore_ascii_case("cs=") {
+        if p.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("cs=")) {
             if codesep.is_some() {
                 return Err(Error::msg("@sig placeholder specifies cs= more than once"));
             }

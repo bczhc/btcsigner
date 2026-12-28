@@ -118,8 +118,7 @@ impl LoadedKey {
     }
 
     /// Derive the key-path-only (merkle root = `None`, BIP341/BIP86) tweaked Taproot `Keypair`
-    /// using `Secp256k1::signing_only()` so we never link libsecp256k1's ~1 MB verification table
-    /// into Pico flash or Web WASM.
+    /// with a signing-only context. The Web audit path separately needs verification.
     pub fn p2tr_tweaked_keypair(&self) -> Keypair {
         p2tr_tweaked_keypair_from_secret(&self.secret())
     }

@@ -1190,6 +1190,17 @@ fn compute_template_slot_sig(
     slot: &TemplateSlot,
     key: &LoadedKey,
 ) -> Result<Vec<u8>> {
+    let digest = template_digest(tx, index, amount, plan, slot)?;
+    Ok(sign_ecdsa_sighash(&digest, &key.secret(), slot.sighash))
+}
+
+pub(crate) fn template_digest(
+    tx: &Transaction,
+    index: usize,
+    amount: Option<u64>,
+    plan: &TemplatePlan,
+    slot: &TemplateSlot,
+) -> Result<[u8; 32]> {
     let mut cache = SighashCache::new(tx);
     let sighash_bytes = match &plan.kind {
         TemplateKind::P2wsh { witness_script }
@@ -1229,7 +1240,7 @@ fn compute_template_slot_sig(
         }
     };
 
-    Ok(sign_ecdsa_sighash(&sighash_bytes, &key.secret(), slot.sighash))
+    Ok(sighash_bytes)
 }
 
 fn compute_template_unlock(
@@ -1386,7 +1397,7 @@ fn compute_standard_unlock(
     })
 }
 
-fn compute_ecdsa_sighash(
+pub(crate) fn compute_ecdsa_sighash(
     tx: &Transaction,
     index: usize,
     prev_script: &Script,
@@ -1415,7 +1426,7 @@ fn compute_ecdsa_sighash(
     }
 }
 
-fn compute_taproot_key_sighash(
+pub(crate) fn compute_taproot_key_sighash(
     tx_json: &TxJson,
     tx: &Transaction,
     index: usize,

@@ -643,6 +643,8 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     // Simulate 16 varied Morse taps (= 32 edges) + 1 active press (33/128, MORSE pill lit, [GEN] ready!)
     let mut kt: u64 = 2_000_000;
     for i in 0..16u64 {
+        app.feed_entropy(b"simulated-rosc");
+        app.feed_adc_entropy(&[i as u16; 5]);
         app.tick_morse(true, kt);
         kt += 38_000 + (i * 19_421) % 140_000;
         app.tick_morse(true, kt);

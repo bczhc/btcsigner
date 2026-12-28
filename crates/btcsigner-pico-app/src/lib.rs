@@ -12,6 +12,7 @@ pub mod bip39;
 pub mod debouncer;
 pub mod frame_rx;
 pub mod infrared;
+pub mod journal;
 pub mod keyer;
 pub mod morse;
 pub mod qr;

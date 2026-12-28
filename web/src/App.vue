@@ -102,6 +102,8 @@ const outputs = ref<UiOutput[]>([])
 // Signing, verify/broadcast & modals
 const signTab = ref<'cold' | 'hot'>('cold')
 const signedHex = ref('')
+// Keep the pre-merge signing policy even after @sig slots turn into literal bytes.
+const signingDraft = ref<TxJson | null>(null)
 const showPrettyJson = ref(false)
 const showJsonQr = ref(false)
 const showImportModal = ref(false)
@@ -519,6 +521,9 @@ const built = computed<BuiltState>(() => {
       }
     }
     for (const oc of report.outputs) {
+      if (oc.kind === 'OPRETURN' && outputs.value[oc.index]?.isChange) {
+        blockingErrors.push(`Output #${oc.index}: 禁止将 OP_RETURN 设为找零输出`)
+      }
       if (oc.kind === 'OPRETURN' && oc.amount > 0) {
         warnings.push(
           `Output #${oc.index}: OP_RETURN 金额为 ${formatSats(oc.amount)}，这些 BTC 将被永久销毁！`,
@@ -667,7 +672,7 @@ function convertImportedOutputs(txJson: TxJson): UiOutput[] {
   return txJson.out.map((o) => {
     try {
       const info = inspectScriptHex(o.scriptPubKey, network.value)
-      if (info.kind === 'OPRETURN') {
+      if (info.kind === 'OPRETURN' && info.opReturnHex !== null) {
         return {
           id: newId(),
           mode: 'op_return',
@@ -709,6 +714,7 @@ function convertImportedOutputs(txJson: TxJson): UiOutput[] {
 
 function onImportJson(payload: { txJson: TxJson; append: boolean }) {
   const { txJson, append } = payload
+  signingDraft.value = null
   const importedIns = convertImportedInputs(txJson)
   const importedOuts = convertImportedOutputs(txJson)
 
@@ -740,7 +746,9 @@ function onUpdateInputSighash(payload: { index: number; sighash: number | null }
 }
 
 function onLoadPartialJson(txJson: TxJson) {
+  const original = signingDraft.value ?? built.value.txJson
   onImportJson({ txJson, append: false })
+  signingDraft.value = original
   notify('已将半签名 JSON 载入编辑器')
 }
 
@@ -789,6 +797,7 @@ function resetTx() {
   rbfEnabled.value = true
   inputs.value = []
   outputs.value = []
+  signingDraft.value = null
   signedHex.value = ''
   showJsonQr.value = false
   notify('已重置交易')
@@ -995,6 +1004,8 @@ function resetTx() {
           :api-base-url="apiBaseUrl"
           :offline-mode="offlineMode"
           :draft-tx-json="built.txJson"
+          :signing-draft="signingDraft"
+          :has-draft="inputs.length > 0 || outputs.length > 0"
           @inspect="openScriptInspector"
           @load-partial-json="onLoadPartialJson"
           @notify="notify"

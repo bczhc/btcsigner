@@ -29,15 +29,17 @@ const changeOutputIndex = computed(() => props.outputs.findIndex((o) => o.isChan
 
 const adjustableOutput = computed(() => {
   // Prefer existing non-P2A change output; otherwise last non-OP_RETURN, non-P2A output
-  const isP2aAt = (idx: number, o: UiOutput): boolean => {
-    if (props.report?.outputs[idx]?.kind === 'P2A') return true
-    return o.scriptPubKey.replace(/\s+/g, '').toLowerCase() === '51024e73'
+  const excludeFromChange = (idx: number, o: UiOutput): boolean => {
+    const kind = props.report?.outputs[idx]?.kind
+    if (o.mode === 'op_return' || kind === 'P2A' || kind === 'OPRETURN') return true
+    const script = o.scriptPubKey.replace(/\s+/g, '').toLowerCase()
+    return script === '51024e73' || script.startsWith('6a')
   }
   const chIdx = props.outputs.findIndex((o) => o.isChange)
-  if (chIdx >= 0 && !isP2aAt(chIdx, props.outputs[chIdx])) return props.outputs[chIdx]
+  if (chIdx >= 0 && !excludeFromChange(chIdx, props.outputs[chIdx])) return props.outputs[chIdx]
   for (let i = props.outputs.length - 1; i >= 0; i--) {
     const o = props.outputs[i]
-    if (o.mode !== 'op_return' && !isP2aAt(i, o)) return o
+    if (!excludeFromChange(i, o)) return o
   }
   return null
 })

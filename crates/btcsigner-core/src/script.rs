@@ -62,12 +62,13 @@ pub fn is_p2a(script: &Script) -> bool {
     script.as_bytes() == P2A_SCRIPT_BYTES
 }
 
-/// Canonical Bech32m address for P2A on `network`.
+/// Static display strings for callers that need a borrowed address.
+/// Parsing and script inspection use rust-bitcoin for all networks.
 pub fn p2a_address(network: Network) -> &'static str {
     match network {
         Network::Bitcoin => "bc1pfeessrawgf",
-        Network::Regtest => "bcrt1pfeessrawgf",
-        Network::Testnet | Network::Testnet4 | Network::Signet => "tb1pfeessrawgf",
+        Network::Regtest => "bcrt1pfeesnyr2tx",
+        Network::Testnet | Network::Testnet4 | Network::Signet => "tb1pfees9rn5nz",
     }
 }
 
@@ -161,7 +162,7 @@ pub fn extract_single_push(script: &Script) -> Option<Vec<u8>> {
                 return None;
             }
             let n = u32::from_le_bytes([b[1], b[2], b[3], b[4]]) as usize;
-            if b.len() == 5 + n {
+            if b.len() - 5 == n {
                 Some(b[5..].to_vec())
             } else {
                 None
@@ -183,51 +184,15 @@ pub fn build_op_return(data: &[u8]) -> ScriptBuf {
     ScriptBuf::from_bytes(bytes)
 }
 
-/// Extract the pushed data from an `OP_RETURN` script, if any.
+/// Return a payload only when the entire script round-trips through the
+/// single-push editor. Multi-push, malformed and noncanonical scripts stay raw.
 pub fn extract_op_return(script: &Script) -> Option<Vec<u8>> {
-    if !script.is_op_return() {
-        return None;
+    let tail = script.as_bytes().strip_prefix(&[0x6a])?;
+    if tail.is_empty() {
+        return Some(Vec::new());
     }
-    let b = script.as_bytes();
-    if b.len() <= 1 {
-        return None;
-    }
-    let op = b[1];
-    if (1..=75).contains(&op) {
-        let n = op as usize;
-        if b.len() < 2 + n {
-            return None;
-        }
-        return Some(b[2..2 + n].to_vec());
-    }
-    if op == 0x4c {
-        let n = *b.get(2)? as usize;
-        if b.len() < 3 + n {
-            return None;
-        }
-        return Some(b[3..3 + n].to_vec());
-    }
-    if op == 0x4d {
-        if b.len() < 4 {
-            return None;
-        }
-        let n = u16::from_le_bytes([b[2], b[3]]) as usize;
-        if b.len() < 4 + n {
-            return None;
-        }
-        return Some(b[4..4 + n].to_vec());
-    }
-    if op == 0x4e {
-        if b.len() < 6 {
-            return None;
-        }
-        let n = u32::from_le_bytes([b[2], b[3], b[4], b[5]]) as usize;
-        if b.len() < 6 + n {
-            return None;
-        }
-        return Some(b[6..6 + n].to_vec());
-    }
-    None
+    let data = extract_single_push(Script::from_bytes(tail))?;
+    (build_op_return(&data).as_script() == script).then_some(data)
 }
 
 /// Classify a `scriptPubKey`.
@@ -254,22 +219,11 @@ pub fn classify_script(script: &Script) -> ScriptKind {
 }
 
 /// Parse an address and strictly verify it belongs to `network`.
-/// Supports standard Bitcoin addresses plus BIP 431 Pay-to-Anchor (`bc1pfeessrawgf` / `tb1pfeessrawgf`).
+/// Supports standard Bitcoin addresses plus BIP 431 Pay-to-Anchor (`bc1pfeessrawgf` / `tb1pfees9rn5nz`).
 pub fn address_to_script(addr: &str, network: Network) -> Result<(ScriptBuf, ScriptKind)> {
     let trimmed = addr.trim();
     if trimmed.is_empty() {
         return Err(Error::msg("empty address"));
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "bc1pfeessrawgf" || lower == "tb1pfeessrawgf" || lower == "bcrt1pfeessrawgf" {
-        if lower != p2a_address(network) {
-            return Err(Error::owned(format!(
-                "address network mismatch: expected {}",
-                crate::network_name(network)
-            )));
-        }
-        return Ok((ScriptBuf::from_bytes(P2A_SCRIPT_BYTES.to_vec()), ScriptKind::P2a));
     }
 
     let unchecked = Address::<NetworkUnchecked>::from_str(trimmed)
@@ -306,13 +260,7 @@ pub fn script_to_p2wsh(witness_script: &Script, network: Network) -> Result<(Scr
 /// Inspect a `scriptPubKey` for UI / summary display.
 pub fn inspect_script(script: &Script, network: Network) -> ScriptInfo {
     let kind = classify_script(script);
-    let address = if kind == ScriptKind::P2a {
-        Some(p2a_address(network).to_string())
-    } else {
-        Address::from_script(script, network)
-            .ok()
-            .map(|a| a.to_string())
-    };
+    let address = Address::from_script(script, network).ok().map(|a| a.to_string());
     let op_data = extract_op_return(script);
     let op_return_hex = op_data.as_ref().map(|d| encode_hex(d));
     let op_return_utf8 = op_data

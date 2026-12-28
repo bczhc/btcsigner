@@ -1,0 +1,114 @@
+//! Drive the simulator executable through physical button/IR/Morse events.
+use serde_json::Value;
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
+
+fn simulate(mode: &str, script: &str) -> (Vec<Value>, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pico-sim"))
+        .args([mode, "--script", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let log = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{log}");
+    let states = log
+        .lines()
+        .filter(|s| s.starts_with('{'))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    (states, log)
+}
+
+#[test]
+fn enter_mnemonic_by_morse_unlock_and_auto_lock() {
+    let script = format!(
+        "press next\npress ok\n{}morse ab4\npress next\nstate\npress ok\npress ok\nstate\nmorse abc\npress ok\nstate\nwait 310000\nstate\n",
+        "morse a1\npress next\n".repeat(11)
+    );
+    let (states, _) = simulate("--ephemeral", &script);
+    assert_eq!(states[0]["keys"], 1);
+    assert_eq!(states[0]["unlocked"], 0);
+    assert_eq!(states[1]["ui"], "UnlockKey");
+    assert_eq!(states[2]["unlocked"], 1);
+    assert_eq!(states[3]["ui"], "Idle");
+    assert_eq!(states[3]["screenOff"], true);
+    assert_eq!(states[3]["unlocked"], 0);
+}
+
+#[test]
+fn keygen_requires_enough_morse_edges() {
+    let (s, _) = simulate(
+        "--ephemeral",
+        "hold back 900\npress next\npress ok\nmorse-tap 15\npress ok\nstate\nmorse-tap 1\npress ok\nstate\n",
+    );
+    assert_eq!(s[0]["ui"], "KeyGenEntropy");
+    assert_eq!(s[1]["ui"], "KeyGenShow");
+}
+
+#[test]
+fn ir_retry_review_sign_and_show_qr() {
+    let script = format!(
+        "ir-send demos/01_basic.json drop=2 corrupt=3\npress ok\nstate\nir-resend demos/01_basic.json 2,3\npress ok\nstate\n{}state\npress ok\nstate\npress next\nstate\n",
+        "press next\n".repeat(6)
+    );
+    let (states, log) = simulate("--demo", &script);
+    let names: Vec<_> = states.iter().map(|s| s["ui"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Receiving", "Review", "Confirm", "Signed", "Qr"]);
+    let hex = log
+        .lines()
+        .find_map(|s| s.strip_prefix("[script] signed_hex="))
+        .unwrap();
+    let tx = bitcoin::consensus::deserialize(&btcsigner_core::parse_hex(hex).unwrap()).unwrap();
+    let draft = serde_json::from_str(include_str!("../demos/01_basic.json")).unwrap();
+    assert!(
+        btcsigner_core::verify::audit_transaction(&draft, &tx)
+            .unwrap()
+            .is_empty()
+    );
+    let patch =
+        btcsigner_core::patch::SigPatch::decode_text(states[3]["patch"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        btcsigner_core::patch::apply_sig_patch(&draft, &patch)
+            .unwrap()
+            .signed_hex
+            .as_deref(),
+        Some(hex)
+    );
+}
+
+#[test]
+fn oled_gallery_renders_distinct_screens() {
+    use std::{collections::HashSet, fs};
+    let dir = std::env::temp_dir().join(format!("btcsigner-oled-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pico-sim"))
+        .args(["--ephemeral", "--dump-screens"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut images = HashSet::new();
+    for item in fs::read_dir(&dir).unwrap() {
+        let path = item.unwrap().path();
+        let png = fs::read(&path).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(images.insert(png), "duplicate screen: {path:?}");
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+    assert!(images.len() >= 36);
+}

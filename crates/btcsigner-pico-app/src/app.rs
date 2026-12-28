@@ -307,10 +307,10 @@ pub struct App {
     entropy_pool: [u8; 32],
     hw_rosc_ok: bool,
     hw_rosc_prev: Option<u8>,
-    hw_rosc_transitions: u16,
+    hw_rosc_transitions: u64,
     hw_adc_ok: bool,
     hw_adc_prev: [Option<u16>; ADC_HEALTH_CHANNELS],
-    hw_adc_transitions: u16,
+    hw_adc_transitions: u32,
     keygen_events: u8,
     keygen_morse_raw: bool,
     keygen_morse_down: bool,
@@ -495,45 +495,43 @@ impl App {
         self.entropy_pool.copy_from_slice(digest.as_slice());
 
         for &b in bytes {
-            if let Some(prev) = self.hw_rosc_prev {
-                if b != prev {
-                    self.hw_rosc_transitions = self.hw_rosc_transitions.saturating_add(1);
-                }
-            }
+            // One transition bit per sample, retained for the last 64 bytes.
+            self.hw_rosc_transitions = (self.hw_rosc_transitions << 1)
+                | u64::from(self.hw_rosc_prev.is_some_and(|prev| prev != b));
             self.hw_rosc_prev = Some(b);
         }
-        if self.hw_rosc_transitions >= 8 {
-            self.hw_rosc_ok = true;
-        }
+        self.hw_rosc_ok = self.hw_rosc_transitions.count_ones() >= 8;
     }
 
     /// Mix raw 12-bit ADC readings (e.g. RP2040 on-die temp sensor + floating pins +
     /// VSYS/3 rail) into the SHA-256 entropy pool. Compares each channel against its own
     /// prior reading so static inter-channel DC offsets never pass the health check.
     pub fn feed_adc_entropy(&mut self, samples: &[u16]) {
-        if samples.is_empty() {
+        if samples.len() != ADC_HEALTH_CHANNELS || samples.iter().any(|&v| v > 4095) {
+            self.adc_read_failed();
             return;
         }
         let mut h = Sha256::new();
         h.update(self.entropy_pool);
         h.update(b"btcsigner-adc");
+        let mut changed = false;
         for (i, &val) in samples.iter().enumerate() {
             h.update(val.to_le_bytes());
-            if i < ADC_HEALTH_CHANNELS {
-                if let Some(prev) = self.hw_adc_prev[i] {
-                    if val != prev {
-                        self.hw_adc_transitions = self.hw_adc_transitions.saturating_add(1);
-                    }
-                }
-                self.hw_adc_prev[i] = Some(val);
-            }
+            changed |= self.hw_adc_prev[i].is_some_and(|prev| prev != val);
+            self.hw_adc_prev[i] = Some(val);
         }
         let digest = h.finalize();
         self.entropy_pool.copy_from_slice(digest.as_slice());
 
-        if self.hw_adc_transitions >= 4 {
-            self.hw_adc_ok = true;
-        }
+        // Count distinct rounds with at least one changing channel, not DC offsets.
+        self.hw_adc_transitions = (self.hw_adc_transitions << 1) | u32::from(changed);
+        self.hw_adc_ok = self.hw_adc_transitions.count_ones() >= 4;
+    }
+
+    pub fn adc_read_failed(&mut self) {
+        self.hw_adc_ok = false;
+        self.hw_adc_prev = [None; ADC_HEALTH_CHANNELS];
+        self.hw_adc_transitions = 0;
     }
 
     /// Periodic ~8 FPS ambient refresh trigger for the live KeyGen entropy matrix while
@@ -592,6 +590,13 @@ impl App {
         self.clear_keygen_buffers();
     }
 
+    fn reset_hw_health(&mut self) {
+        self.hw_rosc_ok = false;
+        self.hw_rosc_prev = None;
+        self.hw_rosc_transitions = 0;
+        self.adc_read_failed();
+    }
+
     fn clear_keygen_buffers(&mut self) {
         zeroize_bytes(&mut self.entropy_pool);
         for w in self.keygen_words.iter_mut() {
@@ -607,12 +612,7 @@ impl App {
             }
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        self.hw_rosc_ok = false;
-        self.hw_rosc_prev = None;
-        self.hw_rosc_transitions = 0;
-        self.hw_adc_ok = false;
-        self.hw_adc_prev = [None; ADC_HEALTH_CHANNELS];
-        self.hw_adc_transitions = 0;
+        self.reset_hw_health();
         self.keygen_events = 0;
         self.keygen_morse_raw = false;
         self.keygen_morse_down = false;
@@ -977,16 +977,14 @@ impl App {
         let digest = h.finalize();
         self.entropy_pool.copy_from_slice(digest.as_slice());
 
-        // Derive a lively oscilloscope bar height (2..=11 px) from microsecond timing jitter
-        // folded with the fresh SHA-256 byte so every edge dances visibly on the OLED.
-        let jitter = dt ^ (dt >> 7) ^ (dt >> 13) ^ (self.entropy_pool[0] as u64);
+        let jitter = dt ^ (dt >> 7) ^ (dt >> 13);
         let level = ((jitter % 10) as u8) + 2;
         if self.keygen_wave.len() >= KEYGEN_WAVE_CAP {
             self.keygen_wave.remove(0);
         }
         let _ = self.keygen_wave.push(level);
 
-        self.keygen_events = self.keygen_events.saturating_add(1);
+        self.keygen_events = self.keygen_events.saturating_add(1).min(KEYGEN_TARGET_EVENTS);
         self.keygen_last_vis_us = now_us;
         if self.keygen_events >= KEYGEN_TARGET_EVENTS {
             self.finalize_keygen();
@@ -997,7 +995,14 @@ impl App {
         }
     }
 
+    fn keygen_ready(&self) -> bool {
+        self.keygen_events >= KEYGEN_MIN_EVENTS && self.hw_rosc_ok && self.hw_adc_ok
+    }
+
     fn finalize_keygen(&mut self) {
+        if !self.keygen_ready() {
+            return;
+        }
         let mut h = Sha256::new();
         h.update(self.entropy_pool);
         h.update(b"btcsigner-bip39-12");
@@ -1010,12 +1015,7 @@ impl App {
         zeroize_bytes(&mut digest);
         zeroize_bytes(&mut ent16);
         zeroize_bytes(&mut self.entropy_pool);
-        self.hw_rosc_ok = false;
-        self.hw_rosc_prev = None;
-        self.hw_rosc_transitions = 0;
-        self.hw_adc_ok = false;
-        self.hw_adc_prev = [None; ADC_HEALTH_CHANNELS];
-        self.hw_adc_transitions = 0;
+        self.reset_hw_health();
         self.keygen_morse_down = false;
         self.keygen_idx = 0;
         self.keygen_save_cursor = 0;
@@ -1152,13 +1152,21 @@ impl App {
         zeroize_string(&mut self.passphrase);
     }
 
+    pub fn flash_notice(&mut self, recovered: bool) {
+        if recovered {
+            self.set_done("FLASH RECOVERED", "Check keys & backups", "One slot invalid");
+        } else {
+            self.set_done("FLASH ERROR", "Storage unavailable", "OK reboot / GP4 USB");
+        }
+    }
+
     fn set_done(&mut self, title: &str, l0: &str, l1: &str) {
         self.done_title.clear();
-        let _ = self.done_title.push_str(&title[..title.len().min(24)]);
+        let _ = self.done_title.push_str(&title[..title.floor_char_boundary(24)]);
         self.done_lines[0].clear();
-        let _ = self.done_lines[0].push_str(&l0[..l0.len().min(32)]);
+        let _ = self.done_lines[0].push_str(&l0[..l0.floor_char_boundary(32)]);
         self.done_lines[1].clear();
-        let _ = self.done_lines[1].push_str(&l1[..l1.len().min(32)]);
+        let _ = self.done_lines[1].push_str(&l1[..l1.floor_char_boundary(32)]);
         self.ui = Ui::Done;
     }
 
@@ -1210,7 +1218,8 @@ impl App {
                         res.redraw = true;
                     }
                     1 => {
-                        // Keep accumulated hardware entropy in `entropy_pool`; only reset Morse session state.
+                        // Retain boot entropy, but require fresh samples for this session.
+                        self.reset_hw_health();
                         self.keygen_events = 0;
                         self.keygen_morse_raw = false;
                         self.keygen_morse_down = false;
@@ -1271,7 +1280,8 @@ impl App {
                         let mut all_words = self.key_words();
                         let _ = all_words.push(words);
                         if store.save_keys(&all_words).is_err() {
-                            self.set_done("FLASH ERROR", "Failed to save keys", "Check power & retry");
+                            self.clear_keygen_buffers();
+                            self.set_done("FLASH ERROR", "Failed to save keys", "Reboot & check keys");
                         } else {
                             let _ = self.keys.push(KeyEntry::from_words(words));
                             self.clear_keygen_buffers();
@@ -1769,7 +1779,7 @@ impl App {
                             self.set_done(
                                 "FLASH ERROR",
                                 "Failed to save keys",
-                                "Check power & retry",
+                                "Reboot & check keys",
                             );
                             res.redraw = true;
                             return res;
@@ -1813,7 +1823,7 @@ impl App {
                     let mut all_words = self.key_words();
                     let _ = all_words.push(indices);
                     if store.save_keys(&all_words).is_err() {
-                        self.set_done("FLASH ERROR", "Failed to save keys", "Check power & retry");
+                        self.set_done("FLASH ERROR", "Failed to save keys", "Reboot & check keys");
                         res.redraw = true;
                         return res;
                     }
@@ -2221,7 +2231,7 @@ impl App {
         let mut amt_line = String::<24>::new();
         let _ = write!(&mut amt_line, "{} BTC", amt_str);
 
-        // Case 1: Pay-to-Anchor (bc1pfeessrawgf / tb1pfeessrawgf) — anyone-can-spend!
+        // Case 1: Pay-to-Anchor (bc1pfeessrawgf / tb1pfees9rn5nz) — anyone-can-spend!
         if o.kind == ScriptKind::P2a {
             let high_amt = o.amount > P2A_WARN_SATS;
             let badge = if high_amt { "!ANYONE!" } else { "P2A ANCHOR" };
@@ -2278,7 +2288,11 @@ impl App {
             if o.amount > 0 {
                 let _ = badge.push_str("!BURN BTC!");
             } else {
-                let _ = write!(&mut badge, "OP_RET {}B", data_bytes);
+                if o.op_return_hex.is_some() {
+                    let _ = write!(&mut badge, "OP_RET {}B", data_bytes);
+                } else {
+                    let _ = badge.push_str("OP_RET RAW");
+                }
             }
             ui::begin_frame(display, title.as_str(), badge.as_str());
 
@@ -2323,7 +2337,12 @@ impl App {
                 }
                 draw_wrapped_3lines(display, flat.as_str(), 24);
             } else {
-                ui::text_small(display, "(empty OP_RETURN)", 2, 28);
+                let mut raw = String::<48>::new();
+                let _ = raw.push_str(o.raw_hex_prefix.as_str());
+                if o.byte_len > 21 {
+                    let _ = raw.push_str("..");
+                }
+                draw_wrapped_3lines(display, raw.as_str(), 24);
             }
 
             ui::draw_footer(display, "<BACK", "", right_nav);
@@ -2574,8 +2593,12 @@ impl App {
         let _ = write!(&mut badge, "{}/{}", self.keygen_events, KEYGEN_TARGET_EVENTS);
         ui::begin_frame(display, "KEY GENERATOR", badge.as_str());
 
-        // Left: live 34x34px 16x16 bitmap of all 256 bits in `entropy_pool` (shimmers with ROSC+ADC & avalanches on Morse taps)
-        ui::draw_entropy_matrix(display, 2, 12, &self.entropy_pool);
+        // Render a separate digest, never the generator's internal state.
+        let mut preview = Sha256::new();
+        preview.update(b"btcsigner-display");
+        preview.update(self.entropy_pool);
+        let preview: [u8; 32] = preview.finalize().into();
+        ui::draw_entropy_matrix(display, 2, 12, &preview);
 
         // Right top: 3 hardware/input live telemetry pills (ROSC / ADC / MORSE)
         ui::draw_status_pill(display, 39, 12, 26, 9, "ROSC", self.hw_rosc_ok);
@@ -2598,7 +2621,7 @@ impl App {
         let _ = write!(
             &mut meta,
             "#{:02X}{:02X}{:02X} ",
-            self.entropy_pool[0], self.entropy_pool[1], self.entropy_pool[2]
+            preview[0], preview[1], preview[2]
         );
         if self.keygen_events == 0 {
             let _ = write!(&mut meta, "Min {}", KEYGEN_MIN_EVENTS);
@@ -2629,7 +2652,14 @@ impl App {
             KEYGEN_MIN_EVENTS as u32,
         );
 
-        if self.keygen_events >= KEYGEN_MIN_EVENTS {
+        if !self.hw_rosc_ok || !self.hw_adc_ok {
+            let status = match self.hw_entropy_health() {
+                (false, false) => "CHECK ROSC+ADC",
+                (false, _) => "CHECK ROSC",
+                _ => "CHECK ADC",
+            };
+            ui::draw_footer(display, "<BACK", "", status);
+        } else if self.keygen_ready() {
             ui::draw_footer_cta(display, "<BACK", "GEN", "");
         } else {
             ui::draw_footer(display, "<BACK", "", "");
@@ -3718,6 +3748,9 @@ mod tests {
         app.feed_entropy(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         app.feed_adc_entropy(&[101, 500, 1025, 2048, 3073]);
         app.feed_adc_entropy(&[100, 501, 1025, 2049, 3073]);
+        app.feed_adc_entropy(&[100; 5]);
+        app.feed_adc_entropy(&[101; 5]);
+        app.feed_adc_entropy(&[102; 5]);
         assert_eq!(app.hw_entropy_health(), (true, true));
 
         // Enter KeyGen via Tools
@@ -3760,12 +3793,52 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_failed_entropy_blocks_manual_and_automatic_generation() {
+        let mut app = App::new(&[]);
+        app.ui = Ui::KeyGenEntropy;
+        app.feed_entropy(b"varying ROSC bytes");
+        for n in 0..5 { app.feed_adc_entropy(&[n; 5]); }
+        assert_eq!(app.hw_entropy_health(), (true, true));
+        app.feed_entropy(&[0; 65]);
+        for _ in 0..33 { app.feed_adc_entropy(&[123; 5]); }
+        assert_eq!(app.hw_entropy_health(), (false, false));
+        for i in 0..128 {
+            app.push_keygen_morse_edge(i % 2 == 0, 1 + i * 50_000);
+        }
+        assert_eq!(app.ui(), Ui::KeyGenEntropy);
+        let mut store = MemStore::new();
+        for n in 0..5 { app.feed_adc_entropy(&[n; 5]); }
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::KeyGenEntropy);
+        app.feed_adc_entropy(&[4096; 5]);
+        app.feed_entropy(b"varying ROSC bytes");
+        assert_eq!(app.hw_entropy_health(), (true, false));
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::KeyGenEntropy);
+        for n in 0..5 { app.feed_adc_entropy(&[n; 5]); }
+        app.push_keygen_morse_edge(true, 7_000_000);
+        assert_eq!(app.ui(), Ui::KeyGenShow);
+        assert!(bip39::verify_checksum_12(&app.keygen_words));
+    }
+
+    #[test]
+    fn truncate_diagnostics_only_at_character_boundaries() {
+        let mut app = App::new(&[]);
+        app.set_done("12345678901234567890123中", "1234567890123456789012345678901🙂", "");
+        assert_eq!(app.done_title.len(), 23);
+        assert_eq!(app.done_lines[0].len(), 31);
+    }
+
+    #[test]
     fn tools_menu_keygen_ram_only_and_high_fee_warn() {
         let mut store = MemStore::new();
         let mut app = App::new(&[]);
         app.feed_entropy(b"test-hardware-rosc-entropy-1234");
         app.feed_adc_entropy(&[1000, 1200, 1400, 1600, 1800]);
         app.feed_adc_entropy(&[1001, 1202, 1399, 1601, 1803]);
+        app.feed_adc_entropy(&[100; 5]);
+        app.feed_adc_entropy(&[101; 5]);
+        app.feed_adc_entropy(&[102; 5]);
         assert_eq!(app.hw_entropy_health(), (true, true));
 
         // Long-press BACK on Idle opens Tools menu
@@ -3786,6 +3859,10 @@ mod tests {
         app.handle_ok(&mut store);
         assert_eq!(app.ui(), Ui::KeyGenEntropy);
         assert!(app.needs_entropy());
+
+        assert_eq!(app.hw_entropy_health(), (false, false));
+        app.feed_entropy(b"recent-rosc-samples");
+        for n in 0..5 { app.feed_adc_entropy(&[n; 5]); }
 
         // OK before 32 Morse edges does nothing; NEXT also does nothing
         assert!(!app.handle_ok(&mut store).redraw);

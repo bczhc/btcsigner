@@ -162,7 +162,8 @@ pub fn build(
                 .map(|a| a.to_string())
                 .or(info.address);
             let op_return = crate::extract_op_return(script)
-                .map(|d| String::from_utf8_lossy(&d).into_owned());
+                .map(|d| String::from_utf8_lossy(&d).escape_debug().to_string())
+                .or_else(|| script.is_op_return().then(|| format!("raw 0x{}", crate::encode_hex(script.as_bytes()))));
             OutputLine {
                 index: i,
                 address,

@@ -9,7 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 btcsigner-core = { path = "../btcsigner-core" }
-bitcoin = { version = "=0.32.102", default-features = false }
+bitcoin = { version = "=0.32.102", default-features = false, features = ["secp-lowmemory"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }

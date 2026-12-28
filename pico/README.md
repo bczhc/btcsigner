@@ -2,7 +2,7 @@
 
 Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `embassy-rp`，128×64 SSD1306 OLED，红外接收 + QR 分片输出 + 直键莫尔斯电键（运行时不启用 USB，仅 GP4 用于进 BOOTSEL 刷机）。
 
-核心交易模型与 P2WPKH/P2PKH 签名逻辑直接复用 [`../crates/btcsigner-core`](../crates/btcsigner-core)，与 Host CLI 和 Web 热端保持完全一致的 JSON 契约和签名结果。
+核心交易模型与签名逻辑直接复用 [`../crates/btcsigner-core`](../crates/btcsigner-core)，与 Host CLI 和 Web 热端保持完全一致的 JSON 契约和签名结果。
 
 - 非开发者使用说明书：[`MANUAL.md`](./MANUAL.md)
 - 引脚接线：[`PINMAP.md`](./PINMAP.md)
@@ -13,14 +13,14 @@ Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `e
 - **收（IR）**：GP5 接收未签名交易 JSON（NEC 红外分包协议见下）；签名前在屏幕依次核对 SHA-256、输入/输出与匹配统计、总金额与矿工费（溢出或输出大于输入直接拒绝）。
 - **管 key（Morse + Per-key Passphrase）**：
   - 通过 GP9 直键按莫尔斯（20 WPM）录入 12 词 BIP39 助记词（录入完成校验 4-bit BIP39 checksum，输错可按 BACK 保留已输词回改）。
-  - Flash 最后一扇区仅存助记词词表索引（最多 8 把），不落盘私钥；每次开机全部锁定，在 Key Manager 中选中某把 key 按 OK 输入对应 BIP39 passphrase（可为空，最长 128 字符）方在 RAM 派生私钥，掉电即清零。
+  - Flash 末尾两个 4 KiB 扇区轮换保存助记词词表索引（最多 8 把），使用 SHA-256 校验。口令及派生私钥仅在内存中使用。升级前请备份并阅读 [FLASH.md](FLASH.md)。
   - 解锁后可查看该 key 的 P2WPKH 地址二维码（NEXT）；删除需进入二维码页后再按 NEXT 并连按 3 次 NEXT 确认。
-- **签**：只签 P2WPKH / P2PKH，按每个输入的 `prevScriptPubKey` 自动匹配 RAM 中已解锁的 key；无 `prevScriptPubKey` 的输入原样透传；匹配不上报「key not found」而不盲签。
+- **签**：支持 P2WPKH、P2PKH、P2TR key path 和 P2SH / P2WSH 系列 `@sig` 模板。签名和透传规则见[架构说明](../ARCH.md)。
 - **出（QR）**：签名结果以 **QR 分片**轮播输出（配合 `../pico-android-helper/` 扫码重组），不开启 USB 数据枚举。
 
 ## 按键（低电平有效）
 
-- **GP1（BACK）**：返回 / 取消；Idle 界面长按 0.8s 切换 `mainnet` / `testnet4`。
+- **GP1（BACK）**：返回 / 取消；Idle 界面长按 0.8s 进入 Tools，在首项切换 `mainnet` / `testnet4`。
 - **GP2（OK）**：确认；Idle 界面长按 0.8s 清零内存秘密并软重启（快速锁定所有已解锁 key）。
 - **GP3（NEXT）**：切换 / 下一步。
 - **GP4（BOOTSEL）**：重启进入 RP2040 BOOTSEL 刷机模式。
@@ -41,7 +41,7 @@ cargo build --release --bin signer
 手机端 companion App（包名 `pers.zhc.android.picohelper`，应用名「Pico Signer Helper」）：
 
 - **发送未签名交易（IR）**：将紧凑 JSON 按 31 字节分包通过手机红外发射给 Pico。
-- **扫描签名（QR）**：ZXing 连续扫 `BTC1…` 分片 → 按片号重组 → SHA-256 校验 → 输出完整签名 hex。
+- **扫描签名（QR）**：扫描 `BTC1` 或 `BTCP1` 分片，按片号重组并校验后输出交易 Hex 或签名补丁。
 
 ```sh
 cd pico-android-helper
@@ -66,11 +66,12 @@ NEC 38 kHz，9ms/4.5ms 引导，560/1690 µs 数据位。消息按 31 字节分�
 
 ```text
 BTC1<i>/<n>/<sha16>/<HEX>
+BTCP1<i>/<n>/<sha16>/<HEX>
 ```
 
-- `BTC1`：magic + 协议版本。
+- `BTC1` 表示完整交易，`BTCP1` 表示签名补丁。
 - `<i>/<n>`：片号（1 起）/ 总片数。
-- `<sha16>`：`SHA256(完整签名 tx)` 前 8 字节的大写 hex（每片相同）。
+- `<sha16>`：`SHA256(完整交易或补丁字节)` 前 8 字节的大写 hex（每片相同）。
 - `<HEX>`：本片数据大写 hex（每片 100 字节 = 200 hex 字符）。
 
 手机按片号拼回 hex → 解码 → 计算 SHA-256 前 8 字节 → 比对 `<sha16>`，一致后使用。

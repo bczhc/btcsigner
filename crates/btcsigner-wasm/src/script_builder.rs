@@ -418,7 +418,7 @@ pub fn parse_script_text(input: &str) -> Result<Vec<ScriptStep>, String> {
         }
 
         // `OP_*` -> PushOpcode
-        if token.len() >= 3 && token[..3].eq_ignore_ascii_case("OP_") {
+        if token.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("OP_")) {
             let (_, canonical, _) = resolve_opcode(&token)
                 .map_err(|e| format!("第 {token_line} 行: {e}"))?;
             steps.push(ScriptStep::PushOpcode {
@@ -606,6 +606,7 @@ mod tests {
 
     #[test]
     fn rejects_ambiguous_bare_hex_in_text_mode() {
+        assert!(parse_script_text("a中").is_err());
         let err = parse_script_text("deadbeef").unwrap_err();
         assert!(err.contains("无法识别"));
     }

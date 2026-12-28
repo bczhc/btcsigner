@@ -29,7 +29,8 @@ use crate::hex_util::{encode_hex, parse_hex};
 use crate::key::LoadedKey;
 use crate::model::TxJson;
 use crate::placeholder::is_sig_placeholder;
-use crate::sign::{derive_p2sh_segwit_redeem, sign_partial_json};
+use crate::sign::{analyze_template_input, derive_p2sh_segwit_redeem, sign_partial_json, SlotLocation};
+use crate::verify::{verify_slot, verify_standard};
 
 pub const PATCH_VERSION: u8 = 1;
 pub const PATCH_TEXT_PREFIX: &str = "BTCP1:";
@@ -320,8 +321,8 @@ impl SigPatch {
     /// Decode a `BTCP1:<HEX>` string (case-insensitive prefix, ignores whitespace).
     pub fn decode_text(text: &str) -> Result<Self> {
         let trimmed = text.trim();
-        let rest = if trimmed.len() >= PATCH_TEXT_PREFIX.len()
-            && trimmed[..PATCH_TEXT_PREFIX.len()].eq_ignore_ascii_case(PATCH_TEXT_PREFIX)
+        let rest = if trimmed.get(..PATCH_TEXT_PREFIX.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(PATCH_TEXT_PREFIX))
         {
             &trimmed[PATCH_TEXT_PREFIX.len()..]
         } else {
@@ -414,11 +415,14 @@ pub fn sign_to_patch(
 
 /// Apply a [`SigPatch`] onto a draft `TxJson`.
 ///
-/// Verifies `tx_fp8` first so a patch from a different transaction is always rejected.
+/// Checks the skeleton fingerprint and verifies each new signature against the draft.
 /// Supports both parallel and sequential multisig merging (and is idempotent if the same
 /// patch is applied twice). When all slots and inputs are satisfied after merging, also
-/// serializes the final broadcastable consensus transaction hex and TXID.
+/// serializes the transaction hex and TXID. This does not execute custom scripts.
 pub fn apply_sig_patch(tx_json: &TxJson, patch: &SigPatch) -> Result<ApplyPatchOutcome> {
+    if patch.version != PATCH_VERSION || patch.entries.is_empty() || patch.entries.len() > 255 {
+        return Err(Error::msg("invalid signature patch header"));
+    }
     let expected_fp = compute_tx_fp8(tx_json)?;
     if patch.tx_fp8 != expected_fp {
         return Err(Error::owned(format!(
@@ -428,6 +432,15 @@ pub fn apply_sig_patch(tx_json: &TxJson, patch: &SigPatch) -> Result<ApplyPatchO
         )));
     }
 
+    let base = tx_json.to_transaction()?;
+    let check_slot = |ii: usize, si: usize, loc: SlotLocation, sig: &[u8]| -> Result<()> {
+        let plan = analyze_template_input(&tx_json.input[ii], None)?;
+        let slot = plan.slots.iter()
+            .find(|slot| slot.location == loc && slot.slot_index == si)
+            .ok_or_else(|| Error::msg("unknown signature slot"))?;
+        verify_slot(tx_json, &base, ii, &plan, slot, sig)
+            .map_err(|e| Error::owned(format!("input #{ii} slot #{si}: {e}")))
+    };
     let mut updated = tx_json.clone();
     let mut applied_entries = 0usize;
 
@@ -450,11 +463,12 @@ pub fn apply_sig_patch(tx_json: &TxJson, patch: &SigPatch) -> Result<ApplyPatchO
                     .ok_or_else(|| Error::owned(format!("input #{ii} witness[{si}] out of range")))?;
                 let sig_hex = encode_hex(sig);
                 if is_sig_placeholder(slot) {
+                    check_slot(ii, si, SlotLocation::Witness, sig)?;
                     *slot = sig_hex;
                     applied_entries += 1;
                 } else if slot.eq_ignore_ascii_case(&sig_hex) {
-                    // Idempotent re-apply of identical signature.
-                    applied_entries += 1;
+                    // Identical data is a no-op. Never derive new data on a replay.
+                    continue;
                 } else {
                     return Err(Error::owned(format!(
                         "input #{ii} witness[{si}] is not a @sig placeholder (already filled with different data)"
@@ -493,10 +507,11 @@ pub fn apply_sig_patch(tx_json: &TxJson, patch: &SigPatch) -> Result<ApplyPatchO
                 })?;
                 let sig_hex = encode_hex(sig);
                 if is_sig_placeholder(slot) {
+                    check_slot(ii, si, SlotLocation::ScriptSig, sig)?;
                     *slot = sig_hex;
                     applied_entries += 1;
                 } else if slot.eq_ignore_ascii_case(&sig_hex) {
-                    applied_entries += 1;
+                    continue;
                 } else {
                     return Err(Error::owned(format!(
                         "input #{ii} scriptSigItems[{si}] is not a @sig placeholder (already filled with different data)"
@@ -515,9 +530,14 @@ pub fn apply_sig_patch(tx_json: &TxJson, patch: &SigPatch) -> Result<ApplyPatchO
                     .ok_or_else(|| Error::owned(format!("patch input #{ii} out of range")))?;
                 let ss_hex = encode_hex(script_sig);
                 let wit_hex: Vec<String> = witness.iter().map(|w| encode_hex(w)).collect();
-                if !inp.has_explicit_unlock()
-                    || (inp.script_sig.eq_ignore_ascii_case(&ss_hex) && inp.witness == wit_hex)
+                if inp.script_sig_items.is_empty() && inp.has_explicit_unlock()
+                    && inp.script_sig.eq_ignore_ascii_case(&ss_hex) && inp.witness == wit_hex
                 {
+                    continue;
+                }
+                if !inp.has_explicit_unlock() {
+                    verify_standard(tx_json, &base, ii, script_sig, witness)
+                        .map_err(|e| Error::owned(format!("input #{ii}: {e}")))?;
                     inp.script_sig = ss_hex;
                     inp.script_sig_items.clear();
                     inp.witness = wit_hex;

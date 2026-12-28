@@ -4,7 +4,7 @@
 
 - **标准输入签名**：**P2WPKH**（SegWit v0）、**P2TR**（Taproot Key-Path Schnorr）、**P2PKH**（Legacy）
 - **自定义脚本与多签**：**P2WSH**、**P2SH**、**P2SH-P2WSH**、**P2SH-P2WPKH**（通过 `@sig:<pubkey>[:<sighash>]` 模板占位符自动签名），以及 **P2A（Pay-to-Anchor）** 与其他任意输入的手动满足/透传
-- **并行冷签补丁（`BTCP1`）**：多签参与者可按任意顺序独立离线签名，仅回传紧凑的签名补丁（带 64 位交易骨架指纹 `tx_fp8` 防篡改），在热端/Web 端自动合并出可广播交易
+- **并行冷签补丁（`BTCP1`）**：多签参与者可按任意顺序独立离线签名，仅回传紧凑的签名补丁。Web 用 64 位 `tx_fp8` 匹配草稿，逐条验证新增签名和 sighash，集齐后组装交易。透传数据仅比对字节，仍需核对脚本和链上状态。
 
 ---
 
@@ -55,7 +55,7 @@
 
 简短使用流程：
 
-1. **录入或离线生成密钥**：可通过莫尔斯电键录入 12 词 BIP39 助记词（支持候选词联想与 `OK=FILL` 快速填充），或在主页长按 `BACK` 打开 `TOOLS → Key Generator` 结合 **RP2040 ROSC 环振噪声 + 5 通道 12-bit ADC 热/电源纹波噪声 + 莫尔斯电键自由敲击微秒抖动**离线生成助记词（屏幕实时可视化 16×16 熵池矩阵、硬件健康胶囊与敲击时序波形，含双词抄写抽查，可选存 Flash 或 `RAM only` 临时密钥）。助记词默认锁定，每次开机需输入 BIP39 口令（Passphrase）解锁派生私钥；口令永不落盘。
+1. **录入或离线生成密钥**：可通过莫尔斯电键录入 12 词 BIP39 助记词（支持候选词联想与 `OK=FILL` 快速填充），或在主页长按 `BACK` 打开 `TOOLS → Key Generator` 结合 **RP2040 ROSC 环振噪声 + 5 通道 12-bit ADC 热/电源纹波噪声 + 莫尔斯电键自由敲击微秒抖动**离线生成助记词（屏幕实时可视化 16×16 独立哈希预览、硬件健康胶囊与敲击时序波形，含双词抄写抽查，可选存 Flash 或 `RAM only` 临时密钥）。助记词默认锁定，每次开机需输入 BIP39 口令（Passphrase）解锁派生私钥；口令永不落盘。
 2. **逐页核对与冷签**：通过安卓伴侣应用（`pico-android-helper/`）用 38 kHz NEC 红外将交易 JSON 发给 Pico（支持断帧/坏帧精准批次补发）。冷钱包依次展示 **SHA-256 校验码 → 输入/输出摘要 → 非 ALL SigHash / LockTime 告警 → 逐条输出核对（含 `SELF`/`EXT` 归属、P2A、OP_RETURN 烧币告警）→ 高手续费告警 → 最终金额确认**，确认后执行签名并输出 `BTC1`（完整交易）或 `BTCP1`（轻量签名补丁）二维码。
 3. **自动休眠与上锁**：闲置 2 分钟自动息屏（任意按键唤醒并吞键，杜绝黑屏误签），闲置 5 分钟自动清空内存私钥与临时密钥。
 
@@ -66,8 +66,11 @@
 ## 桌面模拟器与构建验证
 
 ```bash
-# 运行全部 Rust 单元测试与双 Pico 并行多签集成测试
-cargo test
+# 包含 WASM 的宿主机测试、CLI 和无头模拟器
+cargo test --workspace --locked
+
+# 可选行覆盖率，需兼容当前 rustc 的 llvm-profdata 和 llvm-cov
+python3 scripts/coverage.py
 
 # 启动桌面 SDL2 模拟器（内置 6 笔示例交易，支持 T / 1..9 / I 切换注入、Z 快进休眠时钟）
 cargo run -p pico-sim -- --demo
@@ -78,16 +81,37 @@ cargo run -p pico-sim -- --config crates/pico-sim/demos/demo-config.json --scrip
 # 编译 RP2040 硬件固件
 (cd pico && cargo build --release --bins)
 
-# 编译 Web WASM 与前端产物
-(cd web && npm run build:wasm && npm run build)
+# 构建生产版 WASM 和网页，再用 Chromium 驱动端到端测试
+(cd web && pnpm install --frozen-lockfile && pnpm run test:e2e)
 
 # 运行 Android 协议单元测试与构建 Debug APK
 (cd pico-android-helper && ./gradlew testDebugUnitTest assembleDebug)
 ```
 
+### 测试边界
+
+- `scripts/coverage.py` 使用 Rust 插桩和 LLVM 统计根工作区 `src/` 与 `crates/*/src/` 的生产代码行，排除文件末尾的内联测试模块。可用 `LLVM_PROFDATA` 和 `LLVM_COV` 指定工具路径。独立固件、Android、Vue 及浏览器中的 WASM 执行不计入这个百分比。
+- 无头模拟器测试通过按键、莫尔斯及红外事件驱动共享状态机，覆盖丢包、坏帧、补发、签名和自动锁定。36 张界面截图检查是否能生成不同的 PNG，不检查每个像素的视觉正确性。Flash 另用模拟 NOR 注入断电和数据损坏。
+- [浏览器测试](web/tests/e2e.mjs)需要 SDL2、`zbarimg`、Chromium、Rust 的 `wasm32-unknown-unknown` 目标及与 Cargo.lock 对应的 wasm-bindgen CLI。可设置 `CHROMIUM_PATH`，或在 web 目录执行 `pnpm exec playwright install chromium`。测试使用公开演示密钥，浏览器仅访问本机服务。测试最多启动三个独立的 Pico 模拟器签名，由 `zbarimg` 从 OLED 截图逐页解码 `BTC1` 或 `BTCP1`。组装后回填网页，不广播交易。
+- 真机验收需要在无资金的测试设备检查红外收发、按键去抖、OLED 扫码、ROSC/ADC 健康状态与断电重启。Android 单元测试只覆盖协议，不驱动相机或红外硬件。
+
+### 网页与 Pico 联动测试
+
+| 场景 | 检查内容 |
+|---|---|
+| 标准输入 | 同笔混用 P2WPKH、P2TR key path 和 P2PKH。覆盖 Taproot DEFAULT，以及 ALL、NONE、SINGLE 分别带或不带 ANYONECANPAY |
+| 自定义脚本 | P2WSH、P2SH、P2SH-P2WSH、P2SH-P2WPKH、自动补入 redeemScript、不同槽位的 sighash 和 OP_CODESEPARATOR |
+| 签名者 | 一把密钥签两槽、同机双密钥、三选二的 AB / AC / BC、三人全签、正逆序合并、先后接力、热签与冷签互相接力 |
+| 整笔交易 | 单笔七种输入、三台模拟器共十份签名。故意损坏多条目补丁的最后一条，检查前面几条也没有写入草稿 |
+| 操作与异常 | 红外丢包和坏帧补发、逐页核对输出、锁定时间和高费告警、缺少匹配密钥、补丁重放、策略不符、草稿变动后的广播限制 |
+
+联动测试从网页导入 JSON 开始。模拟器用公开演示密钥签名，成功组装的交易连同 witness 逐字节与 CLI 结果比较。CLI 与网页、Pico 共享签名核心，可发现各端处理差异，但不能独立证明脚本满足共识规则。透传样例只验证字节保留。测试不需要 Android 设备或链上 UTXO。
+
 ---
 
 ## 安全说明
+
+- **升级前备份**。Pico 末尾 8 KiB 改为双扇区存储，支持读取旧版 BTCM。保存后请勿直接降级。恢复和异常提示见 [FLASH.md](pico/FLASH.md)。
 
 - **离线逐条核对**：128×64 屏幕已支持逐条展示每笔输出的完整地址、金额、归属标识（`SELF`/`EXT`）及高危告警（高手续费、高额 P2A、烧币 `OP_RETURN`、非 `SIGHASH_ALL`、`nLockTime`），仍建议结合回填热端后的二次解码核对形成双重保险。
 - **物理防提取依赖口令**：持久化助记词存储在 Pico 闪存中，物理接触设备理论上可读取闪存；因此持久钥匙的资产安全核心依赖足够强度的 BIP39 口令（Passphrase），高敏感临时场景也可选择 `RAM only` 模式。

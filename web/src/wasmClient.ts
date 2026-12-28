@@ -1,6 +1,7 @@
 import init, {
   address_to_script,
   apply_sig_patch_to_tx_json,
+  audit_signed_tx,
   build_op_return_hex,
   build_op_return_utf8,
   compile_script_steps,
@@ -127,6 +128,10 @@ export function applySigPatchToTxJson(
   network: NetworkId,
 ): ApplyPatchResult {
   return JSON.parse(apply_sig_patch_to_tx_json(JSON.stringify(txJson), patchText, network))
+}
+
+export function auditSignedTx(draft: TxJson, hex: string): string[] {
+  return JSON.parse(audit_signed_tx(JSON.stringify(draft), hex))
 }
 
 export function decodeRawTxHex(txHex: string, network: NetworkId): DecodedWithJson {

@@ -65,9 +65,21 @@ async fn main(_spawner: Spawner) {
             .into_buffered_graphics_mode();
     _ = display.init().await;
 
-    let mut flash = storage::FlashKeyStore(Flash::new_blocking(p.FLASH));
-    let initial_keys = storage::load_keys(&mut flash.0);
-    let mut app = App::new(&initial_keys);
+    let storage = storage::Storage(Flash::new_blocking(p.FLASH));
+    let journal = match btcsigner_pico_app::journal::Journal::open(storage) {
+        Ok(journal) => journal,
+        Err(_) => {
+            // Fail closed. Never present unreadable storage as an empty wallet.
+            let mut app = App::new(&[]);
+            app.flash_notice(false);
+            app.render(&mut display);
+            let _ = display.flush().await;
+            wait_for_reboot(&btn_ok, &btn_bootsel).await
+        }
+    };
+    let mut app = App::new(journal.keys());
+    if journal.recovered() { app.flash_notice(true); }
+    let mut flash = storage::FlashKeyStore(journal);
 
     // Multi-source hardware entropy collector: RP2040 ROSC ring-oscillator noise
     // interleaved with 5-channel 12-bit ADC noise (on-die thermal sensor + 3 floating
@@ -121,6 +133,15 @@ async fn main(_spawner: Spawner) {
             &mut flash,
         ));
 
+        // A failed write may already have committed. Never sign with stale RAM state.
+        if flash.0.needs_reopen() {
+            app.wipe_secrets();
+            app.flash_notice(false);
+            app.render(&mut display);
+            let _ = display.flush().await;
+            wait_for_reboot(&btn_ok, &btn_bootsel).await;
+        }
+
         // Auto screen-off (2 min) and auto-lock / wipe (5 min).
         step.merge(app.tick_idle(now));
 
@@ -155,6 +176,19 @@ async fn main(_spawner: Spawner) {
     }
 }
 
+async fn wait_for_reboot(ok: &Input<'_>, bootsel: &Input<'_>) -> ! {
+    let mut released = false;
+    loop {
+        if bootsel.is_low() { enter_bootsel(); }
+        if ok.is_high() {
+            released = true;
+        } else if released {
+            cortex_m::peripheral::SCB::sys_reset();
+        }
+        Timer::after_millis(50).await;
+    }
+}
+
 fn sample_hw_entropy_round(
     adc: &mut Adc<'_, Blocking>,
     chs: &mut [Channel<'_>; 5],
@@ -164,7 +198,11 @@ fn sample_hw_entropy_round(
     let mut rosc_vals = [0u8; 5];
     for i in 0..5 {
         // Each 12-bit SAR ADC conversion (~2 us) naturally spaces out consecutive ROSC reads.
-        adc_vals[i] = adc.blocking_read(&mut chs[i]).unwrap_or(0);
+        let Ok(value) = adc.blocking_read(&mut chs[i]) else {
+            app.adc_read_failed();
+            return;
+        };
+        adc_vals[i] = value;
         rosc_vals[i] = RoscRng::next_u8();
     }
     app.feed_entropy(&rosc_vals);

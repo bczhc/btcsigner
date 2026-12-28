@@ -16,6 +16,7 @@ pub mod patch;
 pub mod placeholder;
 pub mod script;
 pub mod sign;
+pub mod verify;
 
 use alloc::format;
 use alloc::string::String;
@@ -108,10 +109,22 @@ mod tests {
         assert_eq!(dust_limit_sat(spk_main.as_script()), 240);
         assert!(address_to_script("bc1pfeessrawgf", Network::Testnet4).is_err());
 
-        let (spk_t4, kind_t4) = address_to_script("tb1pfeessrawgf", Network::Testnet4).unwrap();
+        let (spk_t4, kind_t4) = address_to_script("tb1pfees9rn5nz", Network::Testnet4).unwrap();
         assert_eq!(kind_t4, ScriptKind::P2a);
         assert_eq!(spk_t4.as_bytes(), &[0x51, 0x02, 0x4e, 0x73]);
-        assert!(address_to_script("tb1pfeessrawgf", Network::Bitcoin).is_err());
+        assert!(address_to_script("tb1pfees9rn5nz", Network::Bitcoin).is_err());
+
+        assert!(address_to_script("tb1pfeessrawgf", Network::Testnet4).is_err());
+        for (network, expected) in [
+            (Network::Bitcoin, "bc1pfeessrawgf"),
+            (Network::Testnet4, "tb1pfees9rn5nz"),
+            (Network::Regtest, "bcrt1pfeesnyr2tx"),
+        ] {
+            let info = crate::script::inspect_script(&spk_main, network);
+            assert_eq!(crate::script::p2a_address(network), expected);
+            assert_eq!(info.address.as_deref(), Some(expected));
+            assert_eq!(address_to_script(expected, network).unwrap().0, spk_main);
+        }
 
         let info_main = crate::script::inspect_script(spk_main.as_script(), Network::Bitcoin);
         assert_eq!(info_main.address.as_deref(), Some("bc1pfeessrawgf"));
@@ -1239,6 +1252,12 @@ mod tests {
         assert_eq!(out_c.signed.len(), 2); // #0 and #3
         assert_eq!(out_c.kept, vec![1, 2, 4, 5]);
         assert!(out_c.unrecognized.is_empty());
+
+        assert!(crate::verify::audit_transaction(&tx_json, &tx).unwrap().is_empty());
+        let keys = [0x11, 0x22, 0x33].map(|b| LoadedKey::from_secret([b; 32], Network::Bitcoin).unwrap());
+        let patch = crate::patch::sign_to_patch(&tx_json, &keys, &[]).unwrap().patch;
+        let merged = crate::patch::apply_sig_patch(&tx_json, &patch).unwrap();
+        assert_eq!(merged.tx_json.to_transaction().unwrap(), tx);
 
         // Verify ALL signatures in the final transaction cryptographically!
         let key_a = LoadedKey::from_secret([0x11; 32], Network::Bitcoin).unwrap();

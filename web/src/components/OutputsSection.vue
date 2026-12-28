@@ -259,7 +259,7 @@ function commitAmountExpr(o: UiOutput) {
                 "
               />
               <button
-                v-if="out.mode !== 'op_return' && (meta.kind !== 'P2A' || out.isChange)"
+                v-if="out.mode !== 'op_return' && ((meta.kind !== 'P2A' && meta.kind !== 'OPRETURN') || out.isChange)"
                 class="btn btn-sm"
                 :class="out.isChange ? 'btn-success' : ''"
                 @click="toggleChange(out.id)"

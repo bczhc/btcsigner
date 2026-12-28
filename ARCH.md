@@ -1,155 +1,61 @@
-整个生态围绕统一的**未签名交易 JSON 标准**与共享 `no_std` 核心库（`crates/btcsigner-core`）组织，覆盖四端：
-- **Web 热端**（`web/` + `crates/btcsigner-wasm`）：纯静态网页，构造交易、冷签导出、网页热签、解码核对与广播（取代旧版 `bitcoin-tx-builder`）。
-- **离线 CLI**（`src/`）：命令行冷端签名器与密钥/助记词工具。
-- **Pico 硬件冷钱包**（[`pico/`](./pico/README.md)）：RP2040 无网冷钱包固件（详见 [`pico/README.md`](./pico/README.md) 与用户说明书 [`pico/MANUAL.md`](./pico/MANUAL.md)）。
-- **Android 辅助 App**（`pico-android-helper/`）：红外发送未签名 JSON + 扫 QR 收回签名 Hex。
+# btcsigner 架构
 
----
+## 交易如何流转
 
-## 仓库结构
+1. Web 生成 `TxJson`，可从用户指定的 Esplora 端点取得 UTXO 或前序输出。冷签导出使用紧凑 JSON，界面显示其字节数、SHA-256 和预计红外分包数。
+2. Android Helper 将原始 JSON 字节编码为红外帧。Pico 组装帧、检查传输完整性并提示缺失批次。用户在 OLED 核对摘要与各输出，再确认签名。也可用 CLI 离线签名或在网页内用 WIF 热签。
+3. Pico 通过分片二维码返回完整交易（`BTC1`）或签名补丁（`BTCP1`）。Android 扫描重组后，向 Web 回填交易 Hex 或 `BTCP1:<hex>`。多位签名者可以各自签同一份草稿，按不同顺序回填补丁。
+4. Web 在本地解码并与草稿核对。用户可复制、下载，或在允许联网时选择向配置的端点广播。签名端无需连接区块链。
 
-```text
-btcsigner/
-├── Cargo.toml                 # Cargo workspace + Host CLI 包 (btcsigner)
-├── crates/
-│   ├── btcsigner-core/        # #![no_std] + alloc 共享核心（TxJson、脚本/地址、P2WPKH/P2PKH 签名、vsize/dust、解码）
-│   └── btcsigner-wasm/        # WASM 绑定层（wasm-bindgen --target web + QR SVG）
-├── web/                       # 热端 Web 应用（Vue 3 + TS + Vite，纯静态部署，支持电脑/手机）
-├── src/                       # Host CLI（btcsigner / utxo2json / wif2addr / bip39 / keygen / hdaddr / seed2addr）
-├── tests/                     # 端到端回归测试
-├── pico/                      # RP2040 硬件冷钱包（独立 build，复用 crates/btcsigner-core）
-└── pico-android-helper/       # Android 红外/QR 辅助 App
-```
+## 代码边界
 
----
-
-## Web 热端（`web/`）
-
-基于 Vue 3 + TypeScript + Vite + Rust WASM 的纯静态应用（白色主题，自适应桌面与手机），核心编解码与签名逻辑直接来自 `btcsigner-core`，保证网页热签与 CLI / Pico 逐字节一致。
-
-### 主要能力
-- **全局网络与端点**：`mainnet` / `testnet4` 切换，可自定义 mempool / Esplora API Base URL（自动通过创世块哈希校验端点网络一致性，杜绝混网）。
-- **导入**：支持导入未签名 JSON（替换或追加）、原始交易 Hex，或直接输入 `txid` 从链上拉取（可选同时拉取 `prevout` 以便重签 / RBF）。
-- **Inputs**：按地址查 UTXO 勾选追加、弹窗批量追加 `txid:vout`、手动输入；每条输入支持**待签名**与**已满足/透传**双模式（透传导出严格省略 `prevScriptPubKey`），支持 RBF 开关与 `sequence` / `version` / `lockTime` 高级选项。
-- **Outputs**：收款地址（支持 P2WPKH / P2PKH / P2SH / P2WSH / P2TR / **P2A `bc1pfeessrawgf`**，严格校验网络）、`OP_RETURN`（UTF-8 / Hex）与原始 `scriptPubKey`；所有金额框支持简单四则运算（如输入 `1290084-1000` 后按 Tab/Enter 自动求值）。
-- **交易概览与防呆**：独立展示输入（红字地址）/输出（绿字地址）、总输入/总输出/矿工费、完整体积明细（`vB / B / Base / Witness / WU`）、手动费率试算与一键调费/自动找零、Dust 警告（含 P2A 240 sat / P2PK 按标准公式）与超额阻断；各处脚本/Witness 均提供 `i` 图标弹窗查看 ASM / 类型 / 地址 / UTF-8 预览。
-- **冷签导出（默认）**：输出紧凑/格式化标准 JSON、字节数、SHA-256、Pico IR 预计包数与二维码。
-- **网页热签**：多行明文 WIF（仅存于内存，绝不写 storage/URL）、跨网拦截、实时四态 Dry-run 输入匹配（可签名 / 缺失 Key / 透传 / 不支持）、**逐输入独立选择 Sighash**。
-- **回填核对与广播**：独立面板，回填冷签或热签产出的 Hex，本地 WASM 解码核对 TXID、实际体积、输出及矿工费后一键广播（`POST /tx`）。
-
-### 构建与运行
-
-```sh
-cd web
-pnpm install
-pnpm run build:all   # 先编译 btcsigner-wasm，再打包纯静态站点到 web/dist/
-pnpm run dev         # 启动开发服务器（已开启 LAN 访问，手机可同网访问）
-```
-
----
-
-## 统一未签名交易 JSON 标准
-
-Web、CLI、Pico、Android Helper 均使用同一 JSON 结构：
-
-```jsonc
-{
-  "version": 2,
-  "lockTime": 0,
-  "in": [
-    {
-      "outpointTxId": "<64位hex，显示序>",
-      "outpointIndex": 0,
-      "sequence": 4294967293,
-      "scriptSig": "",
-      "witness": [],
-      "prevScriptPubKey": "0014…",   // 有该字段 => 待签名
-      "prevAmount": 50000            // prevout 金额(sat)。P2WPKH 必需；也用于 fee 显示
-    },
-    {
-      "outpointTxId": "…",
-      "outpointIndex": 1,
-      "sequence": 4294967293,
-      "scriptSig": "",
-      "witness": ["<数据>", "<witnessScript>"]   // 省略 prevScriptPubKey => 已满足/透传，原样保留
-    }
-  ],
-  "out": [
-    { "amount": 49000, "scriptPubKey": "0014…" },
-    { "amount": 0,     "scriptPubKey": "6a026869" }
-  ]
-}
-```
-
-判定规则：
-- 输入带 `prevScriptPubKey` → 需要签名，自动匹配 `P2WPKH` 或 `P2PKH`；匹配不上会告警并跳过。
-- 输入不带 `prevScriptPubKey` → 视为**已满足/透传**，`scriptSig` 与 `witness` 原样保留（刻链或非标脚本用法）。
-
----
-
-## 离线 CLI（Host）
-
-### 构建与测试
-
-```sh
-cargo build --release
-cargo test
-```
-
-### `btcsigner`（离线签名）
-
-```sh
-btcsigner <tx.json> --key <WIF> [--key <WIF> ...] [--network <mainnet|testnet4>] [--sighash <int>] [--yes] [--out <file>]
-```
-
-- `--key <WIF>` / `--key-file <path>`：可重复传入多把私钥，每个输入自动匹配第一把能签的 key。
-- `--network <mainnet|testnet4>`：默认 `mainnet`，严格校验 WIF 主网/测试网一致性。
-- `--sighash <int>`：默认 `1`（`SIGHASH_ALL`）。
-- 签名前打印人工确认摘要，确认后输出签名 Hex 与 TXID（勿随意用 `--yes` 绕过）。
-
-| 支持的输入类型 | 说明 |
+| 位置 | 职责 |
 |---|---|
-| P2WPKH | SegWit，BIP143 sighash 承诺金额，签名器可核对 amount |
-| P2PKH | Legacy，sighash 不承诺金额，金额依赖传入的 `prevAmount` |
+| [btcsigner-core](crates/btcsigner-core/src/) | `no_std + alloc`。交易模型、脚本、地址、体积及费用估计、签名、补丁编解码和验签 |
+| [btcsigner-wasm](crates/btcsigner-wasm/src/) 和 [web](web/) | wasm-bindgen 接口、脚本编辑器、Vue 页面、网络请求及广播 |
+| [CLI](src/) | 本机签名、摘要、密钥及地址工具 |
+| [btcsigner-pico-app](crates/btcsigner-pico-app/src/) | 共享状态机、按键、莫尔斯、红外解码、助记词、签名确认、OLED 绘制、QR 分片和双扇区存储逻辑 |
+| [pico](pico/) | 独立 Cargo 工程。Embassy 驱动 RP2040 的 GPIO、ADC、ROSC、I²C 和 Flash，见[设备手册](pico/MANUAL.md)及[存储格式](pico/FLASH.md) |
+| [pico-sim](crates/pico-sim/) | SDL2 和无头脚本驱动同一应用，替代硬件输入、时钟和显示。模拟器的持久化文件仍用单份 BTCM 格式 |
+| [pico-android-helper](pico-android-helper/) | Android 红外发送、补发、扫码与分片重组。独立实现传输协议 |
 
-其余（P2SH / P2WSH / P2TR / P2PK / P2A / 自定义脚本）不自动签名，按透传或未匹配跳过处理。
+根工作区包含 CLI、核心库、WASM、共享应用和模拟器。测试与构建命令见 [README](README.md#桌面模拟器与构建验证)。
 
-### 辅助工具
+## 交易模型与签名
 
-- **`utxo2json`**：从 `txid:vout` 文本清单拉取 prevout 并生成输入 JSON（热端辅助；Web 端批量追加已可替代）：
-  ```sh
-  utxo2json utxos.txt --network testnet4 [--base-url <url>] [--out unsigned.json]
-  ```
-- **`wif2addr`**：离线将 WIF 派生为 secret / 公钥 / P2WPKH·P2PKH 地址与 scriptPubKey：
-  ```sh
-  wif2addr [--network testnet4] <WIF>
-  ```
-- **`bip39`**：BIP39 助记词生成、校验与 seed 派生：
-  ```sh
-  bip39 new  [--words 12|15|18|21|24] [--entropy <hex>]
-  bip39 seed <助记词> [--passphrase <p>]
-  bip39 check <助记词>
-  ```
-- **`keygen` / `hdaddr`**：
-  ```sh
-  keygen                                      # OS RNG + stdin 随机输入 -> 12 词 + 地址/QR（空 passphrase）
-  hdaddr <助记词> [--salt <s>] [--network <mainnet|testnet4>]   # 标准 BIP84 m/84'/coin'/0'/0/0（与 Pico 规则不同）
-  ```
-  > 若给 `keygen` 生成的助记词设置非空 passphrase，请用 `seed2addr --passphrase <p>` 并与 Pico 解锁地址核对后再收款。
+[模型定义](crates/btcsigner-core/src/model.rs)与[可运行样例](crates/pico-sim/demos/)是字段及编码的依据。金额单位为 sat，脚本使用十六进制。输入按以下规则处理。
 
-### `seed2addr` 与 Pico 密钥派生规范
+| 输入 | 处理 |
+|---|---|
+| 有 `prevScriptPubKey` 且解锁数据为空 | 自动匹配 P2WPKH、P2PKH 或 P2TR key path |
+| `witness` 或 `scriptSigItems` 含 `@sig:<pubkey>[:<sighash>][:cs=<offset>]` | 按 P2WSH、P2SH、P2SH-P2WSH 或 P2SH-P2WPKH 模板核对脚本并填槽 |
+| 缺少前序脚本且没有占位符，或已有完整显式解锁数据 | 透传，保留原有 scriptSig 和 witness。空解锁的 P2A 可省略前序脚本 |
+
+`scriptSigItems` 是使用最小推栈编码的列表，与非空 `scriptSig` 互斥。ECDSA 默认使用 ALL，Taproot 默认使用 DEFAULT。模板槽可指定独立的 ECDSA sighash。SegWit 签名需要 `prevAmount`。非 ANYONECANPAY 的 Taproot 签名还需要所有输入的前序金额和脚本。Legacy 签名不承诺输入金额。离线显示的费用依赖所提供的前序数据，签名器未独立查询 UTXO。
+
+主网和 Testnet4 的 P2A 脚本均为 `51024e73`，地址分别为 `bc1pfeessrawgf` 和 `tb1pfees9rn5nz`。Web 仅在单载荷编辑器能逐字节重建原脚本时转换 OP_RETURN，其余保留原始脚本。两类输出均排除在自动找零之外。
+
+## 合并与核对的保证
+
+- [BTCP1](crates/btcsigner-core/src/patch.rs) 的 `tx_fp8` 是交易骨架哈希的前 8 字节，用于匹配草稿。它覆盖版本、锁定时间、输入引用、序列号、前序脚本和金额、输出金额和脚本。它不包含解锁数据、占位符或 sighash 策略，不能认证签名者。
+- 合并前用本地草稿计算签名摘要，核对新填入的 ECDSA 或 Schnorr 签名、公钥、槽位和 sighash。相同数据重复提交不计为新增。冲突或验证失败时整份补丁不生效。
+- [回填核对](crates/btcsigner-core/src/verify.rs)检查版本、锁定时间、输入输出数量和顺序、各输入的 outpoint 与 sequence、输出金额和原始脚本，以及待签项和模板的固定数据。网页保留本次合并前的草稿复核最终结果，核对失败或编辑中的草稿无效时禁用广播。空编辑器仍允许独立解码和广播，界面会提示缺少草稿。
+- 从外部导入的半签名草稿中已填好的字节按固定数据处理。没有原始槽信息就无法追溯这些签名的策略。上述检查不执行任意 Bitcoin Script，不验证链上可花费性或节点接收策略。槽位填满只代表组装完成。
+
+## 命令行和密钥恢复
 
 ```sh
-seed2addr <助记词> [--passphrase <p>] [--network <mainnet|testnet4>]
+btcsigner <tx.json> --key-file <file> [--network mainnet|testnet4] [--sighash <value>] [--partial] [--out <file>]
+utxo2json utxos.txt --network testnet4 [--base-url <url>] [--out unsigned.json]
+wif2addr [--network testnet4] <WIF>
+bip39 new [--words 12|15|18|21|24] [--entropy <hex>]
+bip39 check <words>
+bip39 seed <words> [--passphrase <p>]
+keygen
+hdaddr <words> [--salt <s>] [--network mainnet|testnet4]
+seed2addr <words> [--passphrase <p>] [--network mainnet|testnet4]
 ```
 
-Pico 冷钱包与 `seed2addr` 共用同一套极简（非 HD）派生约定：
-1. **校验**：12 词均在 BIP39 英文词表内，且通过 4-bit BIP39 checksum。
-2. **BIP39 Seed（标准）**：`seed = PBKDF2-HMAC-SHA512(password = mnemonic, salt = "mnemonic" + passphrase, 2048 轮, 64 字节)`。
-3. **ECC 私钥（非标准）**：直接取 `seed[0..32]` 作为 secp256k1 私钥，不经 BIP32 路径。
-4. **地址（标准）**：33 字节压缩公钥 → P2WPKH / P2PKH。
+签名器支持多次传入 `--key` 或 `--key-file`。`--partial` 输出保留未填槽的 JSON。注意命令行参数、终端输出和历史记录可能暴露密钥，恢复操作应在可信离线环境中进行。
 
-> **独立灾难恢复（任意 Python 3）**：
-> ```sh
-> python3 -c 'import hashlib; print(hashlib.pbkdf2_hmac("sha512", b"<12 words>", b"mnemonic<passphrase>", 2048)[:32].hex())'
-> ```
+**Pico 的派生约定与普通 HD 钱包不同。** 使用 12 个英文 BIP39 单词和原始口令，按 BIP39 以 PBKDF2-HMAC-SHA512 派生 64 字节 seed（2048 轮，盐为 `mnemonic` 加口令），直接使用 `seed[0..32]` 作为 secp256k1 私钥。用 `seed2addr` 恢复并核对 P2WPKH、P2TR 或 P2PKH 地址。`hdaddr` 走 BIP84 路径，不能代替此流程。空口令和不同口令会得到不同的地址。
