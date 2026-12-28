@@ -637,6 +637,68 @@ select {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
+}
+
+.stack-idx {
+  min-width: 24px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.stack-hex-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sig-slot-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sig-slot-badge {
+  white-space: nowrap;
+}
+
+.sig-slot-pubkey {
+  width: 100%;
+  min-width: 0;
+}
+
+.sig-slot-sighash {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sig-quick-keys {
+  gap: 6px;
+  padding-left: 32px;
+}
+
+@media (max-width: 640px) {
+  .sig-slot-row {
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+  }
+
+  .sig-slot-pubkey {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .sig-slot-sighash {
+    width: 100%;
+  }
+
+  .sig-quick-keys {
+    padding-left: 0;
+  }
 }
 
 /* Modal */

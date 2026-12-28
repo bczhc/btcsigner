@@ -766,12 +766,11 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               </div>
               <div v-for="(item, si) in inp.scriptSigItems" :key="si" class="mini-row" style="gap: 6px">
                 <template v-if="isSigPlaceholder(item)">
-                  <div class="row" style="flex-wrap: nowrap; align-items: center; gap: 6px">
-                    <span class="muted mono" style="width: 26px">#{{ si }}</span>
-                    <span class="badge badge-green">@sig</span>
+                  <div class="sig-slot-row">
+                    <span class="muted mono stack-idx">#{{ si }}</span>
+                    <span class="badge badge-green sig-slot-badge">@sig</span>
                     <input
-                      class="input input-sm mono"
-                      style="flex: 1; min-width: 0"
+                      class="input input-sm mono sig-slot-pubkey"
                       placeholder="签名者公钥 hex (33B 压缩 / 65B 非压缩)"
                       :value="parseSigPlaceholderUi(item)?.pubkey ?? ''"
                       @input="
@@ -781,8 +780,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                       "
                     />
                     <select
-                      class="select input-sm"
-                      style="width: auto"
+                      class="select input-sm sig-slot-sighash"
                       :value="parseSigPlaceholderUi(item)?.sighashSym ?? ''"
                       @change="
                         updateSigSlotPart(inp.id, 'scriptSigItems', si, item, {
@@ -794,9 +792,14 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                         {{ opt.label }}
                       </option>
                     </select>
-                    <button class="btn btn-sm btn-danger" @click="removeScriptSigItem(inp.id, si)">×</button>
+                    <button
+                      class="btn btn-sm btn-danger sig-slot-del"
+                      @click="removeScriptSigItem(inp.id, si)"
+                    >
+                      ×
+                    </button>
                   </div>
-                  <div v-if="loadedPubkeys.length > 0" class="row" style="gap: 6px; padding-left: 32px">
+                  <div v-if="loadedPubkeys.length > 0" class="row sig-quick-keys">
                     <span class="muted" style="font-size: 12.5px">快速选 Key：</span>
                     <button
                       v-for="kp in loadedPubkeys"
@@ -813,10 +816,11 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                   </div>
                 </template>
                 <template v-else>
-                  <div class="row" style="flex-wrap: nowrap; align-items: center">
-                    <span class="muted mono" style="width: 26px">#{{ si }}</span>
+                  <div class="stack-hex-row">
+                    <span class="muted mono stack-idx">#{{ si }}</span>
                     <input
                       class="input input-sm mono"
+                      style="flex: 1; min-width: 0"
                       :value="item"
                       @input="updateScriptSigItem(inp.id, si, ($event.target as HTMLInputElement).value)"
                     />
@@ -848,12 +852,11 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
             </div>
             <div v-for="(w, wi) in inp.witness" :key="wi" class="mini-row" style="gap: 6px">
               <template v-if="isSigPlaceholder(w)">
-                <div class="row" style="flex-wrap: nowrap; align-items: center; gap: 6px">
-                  <span class="muted mono" style="width: 26px">#{{ wi }}</span>
-                  <span class="badge badge-green">@sig</span>
+                <div class="sig-slot-row">
+                  <span class="muted mono stack-idx">#{{ wi }}</span>
+                  <span class="badge badge-green sig-slot-badge">@sig</span>
                   <input
-                    class="input input-sm mono"
-                    style="flex: 1; min-width: 0"
+                    class="input input-sm mono sig-slot-pubkey"
                     placeholder="签名者压缩公钥 hex (33B，02/03 开头)"
                     :value="parseSigPlaceholderUi(w)?.pubkey ?? ''"
                     @input="
@@ -863,8 +866,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                     "
                   />
                   <select
-                    class="select input-sm"
-                    style="width: auto"
+                    class="select input-sm sig-slot-sighash"
                     :value="parseSigPlaceholderUi(w)?.sighashSym ?? ''"
                     @change="
                       updateSigSlotPart(inp.id, 'witness', wi, w, {
@@ -876,9 +878,14 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                       {{ opt.label }}
                     </option>
                   </select>
-                  <button class="btn btn-sm btn-danger" @click="removeWitnessItem(inp.id, wi)">×</button>
+                  <button
+                    class="btn btn-sm btn-danger sig-slot-del"
+                    @click="removeWitnessItem(inp.id, wi)"
+                  >
+                    ×
+                  </button>
                 </div>
-                <div v-if="loadedPubkeys.length > 0" class="row" style="gap: 6px; padding-left: 32px">
+                <div v-if="loadedPubkeys.length > 0" class="row sig-quick-keys">
                   <span class="muted" style="font-size: 12.5px">快速选 Key：</span>
                   <button
                     v-for="kp in loadedPubkeys"
@@ -895,10 +902,11 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                 </div>
               </template>
               <template v-else>
-                <div class="row" style="flex-wrap: nowrap; align-items: center">
-                  <span class="muted mono" style="width: 26px">#{{ wi }}</span>
+                <div class="stack-hex-row">
+                  <span class="muted mono stack-idx">#{{ wi }}</span>
                   <input
                     class="input input-sm mono"
+                    style="flex: 1; min-width: 0"
                     :value="w"
                     @input="updateWitnessItem(inp.id, wi, ($event.target as HTMLInputElement).value)"
                   />

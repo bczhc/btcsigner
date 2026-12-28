@@ -2164,7 +2164,11 @@ impl App {
         if self.review_part > 0 {
             let _ = write!(&mut l0, "Sign: {}  Part: {}", self.review_sign, self.review_part);
         } else if self.review_script > 0 {
-            let _ = write!(&mut l0, "Sign: {} ({} scr)", self.review_sign, self.review_script);
+            let _ = write!(
+                &mut l0,
+                "Sign: {} ({} script)",
+                self.review_sign, self.review_script
+            );
         } else {
             let _ = write!(&mut l0, "Sign: {}   Keep: {}", self.review_sign, self.review_keep);
         }
@@ -2202,6 +2206,8 @@ impl App {
             let mut lt = String::<24>::new();
             let _ = write!(&mut lt, "LockTime: {}", self.review_lock_time);
             ui::text_small(display, lt.as_str(), 2, 41);
+        } else if self.review_part > 0 || self.review_script > 0 {
+            ui::text_small(display, "All keys matched", 2, 41);
         } else {
             ui::text_small(display, "No-key: 0 (all matched)", 2, 41);
         }
