@@ -13,7 +13,7 @@ Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `e
 - **收（IR）**：GP5 接收未签名交易 JSON（NEC 红外分包协议见下）；签名前在屏幕依次核对 SHA-256、输入/输出与匹配统计、总金额与矿工费（溢出或输出大于输入直接拒绝）。
 - **管 key（Morse + Per-key Passphrase）**：
   - 通过 GP9 直键按莫尔斯（20 WPM）录入 12 词 BIP39 助记词（录入完成校验 4-bit BIP39 checksum，输错可按 BACK 保留已输词回改）。
-  - Flash 末尾两个 4 KiB 扇区轮换保存助记词词表索引（最多 8 把），使用 SHA-256 校验。口令及派生私钥仅在内存中使用。升级前请备份并阅读 [FLASH.md](FLASH.md)。
+  - Flash 末尾 16 KiB 分给主网和 Testnet4，每网各有两个 4 KiB 扇区轮换保存最多 8 组助记词，使用 SHA-256 校验。切网会重新上锁。旧版共享列表需手动分网重新导入，首次在主网保存到 Flash 会替换整个旧列表。口令及派生私钥仅在内存中使用。升级前请备份并阅读 [FLASH.md](FLASH.md)。
   - 解锁后可查看该 key 的 P2WPKH 地址二维码（NEXT）；删除需进入二维码页后再按 NEXT 并连按 3 次 NEXT 确认。
 - **签**：支持 P2WPKH、P2PKH、P2TR key path 和 P2SH / P2WSH 系列 `@sig` 模板。签名和透传规则见[架构说明](../ARCH.md)。
 - **出（QR）**：签名结果以 **QR 分片**轮播输出（配合 `../pico-android-helper/` 扫码重组），不开启 USB 数据枚举。

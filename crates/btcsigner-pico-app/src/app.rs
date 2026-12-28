@@ -76,11 +76,8 @@ const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, delete
 const TOOLS_MENU_ITEMS: usize = 4; // Network, Key Generator, Lock & Wipe, About
 const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
 
-/// Persistent mnemonic storage backend (RP2040 Flash sector on Pico; local file or
-/// in-memory store on PC simulator).
-pub trait KeyStore {
-    fn save_keys(&mut self, keys: &[[u16; MNEMONIC_WORDS]]) -> core::result::Result<(), ()>;
-}
+pub use crate::journal::KeyStore;
+use crate::journal::{Fault, LoadStatus, Words};
 
 /// Side-effects returned by `App` input methods for the platform shell to execute.
 #[derive(Default)]
@@ -127,6 +124,7 @@ pub enum Ui {
     Signed,
     Qr,
     Tools,
+    ConfirmSwitch,
     About,
     KeyGenEntropy,
     KeyGenShow,
@@ -210,12 +208,12 @@ impl KeyEntry {
     }
 
     fn clear_derived(&mut self) {
-        if let Some(mut d) = self.derived.take() {
-            zeroize_bytes(&mut d.secret);
-        }
+        // Drop in place so DerivedKey::drop wipes the stored secret.
+        self.derived = None;
     }
 
     fn zeroize_words(&mut self) {
+        zeroize_string(&mut self.label);
         for w in self.words.iter_mut() {
             unsafe {
                 core::ptr::write_volatile(w, 0);
@@ -333,7 +331,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(initial_keys: &[[u16; MNEMONIC_WORDS]]) -> Self {
+    pub fn boot(network: Network, store: &mut dyn KeyStore) -> core::result::Result<Self, Fault> {
+        let (keys, status) = store.load_keys(network)?;
+        let mut app = Self::new(keys);
+        app.network = network;
+        app.show_load_status(status);
+        Ok(app)
+    }
+
+    fn new(initial_keys: &[Words]) -> Self {
         let mut keys = Vec::new();
         for &w in initial_keys.iter().take(MAX_KEYS) {
             let _ = keys.push(KeyEntry::from_words(w));
@@ -564,9 +570,12 @@ impl App {
     /// Wipe all unlocked private keys, ephemeral RAM-only keys, passphrase, Morse
     /// word buffer, keygen buffers, and signed transaction bytes.
     pub fn wipe_secrets(&mut self) {
+        // Clear secrets before removing any entry shifts the remaining keys.
+        for key in &mut self.keys {
+            key.clear_derived();
+        }
         let mut i = 0;
         while i < self.keys.len() {
-            self.keys[i].clear_derived();
             if self.keys[i].ephemeral {
                 self.keys[i].zeroize_words();
                 self.keys.remove(i);
@@ -667,10 +676,11 @@ impl App {
     }
 
     /// Soft-reset in place (used by PC simulator when handling `request_reset`).
-    pub fn soft_reset(&mut self) {
-        let saved = self.key_words();
+    pub fn soft_reset(&mut self, store: &mut dyn KeyStore) -> core::result::Result<(), Fault> {
         self.wipe_secrets();
-        *self = Self::new(&saved);
+        self.clear_key_list();
+        *self = Self::boot(Network::Bitcoin, store)?;
+        Ok(())
     }
 
     /// Directly inject an unsigned transaction JSON payload into `FrameRx` (for
@@ -710,7 +720,7 @@ impl App {
         }
         let mut all_words = self.key_words();
         all_words.push(indices).map_err(|_| "key list full")?;
-        store.save_keys(&all_words).map_err(|_| "flash save failed")?;
+        store.save_keys(self.network, &all_words).map_err(|_| "flash save failed")?;
         self.keys
             .push(KeyEntry::from_words(indices))
             .map_err(|_| "key list full")?;
@@ -1109,23 +1119,53 @@ impl App {
         }
     }
 
-    pub fn toggle_network(&mut self) {
-        self.network = if self.network == Network::Bitcoin {
+    fn clear_key_list(&mut self) {
+        for key in &mut self.keys {
+            key.zeroize_words();
+        }
+        self.keys.clear();
+        self.key_cursor = 0;
+        self.key_menu_cursor = 0;
+        self.key_info_kind = 0;
+        self.key_info_qr = false;
+        self.confirm_count = 0;
+    }
+
+    fn toggle_network(&mut self, store: &mut dyn KeyStore) {
+        let next = if self.network == Network::Bitcoin {
             Network::Testnet4
         } else {
             Network::Bitcoin
         };
-        self.recompute_addresses();
+        self.wipe_secrets();
+        self.reset_passphrase();
+        self.rx.reset();
+        self.rx_errors = None;
+        let Ok((words, status)) = store.load_keys(next) else {
+            // Both the backend and the UI keep the old selection, now locked.
+            self.set_done("SWITCH FAILED", "Flash read error", "Network unchanged");
+            return;
+        };
+        self.clear_key_list();
+        self.network = next;
+        for &entry in words {
+            let _ = self.keys.push(KeyEntry::from_words(entry));
+        }
+        self.ui = Ui::Tools;
+        self.show_load_status(status);
     }
 
-    fn recompute_addresses(&mut self) {
-        let net = self.network;
-        for k in self.keys.iter_mut() {
-            if let Some(d) = k.derived.as_mut() {
-                if let Ok(updated) = DerivedKey::from_secret(d.secret, net) {
-                    *d = updated;
-                }
+    fn show_load_status(&mut self, status: LoadStatus) {
+        match status {
+            LoadStatus::Normal => {}
+            LoadStatus::Recovered => {
+                self.set_done("FLASH RECOVERED", "Check keys & backups", "One slot invalid")
             }
+            LoadStatus::Legacy => self.set_done(
+                "OLD KEY FORMAT",
+                "Reimport from backup",
+                "MAIN save erases old data",
+            ),
         }
     }
 
@@ -1152,12 +1192,8 @@ impl App {
         zeroize_string(&mut self.passphrase);
     }
 
-    pub fn flash_notice(&mut self, recovered: bool) {
-        if recovered {
-            self.set_done("FLASH RECOVERED", "Check keys & backups", "One slot invalid");
-        } else {
-            self.set_done("FLASH ERROR", "Storage unavailable", "OK reboot / GP4 USB");
-        }
+    pub fn flash_error(&mut self) {
+        self.set_done("FLASH ERROR", "Storage unavailable", "OK reboot / GP4 USB");
     }
 
     fn set_done(&mut self, title: &str, l0: &str, l1: &str) {
@@ -1182,6 +1218,7 @@ impl App {
             | Ui::HighFeeWarn
             | Ui::About
             | Ui::KeyGenShow
+            | Ui::ConfirmSwitch
             | Ui::KeyConfirm
             | Ui::BadMnemonic
             | Ui::ComputingUnlock
@@ -1214,7 +1251,11 @@ impl App {
             Ui::Tools => {
                 match self.tools_cursor {
                     0 => {
-                        self.toggle_network();
+                        if self.keys.iter().any(|key| key.ephemeral) {
+                            self.ui = Ui::ConfirmSwitch;
+                        } else {
+                            self.toggle_network(store);
+                        }
                         res.redraw = true;
                     }
                     1 => {
@@ -1279,7 +1320,7 @@ impl App {
                         let words = self.keygen_words;
                         let mut all_words = self.key_words();
                         let _ = all_words.push(words);
-                        if store.save_keys(&all_words).is_err() {
+                        if store.save_keys(self.network, &all_words).is_err() {
                             self.clear_keygen_buffers();
                             self.set_done("FLASH ERROR", "Failed to save keys", "Reboot & check keys");
                         } else {
@@ -1534,7 +1575,7 @@ impl App {
                 }
                 res.redraw = true;
             }
-            Ui::About => {
+            Ui::About | Ui::ConfirmSwitch => {
                 self.ui = Ui::Tools;
                 res.redraw = true;
             }
@@ -1700,6 +1741,10 @@ impl App {
                 self.ui = Ui::Confirm;
                 res.redraw = true;
             }
+            Ui::ConfirmSwitch => {
+                self.toggle_network(store);
+                res.redraw = true;
+            }
             Ui::Tools => {
                 if self.tools_cursor + 1 < TOOLS_MENU_ITEMS {
                     self.tools_cursor += 1;
@@ -1775,7 +1820,7 @@ impl App {
                                 let _ = all_words.push(k.words);
                             }
                         }
-                        if store.save_keys(&all_words).is_err() {
+                        if store.save_keys(self.network, &all_words).is_err() {
                             self.set_done(
                                 "FLASH ERROR",
                                 "Failed to save keys",
@@ -1822,7 +1867,7 @@ impl App {
                     }
                     let mut all_words = self.key_words();
                     let _ = all_words.push(indices);
-                    if store.save_keys(&all_words).is_err() {
+                    if store.save_keys(self.network, &all_words).is_err() {
                         self.set_done("FLASH ERROR", "Failed to save keys", "Reboot & check keys");
                         res.redraw = true;
                         return res;
@@ -2035,6 +2080,12 @@ impl App {
             Ui::Signed => self.render_signed(display),
             Ui::Qr => self.render_qr(display),
             Ui::Tools => self.render_tools(display),
+            Ui::ConfirmSwitch => {
+                ui::begin_frame(display, "SWITCH NETWORK?", self.net_badge());
+                ui::text_body_center(display, "Discard RAM keys?", 18);
+                ui::text_small_center(display, "Locks all other keys", 34);
+                ui::draw_footer(display, "<CANCEL", "", "SWITCH>");
+            }
             Ui::About => self.render_about(display),
             Ui::KeyGenEntropy => self.render_keygen_entropy(display),
             Ui::KeyGenShow => self.render_keygen_show(display),
@@ -2441,7 +2492,7 @@ impl App {
     }
 
     fn render_done<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
-        ui::begin_frame(display, self.done_title.as_str(), "");
+        ui::begin_frame(display, self.done_title.as_str(), self.net_badge());
         if !self.done_lines[0].is_empty() {
             ui::text_body_center(display, self.done_lines[0].as_str(), 20);
         }
@@ -2724,7 +2775,7 @@ impl App {
     }
 
     fn render_keygen_save<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
-        ui::begin_frame(display, "SAVE NEW KEY?", "BIP39");
+        ui::begin_frame(display, "SAVE NEW KEY?", self.net_badge());
         for idx in 0..KEYGEN_SAVE_ITEMS {
             let y = 14 + (idx as i32) * 13;
             let selected = idx == self.keygen_save_cursor;
@@ -2750,7 +2801,7 @@ impl App {
 
     fn render_keys<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         let mut badge = String::<12>::new();
-        let _ = write!(&mut badge, "{}/{}", self.keys.len(), MAX_KEYS);
+        let _ = write!(&mut badge, "{} {}/{}", self.net_badge(), self.keys.len(), MAX_KEYS);
         ui::begin_frame(display, "KEY MANAGER", badge.as_str());
 
         let num = self.keys.len();
@@ -2935,7 +2986,7 @@ impl App {
 
         let mut title = String::<16>::new();
         let _ = write!(&mut title, "WORD {}/{}", self.idx + 1, MNEMONIC_WORDS);
-        ui::begin_frame(display, title.as_str(), "MORSE");
+        ui::begin_frame(display, title.as_str(), self.net_badge());
 
         let mut l1: String<32> = String::new();
         if cur.is_empty() {
@@ -2987,7 +3038,7 @@ impl App {
     }
 
     fn render_confirm_delete<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
-        ui::begin_frame(display, "! DELETE KEY !", "");
+        ui::begin_frame(display, "! DELETE KEY !", self.net_badge());
         let mut step = String::<24>::new();
         let _ = write!(&mut step, "Press NEXT x{}", self.confirm_count);
         ui::text_body_center(display, step.as_str(), 20);
@@ -3427,22 +3478,37 @@ mod tests {
     use btcsigner_core::model::{TxInJson, TxOutJson};
     use btcsigner_core::script::{build_op_return, P2A_SCRIPT_BYTES};
 
+    #[derive(Default)]
     struct MemStore {
-        saved: Vec<[u16; MNEMONIC_WORDS], MAX_KEYS>,
+        main: crate::journal::Keys,
+        test: crate::journal::Keys,
+        fail_load: bool,
     }
 
     impl MemStore {
         fn new() -> Self {
-            Self { saved: Vec::new() }
+            Self::default()
+        }
+
+        fn list(&mut self, network: Network) -> &mut crate::journal::Keys {
+            match network {
+                Network::Bitcoin => &mut self.main,
+                Network::Testnet4 => &mut self.test,
+                _ => panic!("unsupported network"),
+            }
         }
     }
 
     impl KeyStore for MemStore {
-        fn save_keys(&mut self, keys: &[[u16; MNEMONIC_WORDS]]) -> core::result::Result<(), ()> {
-            self.saved.clear();
-            for &k in keys {
-                self.saved.push(k).map_err(|_| ())?;
+        fn load_keys(&mut self, network: Network) -> core::result::Result<(&[Words], LoadStatus), Fault> {
+            if self.fail_load {
+                return Err(Fault::Io);
             }
+            Ok((self.list(network), LoadStatus::Normal))
+        }
+
+        fn save_keys(&mut self, network: Network, keys: &[Words]) -> core::result::Result<(), Fault> {
+            *self.list(network) = Vec::from_slice(keys).map_err(|_| Fault::InvalidKeys)?;
             Ok(())
         }
     }
@@ -3451,6 +3517,70 @@ mod tests {
         let mut idx = [0u16; 12];
         idx[11] = wordlist::word_to_index("about").unwrap();
         idx
+    }
+
+    #[test]
+    fn switch_locks_keys_confirms_ram_discard_and_scopes_deletion() {
+        let mut store = MemStore::new();
+        let mut app = App::boot(Network::Bitcoin, &mut store).unwrap();
+        let main = abandon_indices();
+        let test = bip39::entropy_to_indices_12(&[11; 16]);
+        app.add_mnemonic_indices(main, &mut store).unwrap();
+        app.unlock_key_direct(0, "pass").unwrap();
+        app.ui = Ui::Tools;
+        app.handle_ok(&mut store);
+        assert_eq!(app.network(), Network::Testnet4);
+        assert_eq!(app.key_count(), 0);
+        assert_eq!(app.unlocked_count(), 0);
+
+        for (cursor, words) in [(0, test), (1, bip39::entropy_to_indices_12(&[12; 16]))] {
+            app.keygen_words = words;
+            app.keygen_save_cursor = cursor;
+            app.ui = Ui::KeyGenSave;
+            app.handle_ok(&mut store);
+            assert_eq!(app.ui(), Ui::KeyDetail);
+        }
+        assert_eq!(store.test.as_slice(), &[test]);
+        app.unlock_key_direct(1, "").unwrap();
+        app.ui = Ui::Tools;
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::ConfirmSwitch);
+        app.handle_back();
+        assert_eq!(app.network(), Network::Testnet4);
+        assert_eq!(app.key_count(), 2);
+        assert_eq!(app.unlocked_count(), 1);
+
+        app.handle_ok(&mut store);
+        app.handle_next(&mut store);
+        assert_eq!(app.network(), Network::Bitcoin);
+        assert_eq!(app.key_words().as_slice(), &[main]);
+        assert_eq!(app.key_cursor, 0);
+        assert_eq!(app.unlocked_count(), 0);
+        app.handle_ok(&mut store);
+        assert_eq!(app.network(), Network::Testnet4);
+        assert_eq!(app.key_count(), 1);
+        assert_eq!(app.key_words().as_slice(), &[test]);
+        app.ui = Ui::KeyConfirm;
+        app.confirm_count = 1;
+        app.handle_next(&mut store);
+        assert!(store.test.is_empty());
+        assert_eq!(store.main.as_slice(), &[main]);
+    }
+
+    #[test]
+    fn failed_switch_keeps_original_network_locked() {
+        let mut store = MemStore::new();
+        let mut app = App::boot(Network::Bitcoin, &mut store).unwrap();
+        app.add_mnemonic_indices(abandon_indices(), &mut store).unwrap();
+        app.unlock_key_direct(0, "").unwrap();
+        store.fail_load = true;
+        app.ui = Ui::Tools;
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::Done);
+        assert_eq!(app.network(), Network::Bitcoin);
+        assert_eq!(app.unlocked_count(), 0);
+        assert_eq!(app.key_words().as_slice(), &[abandon_indices()]);
+        assert!(store.test.is_empty());
     }
 
     #[test]
@@ -3924,7 +4054,7 @@ mod tests {
         app.handle_ok(&mut store);
         assert_eq!(app.ui(), Ui::KeyDetail);
         assert_eq!(app.key_count(), 1);
-        assert_eq!(store.saved.len(), 0);
+        assert_eq!(store.main.len(), 0);
         assert_eq!(app.key_words().len(), 0);
 
         // Unlock ephemeral key and test High-Fee warning flow

@@ -111,7 +111,7 @@ cargo run -p pico-sim -- --config crates/pico-sim/demos/demo-config.json --scrip
 
 ## 安全说明
 
-- **升级前备份**。Pico 末尾 8 KiB 改为双扇区存储，支持读取旧版 BTCM。保存后请勿直接降级。恢复和异常提示见 [FLASH.md](pico/FLASH.md)。
+- **升级前备份**。Pico 末尾 16 KiB 分给主网和 Testnet4，各可存 8 组助记词。切网会重新上锁。旧版共享列表需手动分网重新导入，**首次在主网保存到 Flash 会替换整个旧列表**。请勿直接降级。恢复和异常提示见 [FLASH.md](pico/FLASH.md)。
 
 - **离线逐条核对**：128×64 屏幕已支持逐条展示每笔输出的完整地址、金额、归属标识（`SELF`/`EXT`）及高危告警（高手续费、高额 P2A、烧币 `OP_RETURN`、非 `SIGHASH_ALL`、`nLockTime`），仍建议结合回填热端后的二次解码核对形成双重保险。
 - **物理防提取依赖口令**：持久化助记词存储在 Pico 闪存中，物理接触设备理论上可读取闪存；因此持久钥匙的资产安全核心依赖足够强度的 BIP39 口令（Passphrase），高敏感临时场景也可选择 `RAM only` 模式。

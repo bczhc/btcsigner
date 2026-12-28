@@ -14,9 +14,9 @@
 | [btcsigner-core](crates/btcsigner-core/src/) | `no_std + alloc`。交易模型、脚本、地址、体积及费用估计、签名、补丁编解码和验签 |
 | [btcsigner-wasm](crates/btcsigner-wasm/src/) 和 [web](web/) | wasm-bindgen 接口、脚本编辑器、Vue 页面、网络请求及广播 |
 | [CLI](src/) | 本机签名、摘要、密钥及地址工具 |
-| [btcsigner-pico-app](crates/btcsigner-pico-app/src/) | 共享状态机、按键、莫尔斯、红外解码、助记词、签名确认、OLED 绘制、QR 分片和双扇区存储逻辑 |
+| [btcsigner-pico-app](crates/btcsigner-pico-app/src/) | 共享状态机、按键、莫尔斯、红外解码、助记词、签名确认、OLED 绘制、QR 分片和分网络的双扇区存储逻辑 |
 | [pico](pico/) | 独立 Cargo 工程。Embassy 驱动 RP2040 的 GPIO、ADC、ROSC、I²C 和 Flash，见[设备手册](pico/MANUAL.md)及[存储格式](pico/FLASH.md) |
-| [pico-sim](crates/pico-sim/) | SDL2 和无头脚本驱动同一应用，替代硬件输入、时钟和显示。模拟器的持久化文件仍用单份 BTCM 格式 |
+| [pico-sim](crates/pico-sim/) | SDL2 和无头脚本驱动同一应用，替代硬件输入、时钟和显示。模拟器与固件共用存储逻辑，16 KiB 映像内主网和 Testnet4 各占两扇区，各可存 8 组助记词 |
 | [pico-android-helper](pico-android-helper/) | Android 红外发送、补发、扫码与分片重组。独立实现传输协议 |
 
 根工作区包含 CLI、核心库、WASM、共享应用和模拟器。测试与构建命令见 [README](README.md#桌面模拟器与构建验证)。

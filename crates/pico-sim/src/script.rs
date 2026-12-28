@@ -11,7 +11,7 @@ use std::path::Path;
 
 use bitcoin::Network;
 use btcsigner_core::model::TxJson;
-use btcsigner_pico_app::app::{App, KeyStore, StepResult};
+use btcsigner_pico_app::app::{App, StepResult};
 use btcsigner_pico_app::morse;
 use embedded_graphics::geometry::Size;
 use embedded_graphics::pixelcolor::BinaryColor;
@@ -19,13 +19,13 @@ use embedded_graphics::prelude::DrawTarget;
 use embedded_graphics_simulator::{OutputSettings, SimulatorDisplay};
 use sha2::{Digest, Sha256};
 
-use crate::{load_tx_file, sample_os_entropy, sample_sim_adc_entropy, LoadedTx};
+use crate::{load_tx_file, sample_os_entropy, sample_sim_adc_entropy, LoadedTx, SimStore};
 
 const IR_CHUNK: usize = 31;
 
 struct Runner<'a> {
     app: &'a mut App,
-    store: &'a mut dyn KeyStore,
+    store: &'a mut SimStore,
     playlist: &'a mut [LoadedTx],
     display: SimulatorDisplay<BinaryColor>,
     output_settings: &'a OutputSettings,
@@ -35,7 +35,7 @@ struct Runner<'a> {
 impl<'a> Runner<'a> {
     fn new(
         app: &'a mut App,
-        store: &'a mut dyn KeyStore,
+        store: &'a mut SimStore,
         playlist: &'a mut [LoadedTx],
         output_settings: &'a OutputSettings,
     ) -> Self {
@@ -54,6 +54,7 @@ impl<'a> Runner<'a> {
     }
 
     fn apply_step(&mut self, step: StepResult) {
+        crate::check_flash(self.store);
         if let Some((hex, txid)) = step.signed_log {
             println!("[script] signed txid={txid}");
             if txid != "PARTIAL" {
@@ -81,15 +82,7 @@ impl<'a> Runner<'a> {
             }
         }
         if step.request_reset {
-            self.app.soft_reset();
-            let mut reseed = [0u8; 32];
-            sample_os_entropy(&mut reseed);
-            self.app.feed_entropy(&reseed);
-            let mut adc_reseed = [0u16; 5];
-            for _ in 0..4 {
-                sample_sim_adc_entropy(&mut adc_reseed);
-                self.app.feed_adc_entropy(&adc_reseed);
-            }
+            crate::reset_device(self.app, self.store);
             self.now_us += 200_000;
             let _ = self.app.tick_idle(self.now_us);
             self.app.render(&mut self.display);
@@ -469,7 +462,7 @@ impl<'a> Runner<'a> {
 pub fn run_script(
     script_arg: &str,
     app: &mut App,
-    store: &mut dyn KeyStore,
+    store: &mut SimStore,
     playlist: &mut [LoadedTx],
     output_settings: &OutputSettings,
 ) -> Result<(), String> {

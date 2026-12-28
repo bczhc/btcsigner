@@ -6,8 +6,13 @@ use std::{
 };
 
 fn simulate(mode: &str, script: &str) -> (Vec<Value>, String) {
+    simulate_with(&[mode], script)
+}
+
+fn simulate_with(args: &[&str], script: &str) -> (Vec<Value>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pico-sim"))
-        .args([mode, "--script", "-"])
+        .args(args)
+        .args(["--script", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -27,6 +32,109 @@ fn simulate(mode: &str, script: &str) -> (Vec<Value>, String) {
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
     (states, log)
+}
+
+#[test]
+fn flash_is_separate_across_switch_reset_and_process_restart() {
+    use btcsigner_pico_app::{bip39, wordlist};
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("btcsigner-flash-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let flash = dir.join("flash.bin");
+    let cfg = dir.join("config.json");
+    let args = [
+        "--flash",
+        flash.to_str().unwrap(),
+        "--config",
+        cfg.to_str().unwrap(),
+    ];
+    let configure = |network: &str, range: std::ops::Range<u8>| {
+        let keys: Vec<_> = range
+            .map(|i| {
+                let mnemonic = bip39::entropy_to_indices_12(&[i; 16])
+                    .map(|idx| wordlist::index_to_word(idx).unwrap())
+                    .join(" ");
+                serde_json::json!({"mnemonic": mnemonic, "unlock": i == 0 || i == 8})
+            })
+            .collect();
+        fs::write(
+            &cfg,
+            serde_json::json!({"network": network, "keys": keys}).to_string(),
+        )
+        .unwrap();
+    };
+    configure("mainnet", 0..1);
+    let (s, _) = simulate_with(&args, "state\nhold back 900\npress ok\nstate\n");
+    assert_eq!(s[0]["unlocked"], 1);
+    assert_eq!(s[1]["network"], "testnet4");
+    assert_eq!(s[1]["keys"], 0);
+    assert_eq!(s[1]["unlocked"], 0);
+    let first = fs::read(&flash).unwrap();
+    assert_eq!(first.len(), 16384);
+
+    configure("testnet4", 8..16);
+    let (s, _) = simulate_with(
+        &args,
+        "state\nhold ok 900\nstate\nhold back 900\npress ok\nstate\n",
+    );
+    assert_eq!(s[0]["keys"], 8);
+    assert_eq!(s[0]["unlocked"], 1);
+    assert_eq!(s[1]["network"], "mainnet");
+    assert_eq!(s[1]["keys"], 1);
+    assert_eq!(s[1]["unlocked"], 0);
+    assert_eq!(s[2]["network"], "testnet4");
+    assert_eq!(s[2]["keys"], 8);
+    assert_eq!(s[2]["unlocked"], 0);
+    let second = fs::read(&flash).unwrap();
+    assert_eq!(first[8192..], second[8192..]);
+
+    configure("mainnet", 1..8);
+    let (s, _) = simulate_with(&args, "state\nhold back 900\npress ok\nstate\n");
+    assert_eq!(s[0]["keys"], 8);
+    assert_eq!(s[1]["keys"], 8);
+    assert_eq!(second[..8192], fs::read(&flash).unwrap()[..8192]);
+    fs::remove_file(flash).unwrap();
+    fs::remove_file(cfg).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn switched_device_cannot_sign_with_the_previous_networks_unlocked_key() {
+    let (s, log) = simulate(
+        "--demo",
+        "state\nhold back 900\npress ok\npress back\nir-send demos/01_basic.json\npress ok\npress next\nstate\npress next\nstate\npress ok\nstate\n",
+    );
+    assert_eq!(s[0]["network"], "mainnet");
+    assert_eq!(s[0]["unlocked"], 1);
+    assert_eq!(s[1]["network"], "testnet4");
+    assert_eq!(s[1]["keys"], 0);
+    assert_eq!(s[1]["ui"], "Summary");
+    assert_eq!(s[2]["ui"], "Summary");
+    assert_eq!(s[3]["ui"], "Keys");
+    assert!(s.iter().all(|state| state["patch"].is_null()));
+    assert!(!log.contains("signed_hex="));
+}
+
+#[test]
+fn old_simulator_file_is_refused_and_left_untouched() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("btcsigner-legacy-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let flash = dir.join("flash.bin");
+    let mut old = [0xff; 197];
+    old[..5].copy_from_slice(b"BTCM\x00");
+    fs::write(&flash, old).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pico-sim"))
+        .arg("--flash")
+        .arg(&flash)
+        .args(["--script", "-"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("new --flash path"));
+    assert_eq!(fs::read(&flash).unwrap(), old);
+    fs::remove_file(flash).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
 
 #[test]

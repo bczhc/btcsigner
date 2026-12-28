@@ -4,6 +4,7 @@
 //! Bitcoin signing, and 128x64 `embedded-graphics` renderer as the Pico hardware.
 
 mod script;
+mod storage;
 
 use std::collections::hash_map::RandomState;
 use std::fs;
@@ -17,9 +18,8 @@ use btcsigner_core::hex_util::encode_hex;
 use btcsigner_core::key::LoadedKey;
 use btcsigner_core::model::{TxInJson, TxJson, TxOutJson};
 use btcsigner_core::script::{build_op_return, P2A_SCRIPT_BYTES};
-use btcsigner_pico_app::app::{
-    App, KeyStore, StepResult, MAX_KEYS, MNEMONIC_WORDS, SCREEN_OFF_MICROS,
-};
+use btcsigner_pico_app::app::{App, StepResult, MNEMONIC_WORDS, SCREEN_OFF_MICROS};
+use btcsigner_pico_app::journal::Journal;
 use btcsigner_pico_app::bip39;
 use btcsigner_pico_app::wordlist;
 use embedded_graphics::geometry::Size;
@@ -31,84 +31,9 @@ use embedded_graphics_simulator::{
     Window,
 };
 use serde::Deserialize;
+use storage::SimFlash;
 
-const MAGIC: [u8; 4] = *b"BTCM";
-const WORDLIST_LEN: u16 = 2048;
-const ENTRY_SIZE: usize = MNEMONIC_WORDS * 2;
-const MAX_BUF: usize = 4 + 1 + MAX_KEYS * ENTRY_SIZE;
-
-struct FileKeyStore {
-    path: Option<PathBuf>,
-    keys: Vec<[u16; MNEMONIC_WORDS]>,
-}
-
-impl FileKeyStore {
-    fn open(path: Option<PathBuf>) -> Self {
-        let keys = path
-            .as_ref()
-            .and_then(|p| fs::read(p).ok())
-            .map(|bytes| decode_flash_buf(&bytes))
-            .unwrap_or_default();
-        Self { path, keys }
-    }
-
-    fn initial_keys(&self) -> &[[u16; MNEMONIC_WORDS]] {
-        &self.keys
-    }
-}
-
-impl KeyStore for FileKeyStore {
-    fn save_keys(&mut self, keys: &[[u16; MNEMONIC_WORDS]]) -> Result<(), ()> {
-        if keys.len() > MAX_KEYS {
-            return Err(());
-        }
-        self.keys = keys.to_vec();
-        if let Some(path) = &self.path {
-            let buf = encode_flash_buf(keys);
-            fs::write(path, buf).map_err(|_| ())?;
-        }
-        Ok(())
-    }
-}
-
-fn decode_flash_buf(buf: &[u8]) -> Vec<[u16; MNEMONIC_WORDS]> {
-    let mut keys = Vec::new();
-    if buf.len() < 5 || buf[..4] != MAGIC {
-        return keys;
-    }
-    let count = buf[4] as usize;
-    if count > MAX_KEYS || buf.len() < 5 + count * ENTRY_SIZE {
-        return keys;
-    }
-    for i in 0..count {
-        let base = 5 + i * ENTRY_SIZE;
-        let mut entry = [0u16; MNEMONIC_WORDS];
-        for w in 0..MNEMONIC_WORDS {
-            let idx = u16::from_le_bytes([buf[base + w * 2], buf[base + w * 2 + 1]]);
-            if idx >= WORDLIST_LEN {
-                return Vec::new();
-            }
-            entry[w] = idx;
-        }
-        keys.push(entry);
-    }
-    keys
-}
-
-fn encode_flash_buf(keys: &[[u16; MNEMONIC_WORDS]]) -> [u8; MAX_BUF] {
-    let mut buf = [0xFFu8; MAX_BUF];
-    buf[..4].copy_from_slice(&MAGIC);
-    buf[4] = keys.len() as u8;
-    for (i, entry) in keys.iter().enumerate() {
-        let base = 5 + i * ENTRY_SIZE;
-        for (w, &idx) in entry.iter().enumerate() {
-            let bytes = idx.to_le_bytes();
-            buf[base + w * 2] = bytes[0];
-            buf[base + w * 2 + 1] = bytes[1];
-        }
-    }
-    buf
-}
+type SimStore = Journal<SimFlash>;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -453,8 +378,8 @@ fn save_screen(
 fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     fs::create_dir_all(dir).expect("create dump dir");
     let mut display = SimulatorDisplay::<BinaryColor>::new(Size::new(128, 64));
-    let mut store = FileKeyStore::open(None);
-    let mut app = App::new(&[]);
+    let mut store = Journal::new(SimFlash::open(None).unwrap());
+    let mut app = App::boot(Network::Bitcoin, &mut store).unwrap();
 
     let idx = parse_mnemonic_12(
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
@@ -806,6 +731,33 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     save_screen(&app, &mut display, settings, dir, "36_confirm_large_btc.png");
 }
 
+fn seed_device(app: &mut App) {
+    let mut init_ent = [0u8; 32];
+    sample_os_entropy(&mut init_ent);
+    app.feed_entropy(&init_ent);
+    let mut init_adc = [0u16; 5];
+    for _ in 0..4 {
+        sample_sim_adc_entropy(&mut init_adc);
+        app.feed_adc_entropy(&init_adc);
+    }
+}
+
+fn reset_device(app: &mut App, store: &mut SimStore) {
+    if let Err(e) = app.soft_reset(store) {
+        eprintln!("error: cannot reload mainnet key storage after reset: {e:?}");
+        std::process::exit(2);
+    }
+    seed_device(app);
+}
+
+// As on the Pico, stop after a write with unknown commit status.
+fn check_flash(store: &SimStore) {
+    if store.needs_reopen() {
+        eprintln!("error: simulated flash write failed. Restart and check saved keys");
+        std::process::exit(2);
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -859,25 +811,29 @@ fn main() {
         args.flash_path.clone()
     };
 
-    let mut store = FileKeyStore::open(flash_path.clone());
-    let mut app = App::new(store.initial_keys());
-    let mut init_ent = [0u8; 32];
-    sample_os_entropy(&mut init_ent);
-    app.feed_entropy(&init_ent);
-    let mut init_adc = [0u16; 5];
-    for _ in 0..4 {
-        sample_sim_adc_entropy(&mut init_adc);
-        app.feed_adc_entropy(&init_adc);
-    }
+    // Select the network before reading any keys or importing config mnemonics.
+    let network = loaded_config
+        .as_ref()
+        .and_then(|(_, cfg)| cfg.network.as_deref())
+        .map_or(Ok(Network::Bitcoin), btcsigner_core::parse_network)
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        });
+    let flash = SimFlash::open(flash_path.as_deref()).unwrap_or_else(|e| {
+        eprintln!("error: cannot open simulated flash: {e}");
+        std::process::exit(2);
+    });
+    let mut store = Journal::new(flash);
+    let mut app = App::boot(network, &mut store).unwrap_or_else(|e| {
+        eprintln!("error: cannot read {network} key storage: {e:?}");
+        std::process::exit(2);
+    });
+    seed_device(&mut app);
 
     let mut playlist: Vec<LoadedTx> = Vec::new();
 
     if let Some((cfg_path, cfg)) = &loaded_config {
-        if let Some(net) = &cfg.network {
-            if net.eq_ignore_ascii_case("testnet4") && app.network() == Network::Bitcoin {
-                app.toggle_network();
-            }
-        }
         for k in &cfg.keys {
             match parse_mnemonic_12(&k.mnemonic) {
                 Ok(idx) => {
@@ -947,6 +903,7 @@ fn main() {
         }
     }
 
+    check_flash(&store);
     if let Some(pass) = &args.passphrase {
         if app.key_count() > 0 {
             if let Err(e) = app.unlock_key_direct(0, pass) {
@@ -1123,6 +1080,7 @@ fn main() {
         }
         step.merge(app.tick_morse(btn_morse, now_us));
         step.merge(app.poll_buttons(btn_back, btn_ok, btn_next, now_us, &mut store));
+        check_flash(&store);
         step.merge(app.tick_idle(now_us));
 
         if let Some((hex, txid)) = step.signed_log {
@@ -1159,15 +1117,7 @@ fn main() {
 
         if step.request_reset {
             thread::sleep(Duration::from_millis(200));
-            app.soft_reset();
-            let mut reseed = [0u8; 32];
-            sample_os_entropy(&mut reseed);
-            app.feed_entropy(&reseed);
-            let mut adc_reseed = [0u16; 5];
-            for _ in 0..4 {
-                sample_sim_adc_entropy(&mut adc_reseed);
-                app.feed_adc_entropy(&adc_reseed);
-            }
+            reset_device(&mut app, &mut store);
             btn_back = false;
             btn_ok = false;
             btn_next = false;

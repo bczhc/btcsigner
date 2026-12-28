@@ -53,7 +53,7 @@ async fn main(_spawner: Spawner) {
     let morse_pin = Input::new(p.PIN_9, Pull::Up);
     let btn_back = Input::new(p.PIN_1, Pull::Up);
     let btn_ok = Input::new(p.PIN_2, Pull::Up);
-    let btn_next = Input::new(p.PIN_3, Pull::Up);
+    let mut btn_next = Input::new(p.PIN_3, Pull::Up);
     let btn_bootsel = Input::new(p.PIN_4, Pull::Up);
 
     let mut i2c_config = i2c::Config::default();
@@ -66,20 +66,32 @@ async fn main(_spawner: Spawner) {
     _ = display.init().await;
 
     let storage = storage::Storage(Flash::new_blocking(p.FLASH));
-    let journal = match btcsigner_pico_app::journal::Journal::open(storage) {
-        Ok(journal) => journal,
-        Err(_) => {
-            // Fail closed. Never present unreadable storage as an empty wallet.
-            let mut app = App::new(&[]);
-            app.flash_notice(false);
-            app.render(&mut display);
-            let _ = display.flush().await;
-            wait_for_reboot(&btn_ok, &btn_bootsel).await
+    let mut flash = btcsigner_pico_app::journal::Journal::new(storage);
+    let mut network = bitcoin::Network::Bitcoin;
+    let mut app = loop {
+        if let Ok(app) = App::boot(network, &mut flash) {
+            break app;
         }
+        // A damaged mainnet pair must neither look empty nor force a network change.
+        let mainnet = network == bitcoin::Network::Bitcoin;
+        let badge = if mainnet { "MAIN" } else { "TEST4" };
+        btcsigner_pico::ui::begin_frame(&mut display, "FLASH ERROR", badge);
+        btcsigner_pico::ui::text_body_center(&mut display, "Storage unavailable", 18);
+        btcsigner_pico::ui::text_small_center(&mut display, "OK reboot / GP4 USB", 34);
+        if mainnet {
+            btcsigner_pico::ui::text_small_center(&mut display, "NEXT opens TEST4", 46);
+        }
+        let _ = display.flush().await;
+        if !mainnet {
+            wait_for_reboot(&btn_ok, &btn_bootsel).await;
+        }
+        embassy_futures::select::select(wait_for_reboot(&btn_ok, &btn_bootsel), async {
+            btn_next.wait_for_high().await;
+            btn_next.wait_for_low().await;
+            btn_next.wait_for_high().await;
+        }).await;
+        network = bitcoin::Network::Testnet4;
     };
-    let mut app = App::new(journal.keys());
-    if journal.recovered() { app.flash_notice(true); }
-    let mut flash = storage::FlashKeyStore(journal);
 
     // Multi-source hardware entropy collector: RP2040 ROSC ring-oscillator noise
     // interleaved with 5-channel 12-bit ADC noise (on-die thermal sensor + 3 floating
@@ -134,9 +146,9 @@ async fn main(_spawner: Spawner) {
         ));
 
         // A failed write may already have committed. Never sign with stale RAM state.
-        if flash.0.needs_reopen() {
+        if flash.needs_reopen() {
             app.wipe_secrets();
-            app.flash_notice(false);
+            app.flash_error();
             app.render(&mut display);
             let _ = display.flush().await;
             wait_for_reboot(&btn_ok, &btn_bootsel).await;
