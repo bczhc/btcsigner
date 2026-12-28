@@ -130,6 +130,8 @@ cargo run -p pico-sim -- --config crates/pico-sim/demos/demo-config.json --scrip
 
 ## 安全说明
 
+完整的安全评估、与商业硬件签名器的能力对照、硬件限制及个人长期囤币建议见：[SECURITY.md](SECURITY.md)。
+
 - **升级前备份**。Pico 预留 24 KiB，其中 8 KiB 保存设备设置，末尾 16 KiB 分给主网和 Testnet4，各可存 8 组助记词。切网会重新上锁。旧版共享列表需手动分网重新导入，**首次在主网保存到 Flash 会替换整个旧列表**。请勿直接降级。恢复和异常提示见 [FLASH.md](pico/FLASH.md)。
 
 - **离线逐条核对**：128×64 屏幕已支持逐条展示每笔输出的完整地址、金额、归属标识（`SELF`/`EXT`）及高危告警（高手续费、高额 P2A、烧币 `OP_RETURN`、非 `SIGHASH_ALL`、`nLockTime`），仍建议结合回填热端后的二次解码核对形成双重保险。
