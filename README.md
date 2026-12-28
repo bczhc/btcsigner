@@ -53,7 +53,7 @@
 
 完整 Pico 使用说明书见：[pico/MANUAL.md](pico/MANUAL.md)
 
-主页长按左键进入 `TOOLS → Morse Gap`，可调节助记词与口令输入的字符停顿时间。按中键保存，两个网络共用，重启后保留。
+主页长按左键进入 `TOOLS`，可调节并持久化保存 `Morse Gap`（莫尔斯停顿间隔）、`Brightness`（OLED 亮度）与 `OLED Refresh`（OLED 扫描刷新率）。按中键保存，两个网络共用，重启后保留。
 
 简短使用流程：
 

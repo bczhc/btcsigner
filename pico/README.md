@@ -13,7 +13,7 @@ Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `e
 - **收（IR）**：GP5 接收未签名交易 JSON（NEC 红外分包协议见下）；签名前在屏幕依次核对 SHA-256、输入/输出与匹配统计、总金额与矿工费（溢出或输出大于输入直接拒绝）。
 - **管 key（Morse + Per-key Passphrase）**：
   - 通过 GP9 直键按莫尔斯（20 WPM）录入 12 词 BIP39 助记词（录入完成校验 4-bit BIP39 checksum，输错可按 BACK 保留已输词回改）。
-  - 长按 BACK 进入 `TOOLS → Morse Gap` 可调整字符停顿间隔（180 至 1200 毫秒，默认 480 毫秒）。按 OK 保存到独立的 8 KiB 设置区，主网与 Testnet4 共用。
+  - 长按 BACK 进入 `TOOLS` 可调整并持久化保存设备设置到独立的 8 KiB 设置区（主网与 Testnet4 共用）：`Morse Gap`（字符停顿间隔 180~1200 ms，默认 480 ms）、`Brightness`（OLED 5 档亮度，默认 `NORMAL`）、`OLED Refresh`（OLED 面板扫描刷新率 ~70/~105/~125/~150 Hz，默认 ~105 Hz）。
   - Flash 末尾 16 KiB 分给主网和 Testnet4，每网各有两个 4 KiB 扇区轮换保存最多 8 组助记词，使用 SHA-256 校验。切网会重新上锁。旧版共享列表需手动分网重新导入，首次在主网保存到 Flash 会替换整个旧列表。口令及派生私钥仅在内存中使用。升级前请备份并阅读 [FLASH.md](FLASH.md)。
   - 解锁后可查看该 key 的 P2WPKH 地址二维码（NEXT）；删除需进入二维码页后再按 NEXT 并连按 3 次 NEXT 确认。
 - **签**：支持 P2WPKH、P2PKH、P2TR key path 和 P2SH / P2WSH 系列 `@sig` 模板。签名和透传规则见[架构说明](../ARCH.md)。

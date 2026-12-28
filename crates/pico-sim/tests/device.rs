@@ -133,6 +133,27 @@ fn morse_gap_persists_across_network_reset_and_restart_on_an_old_image() {
     assert_eq!(saved[..16384], old);
     let (s, _) = simulate_with(&args, "state\n");
     assert_eq!(s[0]["morseGapMs"], 720);
+    assert_eq!(s[0]["oledBrightness"], 2);
+    assert_eq!(s[0]["oledRefresh"], 1);
+    assert_eq!(s[0]["keys"], 1);
+
+    // Adjust Brightness (item 3 -> MAX = 4) and OLED Refresh (item 4 -> ~150Hz = 3),
+    // then verify persistence across network switch, reboot, and process restart.
+    let display_script = "hold back 900\npress next 3\npress ok\nstate\npress next 2\npress ok\nstate\npress next\npress ok\nstate\npress next 2\npress ok\nstate\nhold ok 900\nstate\n";
+    let (s, _) = simulate_with(&args, display_script);
+    assert_eq!(s[0]["ui"], "OledBrightness");
+    assert_eq!(s[1]["ui"], "Tools");
+    assert_eq!(s[1]["oledBrightness"], 4);
+    assert_eq!(s[2]["ui"], "OledRefresh");
+    assert_eq!(s[3]["ui"], "Tools");
+    assert_eq!(s[3]["oledRefresh"], 3);
+    assert_eq!(s[4]["oledBrightness"], 4);
+    assert_eq!(s[4]["oledRefresh"], 3);
+    assert_eq!(s[4]["morseGapMs"], 720);
+    let (s, _) = simulate_with(&args, "state\n");
+    assert_eq!(s[0]["oledBrightness"], 4);
+    assert_eq!(s[0]["oledRefresh"], 3);
+    assert_eq!(s[0]["morseGapMs"], 720);
     assert_eq!(s[0]["keys"], 1);
     fs::remove_file(flash).unwrap();
     fs::remove_dir(dir).unwrap();
@@ -258,5 +279,5 @@ fn oled_gallery_renders_distinct_screens() {
         fs::remove_file(path).unwrap();
     }
     fs::remove_dir(dir).unwrap();
-    assert!(images.len() >= 37);
+    assert!(images.len() >= 39);
 }

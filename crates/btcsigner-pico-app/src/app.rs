@@ -74,7 +74,7 @@ const KEYGEN_WAVE_CAP: usize = 27;
 const P2A_WARN_SATS: u64 = 1_000;
 
 const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, delete
-const TOOLS_MENU_ITEMS: usize = 5; // Network, Key Generator, Morse Gap, About, Lock & Wipe
+const TOOLS_MENU_ITEMS: usize = 7; // Network, Key Generator, Morse Gap, Brightness, OLED Refresh, About, Lock & Wipe
 const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
 
 pub use crate::journal::KeyStore;
@@ -94,6 +94,10 @@ pub struct StepResult {
     pub signed_log: Option<(AString, String<64>)>,
     /// OLED display power state transition (`Some(false)` = screen off, `Some(true)` = wake).
     pub display_power: Option<bool>,
+    /// OLED display brightness preset change (`0..=4`, live preview or saved).
+    pub display_brightness: Option<u8>,
+    /// OLED SSD1306 `0xD5` (`DisplayClockDiv`) register byte update (live preview or saved).
+    pub display_clock_div: Option<u8>,
 }
 
 impl StepResult {
@@ -106,6 +110,12 @@ impl StepResult {
         }
         if other.display_power.is_some() {
             self.display_power = other.display_power;
+        }
+        if other.display_brightness.is_some() {
+            self.display_brightness = other.display_brightness;
+        }
+        if other.display_clock_div.is_some() {
+            self.display_clock_div = other.display_clock_div;
         }
     }
 }
@@ -126,6 +136,8 @@ pub enum Ui {
     Qr,
     Tools,
     MorseGap,
+    OledBrightness,
+    OledRefresh,
     ConfirmSwitch,
     About,
     KeyGenEntropy,
@@ -298,6 +310,8 @@ pub struct App {
     morse_keyer: Keyer,
     settings: Settings,
     pending_gap: u8,
+    pending_brightness: u8,
+    pending_refresh: u8,
     morse_deb: Debouncer,
     seq: String<16>,
     seq_overflow: bool,
@@ -401,6 +415,8 @@ impl App {
             morse_keyer: Keyer::new(WPM, KeyerMode::Straight),
             settings: Settings::default(),
             pending_gap: Settings::default().morse_gap_units,
+            pending_brightness: Settings::default().oled_brightness,
+            pending_refresh: Settings::default().oled_refresh,
             morse_deb: Debouncer::new(),
             seq: String::new(),
             seq_overflow: false,
@@ -553,13 +569,14 @@ impl App {
         self.hw_adc_transitions = 0;
     }
 
-    /// Periodic ~8 FPS ambient refresh trigger for the live KeyGen entropy matrix while
-    /// hardware ROSC/ADC noise streams into the pool.
+    /// Periodic ambient refresh trigger for the live KeyGen entropy matrix while
+    /// hardware ROSC/ADC noise streams into the pool. Cadence scales with `oled_refresh`.
     pub fn tick_keygen_vis(&mut self, now_us: u64) -> StepResult {
         if self.ui != Ui::KeyGenEntropy || self.screen_off {
             return StepResult::default();
         }
-        if now_us.wrapping_sub(self.keygen_last_vis_us) >= KEYGEN_VIS_INTERVAL_MICROS {
+        let interval = Settings::refresh_vis_interval_us(self.settings.oled_refresh);
+        if now_us.wrapping_sub(self.keygen_last_vis_us) >= interval {
             self.keygen_last_vis_us = now_us;
             return StepResult {
                 redraw: true,
@@ -671,6 +688,16 @@ impl App {
                 || !self.signed_raw.is_empty()
                 || self.ui != Ui::Idle;
             if needs_wipe {
+                if self.ui == Ui::OledBrightness
+                    && self.pending_brightness != self.settings.oled_brightness
+                {
+                    res.display_brightness = Some(self.settings.oled_brightness);
+                }
+                if self.ui == Ui::OledRefresh
+                    && self.pending_refresh != self.settings.oled_refresh
+                {
+                    res.display_clock_div = Some(self.oled_clock_div());
+                }
                 self.wipe_secrets();
                 self.rx.reset();
                 self.rx_errors = None;
@@ -1187,6 +1214,34 @@ impl App {
         u64::from(self.settings.morse_gap_units) * MORSE_UNIT_MS
     }
 
+    /// Persisted OLED brightness preset (`0..=4`).
+    pub fn oled_brightness(&self) -> u8 {
+        self.settings.oled_brightness
+    }
+
+    /// Persisted SSD1306 `(precharge_phase2, contrast)` tuple for `0xD9` + `0x81`.
+    pub fn oled_brightness_params(&self) -> (u8, u8) {
+        Settings::brightness_params(self.settings.oled_brightness)
+    }
+
+    pub fn oled_brightness_label(&self) -> &'static str {
+        Settings::brightness_short_label(self.settings.oled_brightness)
+    }
+
+    /// Persisted OLED refresh preset (`0..=3`).
+    pub fn oled_refresh(&self) -> u8 {
+        self.settings.oled_refresh
+    }
+
+    /// Persisted SSD1306 `0xD5` (`DisplayClockDiv`) register byte.
+    pub fn oled_clock_div(&self) -> u8 {
+        Settings::refresh_clock_div(self.settings.oled_refresh)
+    }
+
+    pub fn oled_refresh_label(&self) -> &'static str {
+        Settings::refresh_short_label(self.settings.oled_refresh)
+    }
+
     fn reset_morse_decoder(&mut self) {
         self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
         // Both space events finish a character. NEXT alone advances a mnemonic word.
@@ -1303,10 +1358,20 @@ impl App {
                         res.redraw = true;
                     }
                     3 => {
-                        self.ui = Ui::About;
+                        self.pending_brightness = self.settings.oled_brightness;
+                        self.ui = Ui::OledBrightness;
                         res.redraw = true;
                     }
                     4 => {
+                        self.pending_refresh = self.settings.oled_refresh;
+                        self.ui = Ui::OledRefresh;
+                        res.redraw = true;
+                    }
+                    5 => {
+                        self.ui = Ui::About;
+                        res.redraw = true;
+                    }
+                    6 => {
                         self.wipe_secrets();
                         self.ui = Ui::Restarting;
                         res.redraw = true;
@@ -1323,6 +1388,32 @@ impl App {
                 } else {
                     self.settings = settings;
                     self.reset_morse_decoder();
+                    self.ui = Ui::Tools;
+                }
+                res.redraw = true;
+            }
+            Ui::OledBrightness => {
+                let mut settings = self.settings;
+                settings.oled_brightness = self.pending_brightness;
+                if settings != self.settings && store.save_settings(settings).is_err() {
+                    res.display_brightness = Some(self.settings.oled_brightness);
+                    self.set_done("SETTINGS ERROR", "Save not confirmed", "Check after reboot");
+                } else {
+                    self.settings = settings;
+                    res.display_brightness = Some(self.settings.oled_brightness);
+                    self.ui = Ui::Tools;
+                }
+                res.redraw = true;
+            }
+            Ui::OledRefresh => {
+                let mut settings = self.settings;
+                settings.oled_refresh = self.pending_refresh;
+                if settings != self.settings && store.save_settings(settings).is_err() {
+                    res.display_clock_div = Some(self.oled_clock_div());
+                    self.set_done("SETTINGS ERROR", "Save not confirmed", "Check after reboot");
+                } else {
+                    self.settings = settings;
+                    res.display_clock_div = Some(self.oled_clock_div());
                     self.ui = Ui::Tools;
                 }
                 res.redraw = true;
@@ -1617,6 +1708,16 @@ impl App {
                 self.pending_gap = (self.pending_gap - 1).max(Settings::MIN_GAP);
                 res.redraw = true;
             }
+            Ui::OledBrightness => {
+                self.pending_brightness = self.pending_brightness.saturating_sub(1);
+                res.display_brightness = Some(self.pending_brightness);
+                res.redraw = true;
+            }
+            Ui::OledRefresh => {
+                self.pending_refresh = self.pending_refresh.saturating_sub(1);
+                res.display_clock_div = Some(Settings::refresh_clock_div(self.pending_refresh));
+                res.redraw = true;
+            }
             Ui::About | Ui::ConfirmSwitch => {
                 self.ui = Ui::Tools;
                 res.redraw = true;
@@ -1795,6 +1896,16 @@ impl App {
             }
             Ui::MorseGap => {
                 self.pending_gap = (self.pending_gap + 1).min(Settings::MAX_GAP);
+                res.redraw = true;
+            }
+            Ui::OledBrightness => {
+                self.pending_brightness = (self.pending_brightness + 1).min(Settings::MAX_BRIGHTNESS);
+                res.display_brightness = Some(self.pending_brightness);
+                res.redraw = true;
+            }
+            Ui::OledRefresh => {
+                self.pending_refresh = (self.pending_refresh + 1).min(Settings::MAX_REFRESH);
+                res.display_clock_div = Some(Settings::refresh_clock_div(self.pending_refresh));
                 res.redraw = true;
             }
             Ui::KeyGenEntropy => {}
@@ -2130,6 +2241,8 @@ impl App {
             Ui::Qr => self.render_qr(display),
             Ui::Tools => self.render_tools(display),
             Ui::MorseGap => self.render_morse_gap(display),
+            Ui::OledBrightness => self.render_oled_brightness(display),
+            Ui::OledRefresh => self.render_oled_refresh(display),
             Ui::ConfirmSwitch => {
                 ui::begin_frame(display, "SWITCH NETWORK?", self.net_badge());
                 ui::text_body_center(display, "Discard RAM keys?", 18);
@@ -2664,7 +2777,9 @@ impl App {
                 ),
                 1 => ("Key Generator", "offline"),
                 2 => ("Morse Gap", gap.as_str()),
-                3 => ("About", "info"),
+                3 => ("Brightness", self.oled_brightness_label()),
+                4 => ("OLED Refresh", self.oled_refresh_label()),
+                5 => ("About", "info"),
                 _ => ("Lock & Wipe", "reboot"),
             };
             ui::draw_menu_row(display, y, left, right, selected);
@@ -2699,6 +2814,64 @@ impl App {
         let left = if units > Settings::MIN_GAP { "<FASTER" } else { "" };
         let right = if units < Settings::MAX_GAP { "SLOWER>" } else { "" };
         let action = if units == self.settings.morse_gap_units { "DONE" } else { "SAVE" };
+        ui::draw_footer_cta(display, left, action, right);
+    }
+
+    fn render_oled_brightness<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "BRIGHTNESS", "FLASH");
+        ui::text_small_center(display, "OLED panel level", 14);
+        let level = self.pending_brightness;
+        ui::text_hero_center(display, Settings::brightness_hero_label(level), 25);
+        ui::draw_progress_bar_with_tick(
+            display,
+            8,
+            42,
+            112,
+            7,
+            u32::from(level),
+            u32::from(Settings::MAX_BRIGHTNESS),
+            u32::from(Settings::DEFAULT_BRIGHTNESS),
+        );
+        let left = if level > 0 { "<DIMMER" } else { "" };
+        let right = if level < Settings::MAX_BRIGHTNESS {
+            "BRIGHTER>"
+        } else {
+            ""
+        };
+        let action = if level == self.settings.oled_brightness {
+            "DONE"
+        } else {
+            "SAVE"
+        };
+        ui::draw_footer_cta(display, left, action, right);
+    }
+
+    fn render_oled_refresh<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "OLED REFRESH", "FLASH");
+        ui::text_small_center(display, "Panel scan clock", 14);
+        let level = self.pending_refresh;
+        ui::text_hero_center(display, Settings::refresh_hero_label(level), 25);
+        ui::draw_progress_bar_with_tick(
+            display,
+            8,
+            42,
+            112,
+            7,
+            u32::from(level),
+            u32::from(Settings::MAX_REFRESH),
+            u32::from(Settings::DEFAULT_REFRESH),
+        );
+        let left = if level > 0 { "<SLOWER" } else { "" };
+        let right = if level < Settings::MAX_REFRESH {
+            "FASTER>"
+        } else {
+            ""
+        };
+        let action = if level == self.settings.oled_refresh {
+            "DONE"
+        } else {
+            "SAVE"
+        };
         ui::draw_footer_cta(display, left, action, right);
     }
 
@@ -3883,6 +4056,74 @@ mod tests {
             assert_eq!(app.passphrase.as_str(), "t");
             app.ui = Ui::Tools;
         }
+    }
+
+    #[test]
+    fn oled_brightness_and_refresh_preview_persist_and_revert() {
+        let mut store = MemStore::new();
+        let mut app = App::boot(Network::Bitcoin, &mut store).unwrap();
+        assert_eq!(app.oled_brightness(), 2);
+        assert_eq!(app.oled_brightness_params(), (0x2, 0x5F));
+        assert_eq!(app.oled_refresh(), 1);
+        assert_eq!(app.oled_clock_div(), 0x80);
+
+        // Navigate Tools -> item 3 (Brightness)
+        app.ui = Ui::Tools;
+        for _ in 0..3 {
+            app.handle_next(&mut store);
+        }
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::OledBrightness);
+
+        // Step up to MAX (4) -> live preview emits display_brightness = Some(3), Some(4)
+        let s1 = app.handle_next(&mut store);
+        assert_eq!(s1.display_brightness, Some(3));
+        let s2 = app.handle_next(&mut store);
+        assert_eq!(s2.display_brightness, Some(4));
+        // Clamped at MAX
+        let s3 = app.handle_next(&mut store);
+        assert_eq!(s3.display_brightness, Some(4));
+        // Still unsaved until OK
+        assert_eq!(app.oled_brightness(), 2);
+        let saved = app.handle_ok(&mut store);
+        assert_eq!(saved.display_brightness, Some(4));
+        assert_eq!(app.oled_brightness(), 4);
+        assert_eq!(app.oled_brightness_params(), (0x2, 0xFF));
+        assert_eq!(app.ui(), Ui::Tools);
+
+        // Navigate to item 4 (OLED Refresh)
+        app.handle_next(&mut store);
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::OledRefresh);
+        let r1 = app.handle_next(&mut store);
+        assert_eq!(r1.display_clock_div, Some(0xC0));
+        let r2 = app.handle_next(&mut store);
+        assert_eq!(r2.display_clock_div, Some(0xF0));
+        assert_eq!(app.oled_refresh(), 1);
+        let rsave = app.handle_ok(&mut store);
+        assert_eq!(rsave.display_clock_div, Some(0xF0));
+        assert_eq!(app.oled_refresh(), 3);
+        assert_eq!(app.oled_clock_div(), 0xF0);
+        assert_eq!(app.ui(), Ui::Tools);
+
+        // KeyGen vis cadence uses 60 ms interval at refresh level 3 (~150 Hz)
+        app.ui = Ui::KeyGenEntropy;
+        app.keygen_last_vis_us = 1_000_000;
+        assert!(!app.tick_keygen_vis(1_059_999).redraw);
+        assert!(app.tick_keygen_vis(1_060_000).redraw);
+
+        // Unsaved preview reverts on auto-lock
+        app.ui = Ui::OledBrightness;
+        app.pending_brightness = 0;
+        app.last_activity_us = Some(0);
+        let lock = app.tick_idle(AUTO_LOCK_MICROS);
+        assert_eq!(app.ui(), Ui::Idle);
+        assert_eq!(lock.display_brightness, Some(4));
+
+        // Persisted across reboot
+        let rebooted = App::boot(Network::Bitcoin, &mut store).unwrap();
+        assert_eq!(rebooted.oled_brightness(), 4);
+        assert_eq!(rebooted.oled_refresh(), 3);
     }
 
     #[test]

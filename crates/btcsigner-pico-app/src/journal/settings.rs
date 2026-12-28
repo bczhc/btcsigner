@@ -9,20 +9,101 @@ const MAGIC: &[u8; 4] = b"CFG1";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub morse_gap_units: u8,
+    pub oled_brightness: u8,
+    pub oled_refresh: u8,
 }
 
 impl Settings {
     pub const MIN_GAP: u8 = 3;
     pub const MAX_GAP: u8 = 20;
+    pub const MAX_BRIGHTNESS: u8 = 4;
+    pub const DEFAULT_BRIGHTNESS: u8 = 2;
+    pub const MAX_REFRESH: u8 = 3;
+    pub const DEFAULT_REFRESH: u8 = 1;
 
     fn valid(self) -> bool {
         (Self::MIN_GAP..=Self::MAX_GAP).contains(&self.morse_gap_units)
+            && self.oled_brightness <= Self::MAX_BRIGHTNESS
+            && self.oled_refresh <= Self::MAX_REFRESH
+    }
+
+    /// SSD1306 `(precharge_phase2, contrast)` pair for `0xD9` + `0x81`.
+    pub const fn brightness_params(level: u8) -> (u8, u8) {
+        match level {
+            0 => (0x1, 0x01),
+            1 => (0x2, 0x2F),
+            2 => (0x2, 0x5F),
+            3 => (0x2, 0x9F),
+            _ => (0x2, 0xFF),
+        }
+    }
+
+    pub const fn brightness_short_label(level: u8) -> &'static str {
+        match level {
+            0 => "Min",
+            1 => "Low",
+            2 => "Mid",
+            3 => "High",
+            _ => "Max",
+        }
+    }
+
+    pub const fn brightness_hero_label(level: u8) -> &'static str {
+        match level {
+            0 => "DIMMEST",
+            1 => "DIM",
+            2 => "NORMAL",
+            3 => "BRIGHT",
+            _ => "MAX",
+        }
+    }
+
+    /// SSD1306 `0xD5` (`DisplayClockDiv`) register byte: `(fosc << 4) | div`.
+    pub const fn refresh_clock_div(level: u8) -> u8 {
+        match level {
+            0 => 0x00,
+            1 => 0x80,
+            2 => 0xC0,
+            _ => 0xF0,
+        }
+    }
+
+    /// KeyGen live matrix ambient refresh interval in microseconds (~6..16 FPS).
+    pub const fn refresh_vis_interval_us(level: u8) -> u64 {
+        match level {
+            0 => 160_000,
+            1 => 120_000,
+            2 => 85_000,
+            _ => 60_000,
+        }
+    }
+
+    pub const fn refresh_short_label(level: u8) -> &'static str {
+        match level {
+            0 => "~70Hz",
+            1 => "~105Hz",
+            2 => "~125Hz",
+            _ => "~150Hz",
+        }
+    }
+
+    pub const fn refresh_hero_label(level: u8) -> &'static str {
+        match level {
+            0 => "~70 Hz",
+            1 => "~105 Hz",
+            2 => "~125 Hz",
+            _ => "~150 Hz",
+        }
     }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { morse_gap_units: 8 }
+        Self {
+            morse_gap_units: 8,
+            oled_brightness: Self::DEFAULT_BRIGHTNESS,
+            oled_refresh: Self::DEFAULT_REFRESH,
+        }
     }
 }
 
@@ -33,8 +114,19 @@ fn read(store: &mut impl Sectors, slot: usize) -> Result<Option<(u64, Settings)>
         return Ok(None);
     }
     store.read(slot, 0, &mut page)?;
+    // Existing CFG1 records stored 0xFF in bytes 13..15; decode as defaults on upgrade.
     let settings = Settings {
         morse_gap_units: page[12],
+        oled_brightness: if page[13] == 0xff {
+            Settings::DEFAULT_BRIGHTNESS
+        } else {
+            page[13]
+        },
+        oled_refresh: if page[14] == 0xff {
+            Settings::DEFAULT_REFRESH
+        } else {
+            page[14]
+        },
     };
     if &page[..4] != MAGIC
         || !settings.valid()
@@ -74,6 +166,8 @@ pub(super) fn save(store: &mut impl Sectors, settings: Settings) -> Result<(), F
     page[..4].copy_from_slice(MAGIC);
     page[4..12].copy_from_slice(&generation.to_le_bytes());
     page[12] = settings.morse_gap_units;
+    page[13] = settings.oled_brightness;
+    page[14] = settings.oled_refresh;
     let digest = Sha256::digest(&page[..CHECKSUM]);
     page[CHECKSUM..].copy_from_slice(&digest);
 

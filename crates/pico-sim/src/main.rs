@@ -606,7 +606,7 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     }
     save_screen(&app, &mut display, settings, dir, "25_keygen_save.png");
 
-    // Discard -> Tools -> Morse Gap -> About
+    // Discard -> Tools -> Morse Gap -> Brightness -> OLED Refresh -> About
     app.handle_next(&mut store);
     app.handle_next(&mut store);
     app.handle_ok(&mut store); // -> Tools
@@ -614,13 +614,21 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "37_morse_gap.png");
     app.handle_ok(&mut store); // unchanged -> Tools
-    app.handle_next(&mut store); // item 3 (About)
+    app.handle_next(&mut store); // item 3 (Brightness)
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "38_oled_brightness.png");
+    app.handle_ok(&mut store); // unchanged -> Tools
+    app.handle_next(&mut store); // item 4 (OLED Refresh)
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "39_oled_refresh.png");
+    app.handle_ok(&mut store); // unchanged -> Tools
+    app.handle_next(&mut store); // item 5 (About)
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "26_about.png");
 
     // High-fee warning & Confirm with !HIGH FEE! badge
     app.handle_back(); // -> Tools
-    for _ in 0..4 {
+    for _ in 0..6 {
         app.handle_back(); // -> Idle
     }
     let high_fee_tx = TxJson {

@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+use core::cell::Cell;
 use defmt::info;
 use embassy_executor::Spawner;
 use embassy_rp::adc::{self, Adc, Blocking, Channel};
@@ -34,7 +35,9 @@ use ssd1306_async::prelude::*;
 use {defmt_rtt as _, panic_probe as _};
 
 use btcsigner_pico::app::{App, StepResult};
-use btcsigner_pico::display::{I2cBus, Oled};
+use btcsigner_pico::display::{
+    I2cBus, SignerDisplayInterface, SignerOled, brightness_from_level,
+};
 use btcsigner_pico::storage;
 
 #[global_allocator]
@@ -59,8 +62,9 @@ async fn main(_spawner: Spawner) {
     let mut i2c_config = i2c::Config::default();
     i2c_config.frequency = 400_000;
     let i2c: I2cBus = I2c::new_async(p.I2C1, p.PIN_7, p.PIN_6, Irqs, i2c_config);
-    let iface = I2CDisplayInterface::new(i2c);
-    let mut display: Oled =
+    let pending_clock_div = Cell::new(None);
+    let iface = SignerDisplayInterface::new(I2CDisplayInterface::new(i2c), &pending_clock_div);
+    let mut display: SignerOled<'_> =
         ssd1306_async::Ssd1306::new(iface, DisplaySize128x64, DisplayRotation::Rotate0)
             .into_buffered_graphics_mode();
     _ = display.init().await;
@@ -111,6 +115,12 @@ async fn main(_spawner: Spawner) {
         sample_hw_entropy_round(&mut adc, &mut adc_chs, &mut app);
     }
 
+    // Apply persisted OLED panel brightness and scan clock immediately after boot.
+    pending_clock_div.set(Some(app.oled_clock_div()));
+    let _ = display
+        .set_brightness(brightness_from_level(app.oled_brightness()))
+        .await;
+
     app.render(&mut display);
     let _ = display.flush().await;
 
@@ -160,6 +170,14 @@ async fn main(_spawner: Spawner) {
         if let Some((hex, txid)) = step.signed_log {
             info!("signed: {}", hex.as_str());
             info!("txid: {}", txid.as_str());
+        }
+
+        if let Some(clock_div) = step.display_clock_div {
+            pending_clock_div.set(Some(clock_div));
+        }
+
+        if let Some(level) = step.display_brightness {
+            let _ = display.set_brightness(brightness_from_level(level)).await;
         }
 
         if step.redraw && !app.is_screen_off() {
