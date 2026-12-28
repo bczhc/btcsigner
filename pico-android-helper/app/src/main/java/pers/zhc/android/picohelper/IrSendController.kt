@@ -19,7 +19,6 @@ import androidx.core.content.ContextCompat
 import com.google.android.material.chip.Chip
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.journeyapps.barcodescanner.ScanOptions
 import pers.zhc.android.picohelper.databinding.DialogResendBatchesBinding
 import pers.zhc.android.picohelper.databinding.TabIrSendBinding
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,7 +31,7 @@ import kotlin.concurrent.thread
 class IrSendController(
     private val activity: AppCompatActivity,
     private val binding: TabIrSendBinding,
-    private val launchQrScanner: (ScanOptions) -> Unit,
+    private val launchQrScanner: (QrScannerActivity.Request) -> Unit,
     private val showSnackbar: (String) -> Unit,
     private val onSubtitleChanged: () -> Unit,
 ) {
@@ -125,12 +124,13 @@ class IrSendController(
     private fun setupQuickActions() {
         binding.scanQrInputButton.setOnClickListener {
             if (isSending) return@setOnClickListener
-            val options = ScanOptions().apply {
-                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                setPrompt(activity.getString(R.string.ir_scan_prompt))
-                setOrientationLocked(false)
-            }
-            launchQrScanner(options)
+            launchQrScanner(
+                QrScannerActivity.Request(
+                    title = activity.getString(R.string.ir_scan_title),
+                    hint = activity.getString(R.string.ir_scan_prompt),
+                    subHint = activity.getString(R.string.ir_scan_subhint),
+                )
+            )
         }
 
         binding.pasteButton.setOnClickListener {

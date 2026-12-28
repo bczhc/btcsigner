@@ -8,7 +8,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import com.google.android.material.snackbar.Snackbar
-import com.journeyapps.barcodescanner.ScanContract
 import pers.zhc.android.picohelper.databinding.ActivityMainBinding
 
 /**
@@ -26,12 +25,12 @@ class MainActivity : AppCompatActivity() {
 
     private var activeTabId: Int = R.id.nav_qr
 
-    private val qrReceiveLauncher = registerForActivityResult(ScanContract()) { result ->
-        qrController.onScanResult(result.contents)
+    private val qrReceiveLauncher = registerForActivityResult(QrScannerActivity.Contract()) { contents ->
+        qrController.onScanResult(contents)
     }
 
-    private val irInputQrLauncher = registerForActivityResult(ScanContract()) { result ->
-        irController.onQrInputScanned(result.contents)
+    private val irInputQrLauncher = registerForActivityResult(QrScannerActivity.Contract()) { contents ->
+        irController.onQrInputScanned(contents)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,7 +45,7 @@ class MainActivity : AppCompatActivity() {
         qrController = QrReceiveController(
             activity = this,
             binding = binding.qrTab,
-            launchScanner = { options -> qrReceiveLauncher.launch(options) },
+            launchScanner = { request -> qrReceiveLauncher.launch(request) },
             showSnackbar = ::showSnackbar,
             onSubtitleChanged = ::updateToolbarSubtitle,
         )
@@ -54,7 +53,7 @@ class MainActivity : AppCompatActivity() {
         irController = IrSendController(
             activity = this,
             binding = binding.irTab,
-            launchQrScanner = { options -> irInputQrLauncher.launch(options) },
+            launchQrScanner = { request -> irInputQrLauncher.launch(request) },
             showSnackbar = ::showSnackbar,
             onSubtitleChanged = ::updateToolbarSubtitle,
         )

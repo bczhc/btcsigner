@@ -18,7 +18,6 @@ import androidx.core.content.ContextCompat
 import com.google.android.material.chip.Chip
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.journeyapps.barcodescanner.ScanOptions
 import pers.zhc.android.picohelper.databinding.DialogQrPreviewBinding
 import pers.zhc.android.picohelper.databinding.TabQrReceiveBinding
 
@@ -29,7 +28,7 @@ import pers.zhc.android.picohelper.databinding.TabQrReceiveBinding
 class QrReceiveController(
     private val activity: AppCompatActivity,
     private val binding: TabQrReceiveBinding,
-    private val launchScanner: (ScanOptions) -> Unit,
+    private val launchScanner: (QrScannerActivity.Request) -> Unit,
     private val showSnackbar: (String) -> Unit,
     private val onSubtitleChanged: () -> Unit,
 ) {
@@ -43,7 +42,7 @@ class QrReceiveController(
 
     private val relaunchRunnable = Runnable {
         if (!activity.isFinishing && !activity.isDestroyed) {
-            launchScanner(makeScanOptions())
+            launchScanner(makeScanRequest())
         }
     }
 
@@ -244,7 +243,7 @@ class QrReceiveController(
 
     private fun startScan() {
         handler.removeCallbacks(relaunchRunnable)
-        launchScanner(makeScanOptions())
+        launchScanner(makeScanRequest())
     }
 
     private fun scheduleRelaunch() {
@@ -327,9 +326,14 @@ class QrReceiveController(
             .show()
     }
 
-    private fun makeScanOptions(): ScanOptions {
+    private fun makeScanRequest(): QrScannerActivity.Request {
         val total = assembler.totalChunks
-        val prompt = if (total != null) {
+        val title = if (total != null) {
+            activity.getString(R.string.qr_scan_title_progress, assembler.receivedCount, total)
+        } else {
+            activity.getString(R.string.qr_scan_title_first)
+        }
+        val hint = if (total != null) {
             val next = assembler.nextMissingIndex()
             if (next != null) {
                 activity.getString(R.string.qr_scan_prompt_next, next, total, assembler.receivedCount)
@@ -339,12 +343,13 @@ class QrReceiveController(
         } else {
             activity.getString(R.string.qr_scan_prompt_first)
         }
+        val badge = assembler.magic?.prefix
 
-        return ScanOptions().apply {
-            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt(prompt)
-            setOrientationLocked(false)
-        }
+        return QrScannerActivity.Request(
+            title = title,
+            hint = hint,
+            badge = badge,
+        )
     }
 
     private fun render(notifySubtitle: Boolean = true) {

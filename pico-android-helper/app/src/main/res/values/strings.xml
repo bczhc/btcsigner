@@ -55,9 +55,29 @@
     <string name="msg_sha_copied">已复制完整 SHA-256</string>
     <string name="msg_qr_reset">已清空当前扫码进度</string>
 
+    <string name="qr_scan_title_first">扫描签名二维码</string>
+    <string name="qr_scan_title_progress">已扫 %1$d/%2$d 片</string>
     <string name="qr_scan_prompt_first">对准 Pico 屏幕上的签名二维码（BTC1 / BTCP1）</string>
     <string name="qr_scan_prompt_next">请扫描第 %1$d/%2$d 片（已收 %3$d/%2$d）</string>
     <string name="qr_scan_prompt_missing">请扫描缺失的二维码分片</string>
+
+    <!-- Custom QR Scanner -->
+    <string name="scanner_default_title">扫描二维码</string>
+    <string name="scanner_default_hint">请将二维码对准框内</string>
+    <string name="scanner_align_subhint">将 Pico OLED 二维码置于框内自动识别</string>
+    <string name="scanner_close_desc">关闭扫码</string>
+    <string name="scanner_torch_on_desc">打开手电筒</string>
+    <string name="scanner_torch_off_desc">关闭手电筒</string>
+    <string name="scanner_permission_title">需要相机权限</string>
+    <string name="scanner_permission_rationale">扫码需要访问相机以识别 Pico 屏幕或交易二维码。</string>
+    <string name="scanner_permission_settings_rationale">相机权限已被拒绝，请在系统应用设置中开启相机权限后返回。</string>
+    <string name="scanner_permission_grant">授予相机权限</string>
+    <string name="scanner_open_settings">前往设置</string>
+    <string name="scanner_back">返回</string>
+    <string name="scanner_camera_error_title">无法打开相机</string>
+    <string name="scanner_camera_error_generic">相机启动失败，请检查是否被其他应用占用后重试。</string>
+    <string name="scanner_camera_error_detail">相机启动失败：%1$s</string>
+    <string name="scanner_retry">重试</string>
 
     <string name="qr_error_invalid">无法识别的二维码，请扫描 Pico 签名分片（BTC1 / BTCP1）。</string>
     <string name="qr_error_magic_mismatch">分片类型不匹配，不能混扫 BTC1 与 BTCP1。</string>
@@ -83,7 +103,9 @@
     <string name="ir_input_hint">输入或扫码填入未签名交易 JSON</string>
     <string name="ir_input_helper">UTF-8 编码，按 31 字节分包，每帧末尾附加 4 字节 SHA-256 校验</string>
     <string name="ir_input_overflow_error">内容超过红外协议上限 %1$d 字节（当前 %2$d 字节）</string>
+    <string name="ir_scan_title">扫描未签名交易 JSON</string>
     <string name="ir_scan_prompt">扫描未签名交易 JSON 二维码</string>
+    <string name="ir_scan_subhint">将未签名交易 JSON 二维码置于框内自动填入</string>
     <string name="ir_msg_scanned_bytes">已扫码填入（%1$d 字节，%2$d 批）</string>
     <string name="ir_msg_pasted">已从剪贴板粘贴（%1$d 字节）</string>
     <string name="ir_msg_clipboard_empty">剪贴板中没有文本内容</string>
