@@ -11,6 +11,8 @@ pub struct Settings {
     pub morse_gap_units: u8,
     pub oled_brightness: u8,
     pub oled_refresh: u8,
+    pub screen_off_mins: u8,
+    pub auto_lock_mins: u8,
 }
 
 impl Settings {
@@ -20,11 +22,46 @@ impl Settings {
     pub const DEFAULT_BRIGHTNESS: u8 = 2;
     pub const MAX_REFRESH: u8 = 3;
     pub const DEFAULT_REFRESH: u8 = 1;
+    pub const MIN_SCREEN_OFF_MINS: u8 = 1;
+    pub const MAX_SCREEN_OFF_MINS: u8 = 30;
+    pub const DEFAULT_SCREEN_OFF_MINS: u8 = 2;
+    pub const SCREEN_OFF_PRESETS: [u8; 7] = [1, 2, 3, 5, 10, 15, 30];
+    pub const MIN_AUTO_LOCK_MINS: u8 = 1;
+    pub const MAX_AUTO_LOCK_MINS: u8 = 60;
+    pub const DEFAULT_AUTO_LOCK_MINS: u8 = 5;
+    pub const AUTO_LOCK_PRESETS: [u8; 8] = [1, 2, 3, 5, 10, 15, 30, 60];
 
     fn valid(self) -> bool {
         (Self::MIN_GAP..=Self::MAX_GAP).contains(&self.morse_gap_units)
             && self.oled_brightness <= Self::MAX_BRIGHTNESS
             && self.oled_refresh <= Self::MAX_REFRESH
+            && (Self::MIN_SCREEN_OFF_MINS..=Self::MAX_SCREEN_OFF_MINS)
+                .contains(&self.screen_off_mins)
+            && (Self::MIN_AUTO_LOCK_MINS..=Self::MAX_AUTO_LOCK_MINS).contains(&self.auto_lock_mins)
+    }
+
+    pub fn preset_index(presets: &[u8], value: u8) -> usize {
+        presets
+            .iter()
+            .position(|&p| p >= value)
+            .unwrap_or(presets.len().saturating_sub(1))
+    }
+
+    pub fn step_preset(presets: &[u8], value: u8, forward: bool) -> u8 {
+        if forward {
+            presets
+                .iter()
+                .copied()
+                .find(|&p| p > value)
+                .unwrap_or(*presets.last().unwrap_or(&value))
+        } else {
+            presets
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| p < value)
+                .unwrap_or(*presets.first().unwrap_or(&value))
+        }
     }
 
     /// SSD1306 `(precharge_phase2, contrast)` pair for `0xD9` + `0x81`.
@@ -103,6 +140,8 @@ impl Default for Settings {
             morse_gap_units: 8,
             oled_brightness: Self::DEFAULT_BRIGHTNESS,
             oled_refresh: Self::DEFAULT_REFRESH,
+            screen_off_mins: Self::DEFAULT_SCREEN_OFF_MINS,
+            auto_lock_mins: Self::DEFAULT_AUTO_LOCK_MINS,
         }
     }
 }
@@ -114,7 +153,7 @@ fn read(store: &mut impl Sectors, slot: usize) -> Result<Option<(u64, Settings)>
         return Ok(None);
     }
     store.read(slot, 0, &mut page)?;
-    // Existing CFG1 records stored 0xFF in bytes 13..15; decode as defaults on upgrade.
+    // Existing CFG1 records stored 0xFF in newer reserved bytes; decode as defaults on upgrade.
     let settings = Settings {
         morse_gap_units: page[12],
         oled_brightness: if page[13] == 0xff {
@@ -126,6 +165,16 @@ fn read(store: &mut impl Sectors, slot: usize) -> Result<Option<(u64, Settings)>
             Settings::DEFAULT_REFRESH
         } else {
             page[14]
+        },
+        screen_off_mins: if page[15] == 0xff {
+            Settings::DEFAULT_SCREEN_OFF_MINS
+        } else {
+            page[15]
+        },
+        auto_lock_mins: if page[16] == 0xff {
+            Settings::DEFAULT_AUTO_LOCK_MINS
+        } else {
+            page[16]
         },
     };
     if &page[..4] != MAGIC
@@ -168,6 +217,8 @@ pub(super) fn save(store: &mut impl Sectors, settings: Settings) -> Result<(), F
     page[12] = settings.morse_gap_units;
     page[13] = settings.oled_brightness;
     page[14] = settings.oled_refresh;
+    page[15] = settings.screen_off_mins;
+    page[16] = settings.auto_lock_mins;
     let digest = Sha256::digest(&page[..CHECKSUM]);
     page[CHECKSUM..].copy_from_slice(&digest);
 

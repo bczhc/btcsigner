@@ -487,15 +487,21 @@ mod tests {
         j.save_keys(TEST, &[words(2)]).unwrap();
         let keys = j.store.slots[..4].to_vec();
         let mut previous = Settings::default();
-        for (units, bright, refresh) in [(3, 0, 0), (20, 4, 3), (7, 1, 2)] {
+        for (units, bright, refresh, sleep, lock) in [
+            (3, 0, 0, 1, 1),
+            (20, 4, 3, 30, 60),
+            (7, 1, 2, 10, 15),
+        ] {
             let next = Settings {
                 morse_gap_units: units,
                 oled_brightness: bright,
                 oled_refresh: refresh,
+                screen_off_mins: sleep,
+                auto_lock_mins: lock,
             };
             for op in 0..3 {
                 let end = if op == 0 { PAGE * 3 } else { PAGE };
-                for n in [0, 1, 12, 14, 128, 224, 255, end - 1, end] {
+                for n in [0, 1, 12, 16, 128, 224, 255, end - 1, end] {
                     let mut cut = Journal::new(j.store.clone());
                     cut.store.cut = Some((op, n));
                     assert!(cut.save_settings(next).is_err());
@@ -530,11 +536,15 @@ mod tests {
             morse_gap_units: 12,
             oled_brightness: 4,
             oled_refresh: 3,
+            screen_off_mins: 15,
+            auto_lock_mins: 30,
         };
         let fast = Settings {
             morse_gap_units: 4,
             oled_brightness: 0,
             oled_refresh: 0,
+            screen_off_mins: 1,
+            auto_lock_mins: 2,
         };
         assert_eq!(j.load_settings().unwrap(), Settings::default());
         j.save_settings(slow).unwrap();
@@ -542,25 +552,35 @@ mod tests {
         j.save_settings(slow).unwrap();
         assert_eq!(j.store.cut.take(), Some((0, 0)));
         j.save_settings(fast).unwrap();
-        j.store.slots[5][0][15] ^= 1;
+        j.store.slots[5][0][17] ^= 1;
         assert_eq!(j.load_settings().unwrap(), slow);
-        // A valid checksum cannot override supported ranges (gap, brightness, refresh).
-        let page = &mut j.store.slots[4][0];
-        page[13] = Settings::MAX_BRIGHTNESS + 1;
-        let hash = Sha256::digest(&page[..CHECKSUM]);
-        page[CHECKSUM..].copy_from_slice(&hash);
-        assert_eq!(j.load_settings().unwrap(), Settings::default());
-        let page = &mut j.store.slots[4][0];
-        page[13] = Settings::DEFAULT_BRIGHTNESS;
-        page[14] = Settings::MAX_REFRESH + 1;
-        let hash = Sha256::digest(&page[..CHECKSUM]);
-        page[CHECKSUM..].copy_from_slice(&hash);
-        assert_eq!(j.load_settings().unwrap(), Settings::default());
-        // Older CFG1 records with 0xFF in bytes 13..15 upgrade cleanly with display defaults.
+        // A valid checksum cannot override supported ranges (gap, brightness, refresh, sleep, lock).
+        for (idx, bad_val) in [
+            (13, Settings::MAX_BRIGHTNESS + 1),
+            (14, Settings::MAX_REFRESH + 1),
+            (15, 0),
+            (15, Settings::MAX_SCREEN_OFF_MINS + 1),
+            (16, 0),
+            (16, Settings::MAX_AUTO_LOCK_MINS + 1),
+        ] {
+            let mut copy = j.store.clone();
+            let page = &mut copy.slots[4][0];
+            page[idx] = bad_val;
+            let hash = Sha256::digest(&page[..CHECKSUM]);
+            page[CHECKSUM..].copy_from_slice(&hash);
+            assert_eq!(
+                Journal::new(copy).load_settings().unwrap(),
+                Settings::default(),
+                "idx={idx} bad_val={bad_val}"
+            );
+        }
+        // Older CFG1 records with 0xFF in bytes 13..17 upgrade cleanly with defaults.
         let page = &mut j.store.slots[4][0];
         page[12] = 12;
         page[13] = 0xff;
         page[14] = 0xff;
+        page[15] = 0xff;
+        page[16] = 0xff;
         let hash = Sha256::digest(&page[..CHECKSUM]);
         page[CHECKSUM..].copy_from_slice(&hash);
         assert_eq!(

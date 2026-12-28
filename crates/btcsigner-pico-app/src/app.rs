@@ -74,7 +74,7 @@ const KEYGEN_WAVE_CAP: usize = 27;
 const P2A_WARN_SATS: u64 = 1_000;
 
 const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, delete
-const TOOLS_MENU_ITEMS: usize = 7; // Network, Key Generator, Morse Gap, Brightness, OLED Refresh, About, Lock & Wipe
+const TOOLS_MENU_ITEMS: usize = 9; // Network, Key Generator, Morse Gap, Brightness, OLED Refresh, Screen Off, Auto Lock, About, Lock & Wipe
 const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
 
 pub use crate::journal::KeyStore;
@@ -138,6 +138,8 @@ pub enum Ui {
     MorseGap,
     OledBrightness,
     OledRefresh,
+    ScreenOffTimeout,
+    AutoLockTimeout,
     ConfirmSwitch,
     About,
     KeyGenEntropy,
@@ -312,6 +314,8 @@ pub struct App {
     pending_gap: u8,
     pending_brightness: u8,
     pending_refresh: u8,
+    pending_screen_off: u8,
+    pending_auto_lock: u8,
     morse_deb: Debouncer,
     seq: String<16>,
     seq_overflow: bool,
@@ -417,6 +421,8 @@ impl App {
             pending_gap: Settings::default().morse_gap_units,
             pending_brightness: Settings::default().oled_brightness,
             pending_refresh: Settings::default().oled_refresh,
+            pending_screen_off: Settings::default().screen_off_mins,
+            pending_auto_lock: Settings::default().auto_lock_mins,
             morse_deb: Debouncer::new(),
             seq: String::new(),
             seq_overflow: false,
@@ -680,7 +686,9 @@ impl App {
             return res;
         };
         let idle = now_us.saturating_sub(last);
-        if idle >= AUTO_LOCK_MICROS {
+        let auto_lock_us = self.auto_lock_micros();
+        let screen_off_us = self.screen_off_micros();
+        if idle >= auto_lock_us {
             let has_ephemeral = self.keys.iter().any(|k| k.ephemeral);
             let needs_wipe = self.unlocked_count() > 0
                 || has_ephemeral
@@ -708,7 +716,7 @@ impl App {
                 self.screen_off = true;
                 res.display_power = Some(false);
             }
-        } else if idle >= SCREEN_OFF_MICROS && !self.screen_off {
+        } else if idle >= screen_off_us && !self.screen_off {
             self.screen_off = true;
             res.display_power = Some(false);
         }
@@ -1242,6 +1250,24 @@ impl App {
         Settings::refresh_short_label(self.settings.oled_refresh)
     }
 
+    /// Persisted idle OLED sleep timeout in minutes (`1..=30`, default 2).
+    pub fn screen_off_mins(&self) -> u8 {
+        self.settings.screen_off_mins
+    }
+
+    pub fn screen_off_micros(&self) -> u64 {
+        u64::from(self.settings.screen_off_mins) * 60_000_000
+    }
+
+    /// Persisted idle auto-lock & RAM wipe timeout in minutes (`1..=60`, default 5).
+    pub fn auto_lock_mins(&self) -> u8 {
+        self.settings.auto_lock_mins
+    }
+
+    pub fn auto_lock_micros(&self) -> u64 {
+        u64::from(self.settings.auto_lock_mins) * 60_000_000
+    }
+
     fn reset_morse_decoder(&mut self) {
         self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
         // Both space events finish a character. NEXT alone advances a mnemonic word.
@@ -1368,10 +1394,20 @@ impl App {
                         res.redraw = true;
                     }
                     5 => {
-                        self.ui = Ui::About;
+                        self.pending_screen_off = self.settings.screen_off_mins;
+                        self.ui = Ui::ScreenOffTimeout;
                         res.redraw = true;
                     }
                     6 => {
+                        self.pending_auto_lock = self.settings.auto_lock_mins;
+                        self.ui = Ui::AutoLockTimeout;
+                        res.redraw = true;
+                    }
+                    7 => {
+                        self.ui = Ui::About;
+                        res.redraw = true;
+                    }
+                    8 => {
                         self.wipe_secrets();
                         self.ui = Ui::Restarting;
                         res.redraw = true;
@@ -1414,6 +1450,28 @@ impl App {
                 } else {
                     self.settings = settings;
                     res.display_clock_div = Some(self.oled_clock_div());
+                    self.ui = Ui::Tools;
+                }
+                res.redraw = true;
+            }
+            Ui::ScreenOffTimeout => {
+                let mut settings = self.settings;
+                settings.screen_off_mins = self.pending_screen_off;
+                if settings != self.settings && store.save_settings(settings).is_err() {
+                    self.set_done("SETTINGS ERROR", "Save not confirmed", "Check after reboot");
+                } else {
+                    self.settings = settings;
+                    self.ui = Ui::Tools;
+                }
+                res.redraw = true;
+            }
+            Ui::AutoLockTimeout => {
+                let mut settings = self.settings;
+                settings.auto_lock_mins = self.pending_auto_lock;
+                if settings != self.settings && store.save_settings(settings).is_err() {
+                    self.set_done("SETTINGS ERROR", "Save not confirmed", "Check after reboot");
+                } else {
+                    self.settings = settings;
                     self.ui = Ui::Tools;
                 }
                 res.redraw = true;
@@ -1718,6 +1776,16 @@ impl App {
                 res.display_clock_div = Some(Settings::refresh_clock_div(self.pending_refresh));
                 res.redraw = true;
             }
+            Ui::ScreenOffTimeout => {
+                self.pending_screen_off =
+                    Settings::step_preset(&Settings::SCREEN_OFF_PRESETS, self.pending_screen_off, false);
+                res.redraw = true;
+            }
+            Ui::AutoLockTimeout => {
+                self.pending_auto_lock =
+                    Settings::step_preset(&Settings::AUTO_LOCK_PRESETS, self.pending_auto_lock, false);
+                res.redraw = true;
+            }
             Ui::About | Ui::ConfirmSwitch => {
                 self.ui = Ui::Tools;
                 res.redraw = true;
@@ -1906,6 +1974,16 @@ impl App {
             Ui::OledRefresh => {
                 self.pending_refresh = (self.pending_refresh + 1).min(Settings::MAX_REFRESH);
                 res.display_clock_div = Some(Settings::refresh_clock_div(self.pending_refresh));
+                res.redraw = true;
+            }
+            Ui::ScreenOffTimeout => {
+                self.pending_screen_off =
+                    Settings::step_preset(&Settings::SCREEN_OFF_PRESETS, self.pending_screen_off, true);
+                res.redraw = true;
+            }
+            Ui::AutoLockTimeout => {
+                self.pending_auto_lock =
+                    Settings::step_preset(&Settings::AUTO_LOCK_PRESETS, self.pending_auto_lock, true);
                 res.redraw = true;
             }
             Ui::KeyGenEntropy => {}
@@ -2243,6 +2321,8 @@ impl App {
             Ui::MorseGap => self.render_morse_gap(display),
             Ui::OledBrightness => self.render_oled_brightness(display),
             Ui::OledRefresh => self.render_oled_refresh(display),
+            Ui::ScreenOffTimeout => self.render_screen_off_timeout(display),
+            Ui::AutoLockTimeout => self.render_auto_lock_timeout(display),
             Ui::ConfirmSwitch => {
                 ui::begin_frame(display, "SWITCH NETWORK?", self.net_badge());
                 ui::text_body_center(display, "Discard RAM keys?", 18);
@@ -2758,6 +2838,10 @@ impl App {
 
         let mut gap = String::<8>::new();
         let _ = write!(&mut gap, "{}ms", self.morse_gap_ms());
+        let mut sleep_s = String::<8>::new();
+        let _ = write!(&mut sleep_s, "{}m", self.screen_off_mins());
+        let mut lock_s = String::<8>::new();
+        let _ = write!(&mut lock_s, "{}m", self.auto_lock_mins());
         let start = self.tools_cursor.saturating_sub(2);
         for slot in 0..3 {
             let idx = start + slot;
@@ -2779,7 +2863,9 @@ impl App {
                 2 => ("Morse Gap", gap.as_str()),
                 3 => ("Brightness", self.oled_brightness_label()),
                 4 => ("OLED Refresh", self.oled_refresh_label()),
-                5 => ("About", "info"),
+                5 => ("Screen Off", sleep_s.as_str()),
+                6 => ("Auto Lock", lock_s.as_str()),
+                7 => ("About", "info"),
                 _ => ("Lock & Wipe", "reboot"),
             };
             ui::draw_menu_row(display, y, left, right, selected);
@@ -2875,10 +2961,85 @@ impl App {
         ui::draw_footer_cta(display, left, action, right);
     }
 
+    fn render_screen_off_timeout<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "SCREEN OFF", "FLASH");
+        ui::text_small_center(display, "Idle OLED sleep", 14);
+        let mins = self.pending_screen_off;
+        let mut val = String::<12>::new();
+        let _ = write!(&mut val, "{} min", mins);
+        ui::text_hero_center(display, val.as_str(), 25);
+        let presets = &Settings::SCREEN_OFF_PRESETS;
+        let cur = Settings::preset_index(presets, mins);
+        let def = Settings::preset_index(presets, Settings::DEFAULT_SCREEN_OFF_MINS);
+        ui::draw_progress_bar_with_tick(
+            display,
+            8,
+            42,
+            112,
+            7,
+            cur as u32,
+            (presets.len() - 1) as u32,
+            def as u32,
+        );
+        let left = if mins > presets[0] { "<SHORTER" } else { "" };
+        let right = if mins < presets[presets.len() - 1] {
+            "LONGER>"
+        } else {
+            ""
+        };
+        let action = if mins == self.settings.screen_off_mins {
+            "DONE"
+        } else {
+            "SAVE"
+        };
+        ui::draw_footer_cta(display, left, action, right);
+    }
+
+    fn render_auto_lock_timeout<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "AUTO LOCK", "FLASH");
+        ui::text_small_center(display, "Idle wipe & lock", 14);
+        let mins = self.pending_auto_lock;
+        let mut val = String::<12>::new();
+        let _ = write!(&mut val, "{} min", mins);
+        ui::text_hero_center(display, val.as_str(), 25);
+        let presets = &Settings::AUTO_LOCK_PRESETS;
+        let cur = Settings::preset_index(presets, mins);
+        let def = Settings::preset_index(presets, Settings::DEFAULT_AUTO_LOCK_MINS);
+        ui::draw_progress_bar_with_tick(
+            display,
+            8,
+            42,
+            112,
+            7,
+            cur as u32,
+            (presets.len() - 1) as u32,
+            def as u32,
+        );
+        let left = if mins > presets[0] { "<SHORTER" } else { "" };
+        let right = if mins < presets[presets.len() - 1] {
+            "LONGER>"
+        } else {
+            ""
+        };
+        let action = if mins == self.settings.auto_lock_mins {
+            "DONE"
+        } else {
+            "SAVE"
+        };
+        ui::draw_footer_cta(display, left, action, right);
+    }
+
     fn render_about<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         ui::begin_frame(display, "BTCSIGNER", "ABOUT");
         ui::text_small_center(display, "RP2040 Offline Signer", 16);
-        ui::text_small_center(display, "Sleep: 2m | Lock: 5m", 28);
+        let mut timers = String::<28>::new();
+        let _ = write!(
+            &mut timers,
+            "Sleep: {}m | Lock: {}m",
+            self.screen_off_mins(),
+            self.auto_lock_mins()
+        );
+        ui::text_small_center(display, timers.as_str(), 28);
         let mut info = String::<28>::new();
         let _ = write!(
             &mut info,
@@ -4124,6 +4285,60 @@ mod tests {
         let rebooted = App::boot(Network::Bitcoin, &mut store).unwrap();
         assert_eq!(rebooted.oled_brightness(), 4);
         assert_eq!(rebooted.oled_refresh(), 3);
+    }
+
+    #[test]
+    fn screen_off_and_auto_lock_timeouts_apply_and_persist() {
+        let mut store = MemStore::new();
+        let mut app = App::boot(Network::Bitcoin, &mut store).unwrap();
+        assert_eq!(app.screen_off_mins(), 2);
+        assert_eq!(app.auto_lock_mins(), 5);
+
+        // Tools -> item 5 (Screen Off): step down to 1 min and save
+        app.ui = Ui::Tools;
+        for _ in 0..5 {
+            app.handle_next(&mut store);
+        }
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::ScreenOffTimeout);
+        app.handle_back(); // 2 -> 1
+        assert_eq!(app.screen_off_mins(), 2); // unsaved until OK
+        app.handle_ok(&mut store);
+        assert_eq!(app.screen_off_mins(), 1);
+        assert_eq!(app.ui(), Ui::Tools);
+
+        // Tools -> item 6 (Auto Lock): step down to 3 min and save
+        app.handle_next(&mut store);
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::AutoLockTimeout);
+        app.handle_back(); // 5 -> 3
+        app.handle_ok(&mut store);
+        assert_eq!(app.auto_lock_mins(), 3);
+        assert_eq!(app.ui(), Ui::Tools);
+
+        // Verify tick_idle uses custom 1m sleep and 3m lock
+        app.add_mnemonic_indices(abandon_indices(), &mut store).unwrap();
+        app.unlock_key_direct(0, "").unwrap();
+        app.ui = Ui::Idle;
+        let t0 = 1_000_000u64;
+        assert_eq!(app.tick_idle(t0).display_power, None);
+        // 59s: still awake
+        assert_eq!(app.tick_idle(t0 + 59_000_000).display_power, None);
+        // 60s: OLED sleeps, key still unlocked
+        assert_eq!(app.tick_idle(t0 + 60_000_000).display_power, Some(false));
+        assert!(app.is_screen_off());
+        assert_eq!(app.unlocked_count(), 1);
+        // 2m59s: still unlocked
+        app.tick_idle(t0 + 179_000_000);
+        assert_eq!(app.unlocked_count(), 1);
+        // 3m: wiped & locked!
+        app.tick_idle(t0 + 180_000_000);
+        assert_eq!(app.unlocked_count(), 0);
+
+        // Persisted across reboot
+        let rebooted = App::boot(Network::Bitcoin, &mut store).unwrap();
+        assert_eq!(rebooted.screen_off_mins(), 1);
+        assert_eq!(rebooted.auto_lock_mins(), 3);
     }
 
     #[test]

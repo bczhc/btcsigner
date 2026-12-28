@@ -336,7 +336,7 @@ impl<'a> Runner<'a> {
             None => "null".to_string(),
         };
         println!(
-            "{{\"ui\":\"{:?}\",\"network\":\"{}\",\"keys\":{},\"unlocked\":{},\"screenOff\":{},\"timeMs\":{},\"morseGapMs\":{},\"oledBrightness\":{},\"oledRefresh\":{},\"patch\":{}}}",
+            "{{\"ui\":\"{:?}\",\"network\":\"{}\",\"keys\":{},\"unlocked\":{},\"screenOff\":{},\"timeMs\":{},\"morseGapMs\":{},\"oledBrightness\":{},\"oledRefresh\":{},\"screenOffMins\":{},\"autoLockMins\":{},\"patch\":{}}}",
             self.app.ui(),
             net,
             self.app.key_count(),
@@ -346,6 +346,8 @@ impl<'a> Runner<'a> {
             self.app.morse_gap_ms(),
             self.app.oled_brightness(),
             self.app.oled_refresh(),
+            self.app.screen_off_mins(),
+            self.app.auto_lock_mins(),
             patch_json
         );
     }
