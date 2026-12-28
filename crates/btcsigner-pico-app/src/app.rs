@@ -2164,11 +2164,12 @@ impl App {
         if self.review_part > 0 {
             let _ = write!(&mut l0, "Sign: {}  Part: {}", self.review_sign, self.review_part);
         } else if self.review_script > 0 {
-            let _ = write!(
-                &mut l0,
-                "Sign: {} ({} script)",
-                self.review_sign, self.review_script
-            );
+            let noun = if self.review_script == 1 {
+                "script"
+            } else {
+                "scripts"
+            };
+            let _ = write!(&mut l0, "Sign: {} ({} {})", self.review_sign, self.review_script, noun);
         } else {
             let _ = write!(&mut l0, "Sign: {}   Keep: {}", self.review_sign, self.review_keep);
         }
