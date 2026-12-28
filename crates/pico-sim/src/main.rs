@@ -558,11 +558,14 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     save_screen(&app, &mut display, settings, dir, "21_tools.png");
 
     // Enter Key Generator (item 1) with simulated ROSC + 5-channel ADC hardware noise active
-    app.feed_entropy(b"pico-sim-demo-rosc-seed-bytes-01");
-    app.feed_adc_entropy(&[1820, 412, 955, 2104, 3011]);
-    app.feed_adc_entropy(&[1821, 415, 952, 2107, 3008]);
     app.handle_next(&mut store);
     app.handle_ok(&mut store);
+    // Entering the generator resets health checks. Supply a baseline and four changes.
+    app.feed_entropy(b"pico-sim-demo-rosc-seed-bytes-01");
+    for n in 0..5 {
+        app.feed_adc_entropy(&[1820 + n, 412 + n, 955 - n, 2104 + n, 3011 - n]);
+    }
+    assert_eq!(app.hw_entropy_health(), (true, true));
     save_screen(&app, &mut display, settings, dir, "22_keygen_start.png");
 
     // Simulate 16 varied Morse taps (= 32 edges) + 1 active press (33/128, MORSE pill lit, [GEN] ready!)

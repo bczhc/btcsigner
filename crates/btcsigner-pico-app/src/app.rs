@@ -77,7 +77,7 @@ const TOOLS_MENU_ITEMS: usize = 4; // Network, Key Generator, Lock & Wipe, About
 const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
 
 pub use crate::journal::KeyStore;
-use crate::journal::{Fault, LoadStatus, Words};
+use crate::journal::{Fault, Keys, LoadStatus, Words};
 
 /// Side-effects returned by `App` input methods for the platform shell to execute.
 #[derive(Default)]
@@ -557,8 +557,8 @@ impl App {
     }
 
     /// Snapshot all persistent (non-ephemeral) mnemonic word-index arrays.
-    pub fn key_words(&self) -> Vec<[u16; MNEMONIC_WORDS], MAX_KEYS> {
-        let mut out = Vec::new();
+    pub fn key_words(&self) -> Keys {
+        let mut out = Keys::default();
         for k in &self.keys {
             if !k.ephemeral {
                 let _ = out.push(k.words);
@@ -1317,14 +1317,13 @@ impl App {
                         self.clear_keygen_buffers();
                         self.set_done("KEY LIST FULL", "Max 8 keys stored", "Delete an old key");
                     } else {
-                        let words = self.keygen_words;
                         let mut all_words = self.key_words();
-                        let _ = all_words.push(words);
+                        let _ = all_words.push(self.keygen_words);
                         if store.save_keys(self.network, &all_words).is_err() {
                             self.clear_keygen_buffers();
                             self.set_done("FLASH ERROR", "Failed to save keys", "Reboot & check keys");
                         } else {
-                            let _ = self.keys.push(KeyEntry::from_words(words));
+                            let _ = self.keys.push(KeyEntry::from_words(self.keygen_words));
                             self.clear_keygen_buffers();
                             self.key_cursor = self.keys.len() - 1;
                             self.key_menu_cursor = 0;
@@ -1338,8 +1337,7 @@ impl App {
                         self.clear_keygen_buffers();
                         self.set_done("KEY LIST FULL", "Max 8 keys stored", "Delete an old key");
                     } else {
-                        let words = self.keygen_words;
-                        let _ = self.keys.push(KeyEntry::from_words_ephemeral(words));
+                        let _ = self.keys.push(KeyEntry::from_words_ephemeral(self.keygen_words));
                         self.clear_keygen_buffers();
                         self.key_cursor = self.keys.len() - 1;
                         self.key_menu_cursor = 0;
@@ -1814,7 +1812,7 @@ impl App {
                 if self.confirm_count == 0 {
                     let is_ephemeral = self.keys[self.key_cursor].ephemeral;
                     if !is_ephemeral {
-                        let mut all_words = Vec::<[u16; MNEMONIC_WORDS], MAX_KEYS>::new();
+                        let mut all_words = Keys::default();
                         for (i, k) in self.keys.iter().enumerate() {
                             if i != self.key_cursor && !k.ephemeral {
                                 let _ = all_words.push(k.words);
@@ -1845,7 +1843,12 @@ impl App {
                     return res;
                 }
                 if self.idx as usize == MNEMONIC_WORDS - 1 {
-                    let mut indices = [0u16; MNEMONIC_WORDS];
+                    let mut all_words = self.key_words();
+                    let Some(indices) = all_words.push_blank() else {
+                        self.set_done("KEY LIST FULL", "Max 8 keys stored", "Delete an old key");
+                        res.redraw = true;
+                        return res;
+                    };
                     for (i, w) in self.words.iter().enumerate() {
                         match wordlist::word_to_index(w.as_str()) {
                             Some(idx) => indices[i] = idx,
@@ -1858,21 +1861,19 @@ impl App {
                             }
                         }
                     }
-                    if !bip39::verify_checksum_12(&indices) {
+                    if !bip39::verify_checksum_12(indices) {
                         self.bad_mnemonic_title.clear();
                         let _ = self.bad_mnemonic_title.push_str("BAD CHECKSUM");
                         self.ui = Ui::BadMnemonic;
                         res.redraw = true;
                         return res;
                     }
-                    let mut all_words = self.key_words();
-                    let _ = all_words.push(indices);
                     if store.save_keys(self.network, &all_words).is_err() {
                         self.set_done("FLASH ERROR", "Failed to save keys", "Reboot & check keys");
                         res.redraw = true;
                         return res;
                     }
-                    let _ = self.keys.push(KeyEntry::from_words(indices));
+                    let _ = self.keys.push(KeyEntry::from_words(all_words[all_words.len() - 1]));
                     self.reset_morse();
                     self.key_cursor = self.keys.len() - 1;
                     self.ui = Ui::Keys;
@@ -3515,7 +3516,11 @@ mod tests {
         }
 
         fn save_keys(&mut self, network: Network, keys: &[Words]) -> core::result::Result<(), Fault> {
-            *self.list(network) = Vec::from_slice(keys).map_err(|_| Fault::InvalidKeys)?;
+            let mut saved = Keys::default();
+            for &key in keys {
+                saved.push(key)?;
+            }
+            *self.list(network) = saved;
             Ok(())
         }
     }

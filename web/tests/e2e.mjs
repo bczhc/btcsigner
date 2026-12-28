@@ -95,6 +95,8 @@ test('WASM hot signs P2WPKH, P2TR and P2PKH, detects mismatched hex', async () =
   await page.getByText(/与草稿一致/).waitFor()
   assert.ok(await broadcast.isEnabled())
   await page.locator('.field').filter({ hasText: '金额 (sat)' }).locator('input').first().fill('invalid')
+  assert.equal(await raw().inputValue(), '')
+  await raw().fill(hex)
   await page.getByText(/当前草稿有错误/).waitFor()
   assert.ok(await broadcast.isDisabled())
 })
@@ -129,6 +131,101 @@ test('one key fills two P2WSH slots and switches FULL to PATCH on the device', a
   const tx = await load(fixture('02_multisig_2sig'))
   await merge(signOnPico(scratch, tx, { mode: 'switch-to-patch', pages: 2 }))
   await checkFinal(cliHex(tx))
+})
+
+test('editing an output after a patch restores signing mode and accepts the new signed tx', async () => {
+  const tx = await load(fixture('01_basic'))
+  await merge(signOnPico(scratch, tx, { mode: 'switch-to-patch', pages: 2 }))
+  const first = cliHex(tx)
+  await checkFinal(first)
+  tx.out[0].amount -= 1
+  await page.locator('.field').filter({ hasText: '金额 (sat)' }).locator('input').first()
+    .fill(String(tx.out[0].amount))
+  assert.equal(await raw().inputValue(), '')
+  assert.deepEqual(await exported(), tx)
+  await raw().fill(first)
+  await page.locator('.col-right .alert-danger').filter({ hasText: 'out[0].amount' }).waitFor()
+  assert.ok(await button('一键广播到 mainnet').isDisabled())
+  const second = cliHex(tx)
+  await raw().fill(second)
+  await checkFinal(second)
+})
+
+test('same skeleton still checks the original signing policy after filling a literal witness', async () => {
+  const tx = await load(fixture('01_basic'))
+  await merge(signOnPico(scratch, tx, { mode: 'switch-to-patch', pages: 2 }))
+  const hex = cliHex(tx)
+  await checkFinal(hex)
+  const sig = (await exported()).in[0].witness[0]
+  const altered = sig.slice(0, -2) + '02'
+  await page.locator('.stack-hex-row input').first().fill(altered)
+  assert.equal((await exported()).in[0].witness[0], altered)
+  await raw().fill(hex.replace(sig, altered))
+  await page.locator('.col-right .alert-danger').filter({ hasText: '合并前草稿' }).waitFor()
+  assert.ok(await button('一键广播到 mainnet').isDisabled())
+})
+
+test('network switch discards a partial signature and restores the multisig template', async () => {
+  const tx = await load(fixture('03_multisig_partial'))
+  await merge(signOnPico(scratch, tx))
+  await page.getByText(/多签合并进度/).waitFor()
+  assert.match((await exported()).in[0].witness[1], /^30/)
+  await raw().fill('abcd')
+  await button('Testnet4').click()
+  assert.equal(await raw().inputValue(), '')
+  assert.equal(await page.getByText(/多签合并进度/).count(), 0)
+  await button('Mainnet').click()
+  assert.deepEqual(await exported(), tx)
+})
+
+test('appending another transaction drops merged witness and scriptSig but keeps both drafts', async () => {
+  const tx = await load(fixture('04_multi_in'))
+  await merge(signOnPico(scratch, tx, { mode: 'switch-to-patch', pages: 4 }))
+  await checkFinal(cliHex(tx))
+  const extra = fixture('01_basic')
+  extra.in[0].outpointTxId = '99'.repeat(32)
+  await button('导入').click()
+  await page.locator('.modal-card textarea').fill(JSON.stringify(extra))
+  await button('追加到当前').click()
+  assert.equal(await raw().inputValue(), '')
+  const combined = await exported()
+  assert.deepEqual(combined.in, [...tx.in, ...extra.in])
+  assert.deepEqual(combined.out, [...tx.out, ...extra.out])
+})
+
+test('deleting an input rolls back a hot partial by input identity and preserves passthrough data', async () => {
+  const tx = fixture('05_mixed_partial')
+  const passthrough = {
+    outpointTxId: '77'.repeat(32), outpointIndex: 0, sequence: 0xffffffff,
+    prevAmount: 240, prevScriptPubKey: '51', scriptSig: '0151', witness: ['', 'abcd'],
+  }
+  tx.in.unshift(passthrough)
+  tx.in.push({ ...passthrough, outpointIndex: 1 })
+  const original = await load(tx)
+  await hotKey(0)
+  await button('导出半签名 JSON').click()
+  await button('载入编辑器').click()
+  await button('冷签导出').click()
+  assert.match((await exported()).in[3].witness[1], /^30/)
+  await button('删除').first().click()
+  assert.deepEqual((await exported()).in, original.in.slice(1))
+})
+
+test('changing prevAmount removes an old signature even when raw transaction fields stay the same', async () => {
+  const tx = await load(fixture('01_basic'))
+  await merge(signOnPico(scratch, tx, { mode: 'switch-to-patch', pages: 2 }))
+  const old = cliHex(tx)
+  await checkFinal(old)
+  tx.in[0].prevAmount += 1
+  await page.locator('.field').filter({ hasText: 'PrevAmount (sat)' }).locator('input').first()
+    .fill(String(tx.in[0].prevAmount))
+  assert.equal(await raw().inputValue(), '')
+  assert.deepEqual(await exported(), tx)
+  await raw().fill(old)
+  assert.ok(await button('一键广播到 mainnet').isDisabled())
+  const fresh = cliHex(tx)
+  await raw().fill(fresh)
+  await checkFinal(fresh)
 })
 
 test('two Picos, NEC retry, rejected corrupt patch, reverse merge and replay', async () => {

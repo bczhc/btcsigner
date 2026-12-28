@@ -102,7 +102,8 @@ watch(
   { immediate: true },
 )
 
-watch([() => props.txJson, wifsText], () => {
+watch([() => props.txJson, () => props.network, wifsText], () => {
+  partialResult.value = null
   clearOutcomeTimer()
   lastOutcomeText.value = ''
   signError.value = ''

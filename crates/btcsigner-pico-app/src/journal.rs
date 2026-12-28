@@ -10,7 +10,45 @@ use sha2::{Digest, Sha256};
 
 pub const PAGE: usize = 256;
 pub type Words = [u16; MNEMONIC_WORDS];
-pub type Keys = Vec<Words, MAX_KEYS>;
+/// Both the cached record and temporary save/decode lists own their cleanup.
+#[derive(Default)]
+pub struct Keys(Vec<Words, MAX_KEYS>);
+
+impl Keys {
+    pub(crate) fn push(&mut self, words: Words) -> Result<(), Fault> {
+        self.0.push(words).map_err(|_| Fault::InvalidKeys)
+    }
+
+    pub(crate) fn push_blank(&mut self) -> Option<&mut Words> {
+        self.push([0; MNEMONIC_WORDS]).ok()?;
+        self.0.last_mut()
+    }
+}
+
+impl core::ops::Deref for Keys {
+    type Target = Vec<Words, MAX_KEYS>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        for word in self.0.iter_mut().flatten() {
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct SecretPage([u8; PAGE]);
+
+impl Drop for SecretPage {
+    fn drop(&mut self) {
+        bip39::zeroize_bytes(&mut self.0);
+    }
+}
+
 pub const SECTOR_SIZE: usize = 4096;
 pub const STORAGE_SIZE: usize = 4 * SECTOR_SIZE;
 
@@ -67,39 +105,35 @@ struct Record {
     purge_previous: bool,
 }
 
-impl Drop for Record {
-    fn drop(&mut self) {
-        for word in self.keys.iter_mut().flatten() {
-            unsafe { core::ptr::write_volatile(word, 0) };
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 fn decode_keys(payload: &[u8]) -> Option<Keys> {
     let count = payload[0] as usize;
     if count > MAX_KEYS {
         return None;
     }
-    let mut keys = Keys::new();
+    let mut keys = Keys::default();
     for item in payload[1..].chunks_exact(24).take(count) {
-        let mut words = [0; MNEMONIC_WORDS];
+        let words = keys.push_blank()?;
         for (word, bytes) in words.iter_mut().zip(item.chunks_exact(2)) {
             *word = u16::from_le_bytes([bytes[0], bytes[1]]);
         }
-        if !bip39::verify_checksum_12(&words) {
+        if !bip39::verify_checksum_12(words) {
             return None;
         }
-        keys.push(words).ok()?;
     }
     (keys.len() == count).then_some(keys)
 }
 
-fn encode(slot: usize, generation: u64, purge: bool, keys: &[Words]) -> Result<[u8; PAGE], Fault> {
+fn encode(
+    data: &mut [u8; PAGE],
+    slot: usize,
+    generation: u64,
+    purge: bool,
+    keys: &[Words],
+) -> Result<(), Fault> {
     if keys.len() > MAX_KEYS || keys.iter().any(|w| !bip39::verify_checksum_12(w)) {
         return Err(Fault::InvalidKeys);
     }
-    let mut data = BLANK;
+    data.fill(0xff);
     data[..4].copy_from_slice(tag(slot));
     data[4..12].copy_from_slice(&generation.to_le_bytes());
     data[12] = purge as u8;
@@ -112,7 +146,7 @@ fn encode(slot: usize, generation: u64, purge: bool, keys: &[Words]) -> Result<[
     }
     let hash = Sha256::digest(&data[..CHECKSUM]);
     data[CHECKSUM..].copy_from_slice(&hash);
-    Ok(data)
+    Ok(())
 }
 
 enum Slot {
@@ -123,12 +157,19 @@ enum Slot {
 }
 
 fn scan(store: &mut impl Sectors, slot: usize) -> Result<Slot, Fault> {
-    let mut data = BLANK;
+    let mut page = SecretPage(BLANK);
+    let data = &mut page.0;
     let mut marker = BLANK;
-    store.read(slot, 0, &mut data)?;
+    store.read(slot, 0, data)?;
     store.read(slot, 1, &mut marker)?;
-    if data == BLANK && marker == BLANK {
-        return Ok(Slot::Empty);
+    if *data == BLANK && marker == BLANK {
+        // A torn erase can leave the old cleanup marker programmed.
+        store.read(slot, 2, &mut marker)?;
+        return Ok(if marker == BLANK {
+            Slot::Empty
+        } else {
+            Slot::Invalid
+        });
     }
     // Neither legacy format identifies the network. Signal manual reimport
     // without exposing any of those words to the application.
@@ -158,9 +199,7 @@ fn scan(store: &mut impl Sectors, slot: usize) -> Result<Slot, Fault> {
 
 fn erase_checked(store: &mut impl Sectors, slot: usize) -> Result<(), Fault> {
     store.erase(slot)?;
-    let mut done = BLANK;
-    store.read(slot, 2, &mut done)?;
-    if done != BLANK || !matches!(scan(store, slot)?, Slot::Empty) {
+    if !matches!(scan(store, slot)?, Slot::Empty) {
         return Err(Fault::Io);
     }
     Ok(())
@@ -225,8 +264,9 @@ impl<S: Sectors> KeyStore for Journal<S> {
         // record commits. Never decode its keys into either network.
         let legacy_slot = match (&a, &b) {
             (Slot::Legacy(x), Slot::Legacy(y)) => Some(if x > y { start } else { start + 1 }),
-            (Slot::Legacy(_), Slot::Empty) => Some(start),
-            (Slot::Empty, Slot::Legacy(_)) => Some(start + 1),
+            // A torn erase of an older BTS2 can even retain its commit page.
+            (Slot::Legacy(_), Slot::Empty | Slot::Invalid) => Some(start),
+            (Slot::Empty | Slot::Invalid, Slot::Legacy(_)) => Some(start + 1),
             _ => None,
         };
         let (current, status, other_used) = match (a, b) {
@@ -277,18 +317,19 @@ impl<S: Sectors> KeyStore for Journal<S> {
             ),
         };
         let purge = self.legacy_slot.is_some() || self.keys().iter().any(|k| !keys.contains(k));
-        let mut data = encode(target, generation, purge, keys)?;
-        // After an ambiguous I/O failure, require a fresh scan before any further write.
-        self.writable = false;
-        erase_checked(&mut self.store, target)?;
-        self.store.program(target, 0, &data)?;
-        let mut readback = BLANK;
-        self.store.read(target, 0, &mut readback)?;
-        if readback != data {
-            return Err(Fault::Io);
+        {
+            let mut data = SecretPage(BLANK);
+            encode(&mut data.0, target, generation, purge, keys)?;
+            // After an ambiguous I/O failure, require a fresh scan before any further write.
+            self.writable = false;
+            erase_checked(&mut self.store, target)?;
+            self.store.program(target, 0, &data.0)?;
+            let mut readback = SecretPage(BLANK);
+            self.store.read(target, 0, &mut readback.0)?;
+            if readback.0 != data.0 {
+                return Err(Fault::Io);
+            }
         }
-        bip39::zeroize_bytes(&mut data);
-        bip39::zeroize_bytes(&mut readback);
         self.store.program(target, 1, &COMMIT)?;
         let Slot::Valid(record) = scan(&mut self.store, target)? else {
             return Err(Fault::Io);
@@ -447,6 +488,27 @@ mod tests {
     }
 
     #[test]
+    fn torn_erase_of_a_previous_deletion_retries_cleanup() {
+        for net in [MAIN, TEST] {
+            let mut j = open(Flash::blank(), net);
+            j.save_keys(net, &[words(1), words(2)]).unwrap();
+            j.save_keys(net, &[words(2)]).unwrap();
+            let old = j.current.as_ref().unwrap().slot;
+            assert_eq!(j.store.slots[old][2], COMMIT);
+            for n in [2 * PAGE, 2 * PAGE + 1, 3 * PAGE - 1] {
+                let mut torn = open(j.store.clone(), net);
+                torn.store.cut = Some((3, n));
+                assert_eq!(torn.save_keys(net, &[]), Err(Fault::Cleanup));
+                assert_ne!(torn.store.slots[old][2], BLANK);
+                let reopened = open(torn.store, net);
+                assert!(reopened.keys().is_empty());
+                assert_eq!(reopened.store.slots[old], [BLANK; 3]);
+                assert_eq!(reopened.store.slots[old ^ 1][2], COMMIT);
+            }
+        }
+    }
+
+    #[test]
     fn legacy_is_never_imported_or_erased_by_switching() {
         for old in [b"BTCM", b"BTS2"] {
             let mut flash = Flash::blank();
@@ -457,12 +519,13 @@ mod tests {
                     dst.copy_from_slice(&word.to_le_bytes());
                 }
             } else {
-                *page = encode(3, 1, false, &[words(1)]).unwrap();
+                encode(page, 3, 1, false, &[words(1)]).unwrap();
                 page[..4].copy_from_slice(old);
                 let hash = Sha256::digest(&page[..CHECKSUM]);
                 page[CHECKSUM..].copy_from_slice(&hash);
                 flash.slots[3][1] = COMMIT;
             }
+            check_interrupted_upgrade(&flash, 3);
             let mut j = Journal::new(flash.clone());
             assert_eq!(j.load_keys(MAIN).unwrap(), (&[][..], LoadStatus::Legacy));
             assert_eq!(j.load_keys(TEST).unwrap(), (&[][..], LoadStatus::Normal));
@@ -476,25 +539,50 @@ mod tests {
         }
     }
 
+    fn check_interrupted_upgrade(flash: &Flash, latest: usize) {
+        // Each prefix before the commit completes must still allow manual reimport.
+        for op in 0..3 {
+            let end = match op {
+                0 => 3 * PAGE,
+                1 => PAGE,
+                _ => PAGE - 1,
+            };
+            for n in 0..=end {
+                let mut j = open(flash.clone(), MAIN);
+                j.store.cut = Some((op, n));
+                assert!(j.save_keys(MAIN, &[words(3)]).is_err());
+                assert_eq!(j.store.slots[latest], flash.slots[latest]);
+                let mut retry = Journal::new(j.store);
+                assert_eq!(
+                    retry.load_keys(MAIN),
+                    Ok((&[][..], LoadStatus::Legacy)),
+                    "op={op} n={n}"
+                );
+                assert_eq!(retry.store.slots[latest], flash.slots[latest]);
+                retry.save_keys(MAIN, &[words(4)]).unwrap();
+                let reopened = open(retry.store, MAIN);
+                assert_eq!(reopened.keys(), &[words(4)]);
+                assert_eq!(reopened.store.slots[latest], [BLANK; 3]);
+                assert_eq!(reopened.store.slots[..2], flash.slots[..2]);
+            }
+        }
+    }
+
     #[test]
     fn first_main_save_keeps_newest_legacy_sector_until_commit() {
         for latest in [2, 3] {
             let mut flash = Flash::blank();
             for slot in [2, 3] {
                 let generation = if latest == slot { 5 } else { 4 };
-                let mut page = encode(slot, generation, false, &[words(1)]).unwrap();
+                let mut page = BLANK;
+                encode(&mut page, slot, generation, false, &[words(1)]).unwrap();
                 page[..4].copy_from_slice(b"BTS2");
                 let hash = Sha256::digest(&page[..CHECKSUM]);
                 page[CHECKSUM..].copy_from_slice(&hash);
                 flash.slots[slot][0] = page;
                 flash.slots[slot][1] = COMMIT;
             }
-            for op in 0..3 {
-                let mut j = open(flash.clone(), MAIN);
-                j.store.cut = Some((op, 128));
-                assert!(j.save_keys(MAIN, &[words(3)]).is_err());
-                assert_eq!(j.store.slots[latest], flash.slots[latest]);
-            }
+            check_interrupted_upgrade(&flash, latest);
             let mut j = open(flash, MAIN);
             j.store.cut = Some((3, 128));
             assert_eq!(j.save_keys(MAIN, &[words(3)]), Err(Fault::Cleanup));

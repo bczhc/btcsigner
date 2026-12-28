@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import type {
   EstimateReport,
   LoadedPubkeyOption,
@@ -102,8 +102,11 @@ const outputs = ref<UiOutput[]>([])
 // Signing, verify/broadcast & modals
 const signTab = ref<'cold' | 'hot'>('cold')
 const signedHex = ref('')
-// Keep the pre-merge signing policy even after @sig slots turn into literal bytes.
-const signingDraft = ref<TxJson | null>(null)
+// Keep the original signing policy across all patches for one transaction.
+const signing = shallowRef<{
+  draft: TxJson
+  templates: Map<string, UiInput>
+} | null>(null)
 const showPrettyJson = ref(false)
 const showJsonQr = ref(false)
 const showImportModal = ref(false)
@@ -572,6 +575,45 @@ const built = computed<BuiltState>(() => {
   }
 })
 
+// Unlocking data changes with each patch. Only the transaction and its prevouts
+// identify the draft to which the pending signatures belong.
+function transactionKey(tx: TxJson | null): string {
+  if (!tx) return network.value
+  return JSON.stringify([
+    network.value, tx.version, tx.lockTime,
+    tx.in.map(i => [i.outpointTxId.toLowerCase(), i.outpointIndex, i.sequence,
+      i.prevAmount, i.prevScriptPubKey?.toLowerCase()]),
+    tx.out.map(o => [o.amount, o.scriptPubKey.toLowerCase()]),
+  ])
+}
+
+const draftKey = computed(() => transactionKey(built.value.txJson))
+
+function discardSignatures() {
+  signedHex.value = ''
+  const session = signing.value
+  if (!session) return
+  signing.value = null
+  // Keep edits to outpoints, amounts and ordering. Only roll back unlocking
+  // fields filled by this session, matching surviving inputs by their UI IDs.
+  inputs.value = inputs.value.map(input => {
+    const original = session.templates.get(input.id)
+    if (!original) return input
+    return {
+      ...input,
+      mode: original.mode,
+      scriptSigMode: original.scriptSigMode,
+      scriptSig: original.scriptSig,
+      scriptSigItems: original.scriptSigItems,
+      witness: original.witness,
+      sighash: original.sighash,
+    }
+  })
+  notify('交易已变更，已撤销合并的签名，请重新签名')
+}
+
+watch(draftKey, discardSignatures)
+
 const jsonQr = computed<{ svg: string; error: string }>(() => {
   if (!showJsonQr.value || !built.value.report) return { svg: '', error: '' }
   try {
@@ -714,15 +756,16 @@ function convertImportedOutputs(txJson: TxJson): UiOutput[] {
 
 function onImportJson(payload: { txJson: TxJson; append: boolean }) {
   const { txJson, append } = payload
-  signingDraft.value = null
   const importedIns = convertImportedInputs(txJson)
   const importedOuts = convertImportedOutputs(txJson)
 
   if (append) {
+    discardSignatures()
     inputs.value = [...inputs.value, ...importedIns]
     outputs.value = [...outputs.value, ...importedOuts]
     notify(`已追加 ${importedIns.length} 条输入、${importedOuts.length} 条输出`)
   } else {
+    signing.value = null
     version.value = String(txJson.version)
     lockTime.value = String(txJson.lockTime)
     rbfEnabled.value = txJson.in.length > 0 && txJson.in.every((i) => i.sequence < 0xfffffffe)
@@ -746,9 +789,22 @@ function onUpdateInputSighash(payload: { index: number; sighash: number | null }
 }
 
 function onLoadPartialJson(txJson: TxJson) {
-  const original = signingDraft.value ?? built.value.txJson
+  const draft = signing.value?.draft ?? built.value.txJson
+  if (!draft || transactionKey(txJson) !== draftKey.value) {
+    notify('交易已变更，请重新签名')
+    return
+  }
   onImportJson({ txJson, append: false })
-  signingDraft.value = original
+  const templates = new Map<string, UiInput>()
+  convertImportedInputs(draft).forEach((original, index) => {
+    const merged = inputs.value[index]
+    if (original.scriptSig !== merged.scriptSig ||
+        JSON.stringify(original.scriptSigItems) !== JSON.stringify(merged.scriptSigItems) ||
+        JSON.stringify(original.witness) !== JSON.stringify(merged.witness)) {
+      templates.set(merged.id, original)
+    }
+  })
+  signing.value = { draft, templates }
   notify('已将半签名 JSON 载入编辑器')
 }
 
@@ -797,7 +853,7 @@ function resetTx() {
   rbfEnabled.value = true
   inputs.value = []
   outputs.value = []
-  signingDraft.value = null
+  signing.value = null
   signedHex.value = ''
   showJsonQr.value = false
   notify('已重置交易')
@@ -1004,7 +1060,7 @@ function resetTx() {
           :api-base-url="apiBaseUrl"
           :offline-mode="offlineMode"
           :draft-tx-json="built.txJson"
-          :signing-draft="signingDraft"
+          :signing-draft="signing?.draft ?? null"
           :has-draft="inputs.length > 0 || outputs.length > 0"
           @inspect="openScriptInspector"
           @load-partial-json="onLoadPartialJson"

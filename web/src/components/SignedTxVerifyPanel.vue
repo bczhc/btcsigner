@@ -35,17 +35,8 @@ const broadcastTxid = ref('')
 const broadcastError = ref('')
 const patchError = ref('')
 const lastPatchMergeNote = ref('')
-const lastPatchDraftKey = ref('')
 
 const isSigPatchInput = computed(() => /^BTCP1:/i.test(props.modelValue.trim()))
-
-const draftKey = computed(() => {
-  const d = props.draftTxJson
-  if (!d) return ''
-  const ins = d.in.map((i) => `${i.outpointTxId.toLowerCase()}:${i.outpointIndex}:${i.sequence}:${i.prevAmount}:${i.prevScriptPubKey}`).join(',')
-  const outs = d.out.map((o) => `${o.amount}:${o.scriptPubKey.toLowerCase()}`).join(',')
-  return `${d.version}|${d.lockTime}|${ins}|${outs}`
-})
 
 const draftRemainingSigSlots = computed(() => {
   const d = props.draftTxJson
@@ -62,11 +53,8 @@ const draftRemainingSigSlots = computed(() => {
   return count
 })
 
-watch(draftKey, (next) => {
-  if (next !== lastPatchDraftKey.value) {
-    lastPatchMergeNote.value = ''
-    lastPatchDraftKey.value = ''
-  }
+watch(() => props.signingDraft, draft => {
+  if (!draft) lastPatchMergeNote.value = ''
 })
 
 watch(
@@ -90,16 +78,13 @@ function onApplySigPatch() {
       emit('notify', '补丁内容已存在，草稿未修改')
       return
     }
-    const key = draftKey.value
     emit('loadPartialJson', res.txJson)
     if (res.complete && res.signedHex) {
       lastPatchMergeNote.value = ''
-      lastPatchDraftKey.value = ''
       emit('update:modelValue', res.signedHex)
       emit('notify', `新增 ${res.appliedEntries} 条签名已验签，待签项已填满。请核对交易。`)
     } else {
       const rem = Math.max(res.remainingSlots, res.remainingInputs)
-      lastPatchDraftKey.value = key
       lastPatchMergeNote.value = `已合并 ${res.appliedEntries} 条签名，当前草稿还剩 ${rem} 处待签 — 请继续粘贴下一份 BTCP1 补丁。`
       emit('update:modelValue', '')
       emit('notify', `已合并 ${res.appliedEntries} 条签名，草稿已更新（还剩 ${rem} 处待签）`)
