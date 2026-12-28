@@ -65,12 +65,29 @@
 
 ## 桌面模拟器与构建验证
 
+从仓库根目录运行[全量测试脚本](scripts/test-all.sh)。
+
+```bash
+./scripts/test-all.sh
+```
+
+脚本依次运行 Rust 工作区测试、编译全部 Pico 固件、构建网页并运行 Chromium 端到端测试、执行 Android Debug 和 Release 两套单元测试并构建 Debug APK，最后重新插桩运行宿主机测试以统计行覆盖率。任一步失败都会返回非零退出码。无需连接设备，不会刷机或广播交易。
+
+首次运行前，准备好以下依赖。
+
+- Rust 工具链、SDL2 开发库、`arm-none-eabi-gcc`、`flip-link`、Clang 和 `llvm-ar`。用 `rustup target add thumbv6m-none-eabi wasm32-unknown-unknown` 添加交叉编译目标。
+- Node.js 22、npm、pnpm 9、`zbarimg`、Chromium 及与 `Cargo.lock` 匹配的 `wasm-bindgen-cli`。脚本会按锁文件安装网页依赖。浏览器路径见下方测试边界。
+- JDK 17 或 21、Android SDK Platform 35。通过 `ANDROID_HOME` 或 `pico-android-helper/local.properties` 中的 `sdk.dir` 指定 SDK。
+- Python 3.9 以上及兼容当前 Rust 工具链的 LLVM 覆盖率工具。推荐 `rustup component add llvm-tools-preview`。脚本优先采用手工设置的 `LLVM_PROFDATA` 和 `LLVM_COV`，随后查找 Rust 自带工具和系统工具。
+
+### 单独运行各项检查
+
 ```bash
 # 包含 WASM 的宿主机测试、CLI 和无头模拟器
 cargo test --workspace --locked
 
-# 可选行覆盖率，需兼容当前 rustc 的 llvm-profdata 和 llvm-cov
-python3 scripts/coverage.py
+# 单独统计行覆盖率，使用上面安装的 llvm-tools-preview
+PATH="$(rustc --print target-libdir)/../bin:$PATH" python3 scripts/coverage.py
 
 # 启动桌面 SDL2 模拟器（内置 6 笔示例交易，支持 T / 1..9 / I 切换注入、Z 快进休眠时钟）
 cargo run -p pico-sim -- --demo
@@ -79,13 +96,13 @@ cargo run -p pico-sim -- --demo
 cargo run -p pico-sim -- --config crates/pico-sim/demos/demo-config.json --script <script.txt>
 
 # 编译 RP2040 硬件固件
-(cd pico && cargo build --release --bins)
+(cd pico && cargo build --locked --release --bins)
 
 # 构建生产版 WASM 和网页，再用 Chromium 驱动端到端测试
 (cd web && pnpm install --frozen-lockfile && pnpm run test:e2e)
 
-# 运行 Android 协议单元测试与构建 Debug APK
-(cd pico-android-helper && ./gradlew testDebugUnitTest assembleDebug)
+# 在 Debug 和 Release 下分别重新运行 Android 协议单元测试，构建 Debug APK
+(cd pico-android-helper && ./gradlew :app:testDebugUnitTest --rerun :app:testReleaseUnitTest --rerun :app:assembleDebug)
 ```
 
 ### 测试边界
