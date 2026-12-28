@@ -8,6 +8,9 @@ use bitcoin::Network;
 use heapless::Vec;
 use sha2::{Digest, Sha256};
 
+mod settings;
+pub use settings::Settings;
+
 pub const PAGE: usize = 256;
 pub type Words = [u16; MNEMONIC_WORDS];
 /// Both the cached record and temporary save/decode lists own their cleanup.
@@ -50,10 +53,11 @@ impl Drop for SecretPage {
 }
 
 pub const SECTOR_SIZE: usize = 4096;
-pub const STORAGE_SIZE: usize = 4 * SECTOR_SIZE;
+pub const KEY_STORAGE_SIZE: usize = 4 * SECTOR_SIZE;
+pub const STORAGE_SIZE: usize = KEY_STORAGE_SIZE + 2 * SECTOR_SIZE;
 
-// Physical slot numbers are relative to the last 16 KiB of flash. Only the
-// last pair overlaps the unscoped legacy storage. Never read it for Testnet4.
+// Keep slots 0..4 at their existing offsets in the last 16 KiB. Slots 4 and 5
+// are device settings and are physically before the keys on the Pico.
 fn first_slot(network: Network) -> Result<usize, Fault> {
     match network {
         Network::Testnet4 => Ok(0),
@@ -77,6 +81,8 @@ pub trait KeyStore {
     /// A failed selection leaves the previously selected network unchanged.
     fn load_keys(&mut self, network: Network) -> Result<(&[Words], LoadStatus), Fault>;
     fn save_keys(&mut self, network: Network, keys: &[Words]) -> Result<(), Fault>;
+    fn load_settings(&mut self) -> Result<Settings, Fault>;
+    fn save_settings(&mut self, settings: Settings) -> Result<(), Fault>;
 }
 const CHECKSUM: usize = PAGE - 32;
 const COMMIT: [u8; PAGE] = [0; PAGE];
@@ -252,6 +258,17 @@ impl<S: Sectors> Journal<S> {
 }
 
 impl<S: Sectors> KeyStore for Journal<S> {
+    fn load_settings(&mut self) -> Result<Settings, Fault> {
+        settings::load(&mut self.store)
+    }
+
+    fn save_settings(&mut self, settings: Settings) -> Result<(), Fault> {
+        if !self.writable {
+            return Err(Fault::Io);
+        }
+        settings::save(&mut self.store, settings)
+    }
+
     fn load_keys(&mut self, network: Network) -> Result<(&[Words], LoadStatus), Fault> {
         if !self.writable {
             return Err(Fault::Io);
@@ -354,7 +371,7 @@ mod tests {
     // Only the three used pages of each sector. NOR writes can clear bits only.
     #[derive(Clone)]
     struct Flash {
-        slots: [[[u8; PAGE]; 3]; 4],
+        slots: [[[u8; PAGE]; 3]; 6],
         cut: Option<(usize, usize)>,
         fail_read: bool,
     }
@@ -362,7 +379,7 @@ mod tests {
     impl Flash {
         fn blank() -> Self {
             Self {
-                slots: [[BLANK; 3]; 4],
+                slots: [[BLANK; 3]; 6],
                 cut: None,
                 fail_read: false,
             }
@@ -460,6 +477,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn settings_survive_torn_writes_and_leave_both_key_pairs_untouched() {
+        let mut j = open(Flash::blank(), MAIN);
+        j.save_keys(MAIN, &[words(1)]).unwrap();
+        j.load_keys(TEST).unwrap();
+        j.save_keys(TEST, &[words(2)]).unwrap();
+        let keys = j.store.slots[..4].to_vec();
+        let mut previous = Settings::default();
+        for units in [3, 20, 7] {
+            let next = Settings {
+                morse_gap_units: units,
+            };
+            for op in 0..3 {
+                let end = if op == 0 { PAGE * 3 } else { PAGE };
+                for n in [0, 1, 12, 128, 224, 255, end - 1, end] {
+                    let mut cut = Journal::new(j.store.clone());
+                    cut.store.cut = Some((op, n));
+                    assert!(cut.save_settings(next).is_err());
+                    assert!(!cut.needs_reopen());
+                    let mut reboot = Journal::new(cut.store);
+                    let committed = op == 2 && n == PAGE;
+                    assert_eq!(
+                        reboot.load_settings().unwrap(),
+                        if committed { next } else { previous }
+                    );
+                    reboot.save_settings(next).unwrap();
+                    assert_eq!(reboot.load_settings().unwrap(), next);
+                    assert_eq!(reboot.store.slots[..4], keys);
+                }
+            }
+            j.save_settings(next).unwrap();
+            assert_eq!(j.store.slots[..4], keys);
+            assert_eq!(j.keys(), &[words(2)]);
+            previous = next;
+        }
+        let settings = j.store.slots[4..].to_vec();
+        j.save_keys(TEST, &[]).unwrap();
+        assert_eq!(j.load_keys(MAIN).unwrap().0, &[words(1)]);
+        j.save_keys(MAIN, &[]).unwrap();
+        assert_eq!(j.store.slots[4..], settings);
+    }
+
+    #[test]
+    fn settings_skip_repeated_writes_and_fall_back_on_invalid_records() {
+        let mut j = Journal::new(Flash::blank());
+        let slow = Settings {
+            morse_gap_units: 12,
+        };
+        let fast = Settings { morse_gap_units: 4 };
+        assert_eq!(j.load_settings().unwrap(), Settings::default());
+        j.save_settings(slow).unwrap();
+        j.store.cut = Some((0, 0));
+        j.save_settings(slow).unwrap();
+        assert_eq!(j.store.cut.take(), Some((0, 0)));
+        j.save_settings(fast).unwrap();
+        j.store.slots[5][0][15] ^= 1;
+        assert_eq!(j.load_settings().unwrap(), slow);
+        // A valid checksum cannot override the supported timing range.
+        let page = &mut j.store.slots[4][0];
+        page[12] = 0;
+        let hash = Sha256::digest(&page[..CHECKSUM]);
+        page[CHECKSUM..].copy_from_slice(&hash);
+        assert_eq!(j.load_settings().unwrap(), Settings::default());
+        j.save_settings(fast).unwrap();
+        assert_eq!(j.load_settings().unwrap(), fast);
     }
 
     #[test]

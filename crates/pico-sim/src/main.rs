@@ -606,11 +606,14 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     }
     save_screen(&app, &mut display, settings, dir, "25_keygen_save.png");
 
-    // Discard -> Tools -> About
+    // Discard -> Tools -> Morse Gap -> About
     app.handle_next(&mut store);
     app.handle_next(&mut store);
     app.handle_ok(&mut store); // -> Tools
-    app.handle_next(&mut store); // item 2
+    app.handle_next(&mut store); // item 2 (Morse Gap)
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "37_morse_gap.png");
+    app.handle_ok(&mut store); // unchanged -> Tools
     app.handle_next(&mut store); // item 3 (About)
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "26_about.png");

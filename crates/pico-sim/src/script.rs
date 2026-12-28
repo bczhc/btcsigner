@@ -162,7 +162,11 @@ impl<'a> Runner<'a> {
                 '-' => 180_000,
                 other => return Err(format!("invalid morse symbol '{other}' (expected . or -)")),
             };
-            let gap_us = if i + 1 == elems.len() { 600_000 } else { 60_000 };
+            let gap_us = if i + 1 == elems.len() {
+                self.app.morse_gap_ms() * 1_000
+            } else {
+                60_000
+            };
 
             let s0 = self.app.tick_morse(true, self.now_us);
             self.apply_step(s0);
@@ -332,13 +336,14 @@ impl<'a> Runner<'a> {
             None => "null".to_string(),
         };
         println!(
-            "{{\"ui\":\"{:?}\",\"network\":\"{}\",\"keys\":{},\"unlocked\":{},\"screenOff\":{},\"timeMs\":{},\"patch\":{}}}",
+            "{{\"ui\":\"{:?}\",\"network\":\"{}\",\"keys\":{},\"unlocked\":{},\"screenOff\":{},\"timeMs\":{},\"morseGapMs\":{},\"patch\":{}}}",
             self.app.ui(),
             net,
             self.app.key_count(),
             self.app.unlocked_count(),
             self.app.is_screen_off(),
             self.now_us / 1_000,
+            self.app.morse_gap_ms(),
             patch_json
         );
     }

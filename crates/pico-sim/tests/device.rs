@@ -70,7 +70,7 @@ fn flash_is_separate_across_switch_reset_and_process_restart() {
     assert_eq!(s[1]["keys"], 0);
     assert_eq!(s[1]["unlocked"], 0);
     let first = fs::read(&flash).unwrap();
-    assert_eq!(first.len(), 16384);
+    assert_eq!(first.len(), 24576);
 
     configure("testnet4", 8..16);
     let (s, _) = simulate_with(
@@ -95,6 +95,46 @@ fn flash_is_separate_across_switch_reset_and_process_restart() {
     assert_eq!(second[..8192], fs::read(&flash).unwrap()[..8192]);
     fs::remove_file(flash).unwrap();
     fs::remove_file(cfg).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn morse_gap_persists_across_network_reset_and_restart_on_an_old_image() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("btcsigner-gap-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let flash = dir.join("flash.bin");
+    let args = ["--flash", flash.to_str().unwrap()];
+    fs::write(&flash, [0xff; 16384]).unwrap();
+    let input = format!(
+        "press next\npress ok\n{}morse ab4\npress next\nstate\n",
+        "morse a1\npress next\n".repeat(11)
+    );
+    let (s, _) = simulate_with(&args, &input);
+    assert_eq!(s[0]["keys"], 1);
+    let old = fs::read(&flash).unwrap();
+    assert_eq!(old.len(), 16384);
+    let menu = "hold back 900\npress next\npress next\npress ok\n";
+    let (s, _) = simulate_with(&args, &format!("{menu}press next\nstate\n"));
+    assert_eq!(s[0]["ui"], "MorseGap");
+    assert_eq!(s[0]["morseGapMs"], 480);
+    assert_eq!(fs::read(&flash).unwrap(), old);
+    let script = format!(
+        "{menu}{}press ok\nstate\npress back\npress back\npress ok\nstate\npress back\nhold ok 900\nstate\n",
+        "press next\n".repeat(4)
+    );
+    let (s, _) = simulate_with(&args, &script);
+    assert_eq!(s[0]["ui"], "Tools");
+    assert_eq!(s[1]["network"], "testnet4");
+    assert_eq!(s[2]["network"], "mainnet");
+    assert!(s.iter().all(|state| state["morseGapMs"] == 720));
+    let saved = fs::read(&flash).unwrap();
+    assert_eq!(saved.len(), 24576);
+    assert_eq!(saved[..16384], old);
+    let (s, _) = simulate_with(&args, "state\n");
+    assert_eq!(s[0]["morseGapMs"], 720);
+    assert_eq!(s[0]["keys"], 1);
+    fs::remove_file(flash).unwrap();
     fs::remove_dir(dir).unwrap();
 }
 
@@ -218,5 +258,5 @@ fn oled_gallery_renders_distinct_screens() {
         fs::remove_file(path).unwrap();
     }
     fs::remove_dir(dir).unwrap();
-    assert!(images.len() >= 36);
+    assert!(images.len() >= 37);
 }

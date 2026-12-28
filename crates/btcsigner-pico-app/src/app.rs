@@ -41,6 +41,7 @@ use crate::ui;
 use crate::wordlist;
 
 pub const WPM: f64 = 20.0;
+const MORSE_UNIT_MS: u64 = (1_200.0 / WPM) as u64;
 pub const MAX_KEYS: usize = 8;
 pub const MNEMONIC_WORDS: usize = 12;
 pub const DEBOUNCE_MICROS: u64 = 20_000;
@@ -73,11 +74,11 @@ const KEYGEN_WAVE_CAP: usize = 27;
 const P2A_WARN_SATS: u64 = 1_000;
 
 const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, delete
-const TOOLS_MENU_ITEMS: usize = 4; // Network, Key Generator, Lock & Wipe, About
+const TOOLS_MENU_ITEMS: usize = 5; // Network, Key Generator, Morse Gap, About, Lock & Wipe
 const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
 
 pub use crate::journal::KeyStore;
-use crate::journal::{Fault, Keys, LoadStatus, Words};
+use crate::journal::{Fault, Keys, LoadStatus, Settings, Words};
 
 /// Side-effects returned by `App` input methods for the platform shell to execute.
 #[derive(Default)]
@@ -124,6 +125,7 @@ pub enum Ui {
     Signed,
     Qr,
     Tools,
+    MorseGap,
     ConfirmSwitch,
     About,
     KeyGenEntropy,
@@ -294,6 +296,8 @@ pub struct App {
     qr_total: usize,
     qr_index: usize,
     morse_keyer: Keyer,
+    settings: Settings,
+    pending_gap: u8,
     morse_deb: Debouncer,
     seq: String<16>,
     seq_overflow: bool,
@@ -335,6 +339,13 @@ impl App {
         let (keys, status) = store.load_keys(network)?;
         let mut app = Self::new(keys);
         app.network = network;
+        match store.load_settings() {
+            Ok(settings) => {
+                app.settings = settings;
+                app.reset_morse_decoder();
+            }
+            Err(_) => app.set_done("SETTINGS ERROR", "Using defaults", "Check after reboot"),
+        }
         app.show_load_status(status);
         Ok(app)
     }
@@ -388,6 +399,8 @@ impl App {
             qr_total: 0,
             qr_index: 0,
             morse_keyer: Keyer::new(WPM, KeyerMode::Straight),
+            settings: Settings::default(),
+            pending_gap: Settings::default().morse_gap_units,
             morse_deb: Debouncer::new(),
             seq: String::new(),
             seq_overflow: false,
@@ -1169,11 +1182,24 @@ impl App {
         }
     }
 
-    fn reset_morse(&mut self) {
+    /// Silence after key release that commits a character in either input mode.
+    pub fn morse_gap_ms(&self) -> u64 {
+        u64::from(self.settings.morse_gap_units) * MORSE_UNIT_MS
+    }
+
+    fn reset_morse_decoder(&mut self) {
         self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
+        // Both space events finish a character. NEXT alone advances a mnemonic word.
+        let gap = u64::from(self.settings.morse_gap_units);
+        self.morse_keyer.char_space_units = gap;
+        self.morse_keyer.word_space_units = gap;
         self.morse_deb = Debouncer::new();
         self.seq.clear();
         self.seq_overflow = false;
+    }
+
+    fn reset_morse(&mut self) {
+        self.reset_morse_decoder();
         for w in self.words.iter_mut() {
             zeroize_string(w);
         }
@@ -1185,10 +1211,7 @@ impl App {
     }
 
     fn reset_passphrase(&mut self) {
-        self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
-        self.morse_deb = Debouncer::new();
-        self.seq.clear();
-        self.seq_overflow = false;
+        self.reset_morse_decoder();
         zeroize_string(&mut self.passphrase);
     }
 
@@ -1275,17 +1298,34 @@ impl App {
                         res.redraw = true;
                     }
                     2 => {
-                        self.wipe_secrets();
-                        self.ui = Ui::Restarting;
+                        self.pending_gap = self.settings.morse_gap_units;
+                        self.ui = Ui::MorseGap;
                         res.redraw = true;
-                        res.request_reset = true;
                     }
                     3 => {
                         self.ui = Ui::About;
                         res.redraw = true;
                     }
+                    4 => {
+                        self.wipe_secrets();
+                        self.ui = Ui::Restarting;
+                        res.redraw = true;
+                        res.request_reset = true;
+                    }
                     _ => {}
                 }
+            }
+            Ui::MorseGap => {
+                let mut settings = self.settings;
+                settings.morse_gap_units = self.pending_gap;
+                if settings != self.settings && store.save_settings(settings).is_err() {
+                    self.set_done("SETTINGS ERROR", "Save not confirmed", "Check after reboot");
+                } else {
+                    self.settings = settings;
+                    self.reset_morse_decoder();
+                    self.ui = Ui::Tools;
+                }
+                res.redraw = true;
             }
             Ui::KeyGenEntropy => {
                 if self.keygen_events >= KEYGEN_MIN_EVENTS {
@@ -1573,6 +1613,10 @@ impl App {
                 }
                 res.redraw = true;
             }
+            Ui::MorseGap => {
+                self.pending_gap = (self.pending_gap - 1).max(Settings::MIN_GAP);
+                res.redraw = true;
+            }
             Ui::About | Ui::ConfirmSwitch => {
                 self.ui = Ui::Tools;
                 res.redraw = true;
@@ -1748,6 +1792,10 @@ impl App {
                     self.tools_cursor += 1;
                     res.redraw = true;
                 }
+            }
+            Ui::MorseGap => {
+                self.pending_gap = (self.pending_gap + 1).min(Settings::MAX_GAP);
+                res.redraw = true;
             }
             Ui::KeyGenEntropy => {}
             Ui::KeyGenShow => {
@@ -2081,6 +2129,7 @@ impl App {
             Ui::Signed => self.render_signed(display),
             Ui::Qr => self.render_qr(display),
             Ui::Tools => self.render_tools(display),
+            Ui::MorseGap => self.render_morse_gap(display),
             Ui::ConfirmSwitch => {
                 ui::begin_frame(display, "SWITCH NETWORK?", self.net_badge());
                 ui::text_body_center(display, "Discard RAM keys?", 18);
@@ -2594,6 +2643,8 @@ impl App {
     fn render_tools<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         ui::begin_frame(display, "TOOLS", self.net_badge());
 
+        let mut gap = String::<8>::new();
+        let _ = write!(&mut gap, "{}ms", self.morse_gap_ms());
         let start = self.tools_cursor.saturating_sub(2);
         for slot in 0..3 {
             let idx = start + slot;
@@ -2612,8 +2663,9 @@ impl App {
                     },
                 ),
                 1 => ("Key Generator", "offline"),
-                2 => ("Lock & Wipe", "reboot"),
-                _ => ("About", "info"),
+                2 => ("Morse Gap", gap.as_str()),
+                3 => ("About", "info"),
+                _ => ("Lock & Wipe", "reboot"),
             };
             ui::draw_menu_row(display, y, left, right, selected);
         }
@@ -2629,6 +2681,25 @@ impl App {
             ""
         };
         ui::draw_footer(display, left_nav, "OPEN", right_nav);
+    }
+
+    fn render_morse_gap<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        ui::begin_frame(display, "MORSE GAP", "FLASH");
+        ui::text_small_center(display, "Char / word pause", 14);
+        let mut gap = String::<8>::new();
+        let units = self.pending_gap;
+        let _ = write!(&mut gap, "{} ms", u64::from(units) * MORSE_UNIT_MS);
+        ui::text_hero_center(display, &gap, 25);
+        ui::draw_progress_bar_with_tick(
+            display, 8, 42, 112, 7,
+            u32::from(units - Settings::MIN_GAP),
+            u32::from(Settings::MAX_GAP - Settings::MIN_GAP),
+            u32::from(Settings::default().morse_gap_units - Settings::MIN_GAP),
+        );
+        let left = if units > Settings::MIN_GAP { "<FASTER" } else { "" };
+        let right = if units < Settings::MAX_GAP { "SLOWER>" } else { "" };
+        let action = if units == self.settings.morse_gap_units { "DONE" } else { "SAVE" };
+        ui::draw_footer_cta(display, left, action, right);
     }
 
     fn render_about<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -3491,6 +3562,7 @@ mod tests {
         main: crate::journal::Keys,
         test: crate::journal::Keys,
         fail_load: bool,
+        settings: Settings,
     }
 
     impl MemStore {
@@ -3508,6 +3580,15 @@ mod tests {
     }
 
     impl KeyStore for MemStore {
+        fn load_settings(&mut self) -> core::result::Result<Settings, Fault> {
+            Ok(self.settings)
+        }
+
+        fn save_settings(&mut self, settings: Settings) -> core::result::Result<(), Fault> {
+            self.settings = settings;
+            Ok(())
+        }
+
         fn load_keys(&mut self, network: Network) -> core::result::Result<(&[Words], LoadStatus), Fault> {
             if self.fail_load {
                 return Err(Fault::Io);
@@ -3756,6 +3837,52 @@ mod tests {
         assert!(r1.request_reset);
         assert_eq!(app.ui(), Ui::Restarting);
         assert_eq!(app.unlocked_count(), 0);
+    }
+
+    #[test]
+    fn morse_gap_changes_silence_for_mnemonics_and_passphrases_only() {
+        let mut store = MemStore::new();
+        let mut app = App::boot(Network::Bitcoin, &mut store).unwrap();
+        assert_eq!(app.morse_gap_ms(), 480);
+        app.ui = Ui::Tools;
+        app.handle_next(&mut store);
+        app.handle_next(&mut store);
+        for gap in [180, 1200] {
+            app.handle_ok(&mut store);
+            assert_eq!(app.ui(), Ui::MorseGap);
+            for _ in 0..25 {
+                if gap == 180 {
+                    app.handle_back();
+                } else {
+                    app.handle_next(&mut store);
+                }
+            }
+            assert_ne!(app.morse_gap_ms(), gap);
+            app.handle_ok(&mut store);
+            assert_eq!(app.morse_gap_ms(), gap);
+            assert_eq!(app.ui(), Ui::Tools);
+            app.reset_morse();
+            app.ui = Ui::AddingKey;
+            app.tick_morse(true, 100_000);
+            app.tick_morse(false, 160_000);
+            let deadline = 160_000 + gap * 1000;
+            app.tick_morse(false, deadline - 1);
+            assert!(app.words[0].is_empty());
+            app.tick_morse(false, deadline);
+            assert_eq!(app.words[0].as_str(), "e");
+            assert_eq!(app.idx, 0);
+
+            app.reset_passphrase();
+            app.ui = Ui::UnlockKey;
+            app.tick_morse(true, 2_000_000);
+            app.tick_morse(false, 2_180_000);
+            let deadline = 2_180_000 + gap * 1000;
+            app.tick_morse(false, deadline - 1);
+            assert!(app.passphrase.is_empty());
+            app.tick_morse(false, deadline);
+            assert_eq!(app.passphrase.as_str(), "t");
+            app.ui = Ui::Tools;
+        }
     }
 
     #[test]

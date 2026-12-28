@@ -1,11 +1,13 @@
-//! Back the same four-sector journal as the device with a local flash image.
+//! File order follows logical slots. Settings follow the original four key sectors.
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
-use btcsigner_pico_app::journal::{Fault, PAGE, SECTOR_SIZE, STORAGE_SIZE, Sectors};
+use btcsigner_pico_app::journal::{
+    Fault, KEY_STORAGE_SIZE, PAGE, SECTOR_SIZE, STORAGE_SIZE, Sectors,
+};
 
 pub struct SimFlash {
     bytes: Vec<u8>,
@@ -33,13 +35,14 @@ impl SimFlash {
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let mut file = options.create_new(false).open(path)?;
-                if file.metadata()?.len() != STORAGE_SIZE as u64 {
+                let len = file.metadata()?.len();
+                if len != STORAGE_SIZE as u64 && len != KEY_STORAGE_SIZE as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "expected a 16 KiB flash image. Keep the old file and use a new --flash path",
+                        "expected a 16 or 24 KiB flash image. Keep the old file and use a new --flash path",
                     ));
                 }
-                file.read_exact(&mut bytes)?;
+                file.read_exact(&mut bytes[..len as usize])?;
                 file
             }
             Err(e) => return Err(e),
@@ -52,6 +55,19 @@ impl SimFlash {
 
     fn persist(&mut self, offset: usize, len: usize) -> Result<(), Fault> {
         if let Some(file) = &mut self.file {
+            // Leave 16 KiB images untouched until the first settings change.
+            if offset >= KEY_STORAGE_SIZE
+                && file.metadata().map_err(|_| Fault::Io)?.len() == KEY_STORAGE_SIZE as u64
+            {
+                // Set the final length first so interruption cannot leave a
+                // partially appended image that refuses to open on restart.
+                file.set_len(STORAGE_SIZE as u64)
+                    .and_then(|_| file.seek(SeekFrom::Start(KEY_STORAGE_SIZE as u64)))
+                    .and_then(|_| file.write_all(&self.bytes[KEY_STORAGE_SIZE..]))
+                    .and_then(|_| file.sync_data())
+                    .map_err(|_| Fault::Io)?;
+                return Ok(());
+            }
             file.seek(SeekFrom::Start(offset as u64))
                 .and_then(|_| file.write_all(&self.bytes[offset..offset + len]))
                 .and_then(|_| file.sync_data())
