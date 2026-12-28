@@ -46,6 +46,10 @@ pub const MAX_KEYS: usize = 8;
 pub const MNEMONIC_WORDS: usize = 12;
 pub const DEBOUNCE_MICROS: u64 = 20_000;
 pub const LONG_PRESS_MICROS: u64 = 800_000;
+/// Hold delay before BACK/NEXT auto-repeat kicks in on list/slider screens (400 ms).
+pub const REPEAT_DELAY_MICROS: u64 = 400_000;
+/// Interval between consecutive auto-repeat steps while held (110 ms ≈ 9 steps/s).
+pub const REPEAT_INTERVAL_MICROS: u64 = 110_000;
 pub const MAX_PASSPHRASE: usize = 128;
 
 /// Idle duration before turning off the OLED panel (2 minutes) to prevent SSD1306 burn-in.
@@ -260,10 +264,15 @@ struct ButtonTracker {
     prev_next: bool,
     back_hold_start: Option<u64>,
     back_long_fired: bool,
+    back_short_fired: bool,
+    back_repeat_ui: Option<Ui>,
+    back_next_repeat: u64,
     ok_hold_start: Option<u64>,
     ok_short_fired: bool,
     next_hold_start: Option<u64>,
     next_short_fired: bool,
+    next_repeat_ui: Option<Ui>,
+    next_next_repeat: u64,
 }
 
 pub struct App {
@@ -886,10 +895,13 @@ impl App {
                 self.wake_swallow = true;
                 self.btns.back_hold_start = None;
                 self.btns.back_long_fired = false;
+                self.btns.back_short_fired = false;
+                self.btns.back_repeat_ui = None;
                 self.btns.ok_hold_start = None;
                 self.btns.ok_short_fired = false;
                 self.btns.next_hold_start = None;
                 self.btns.next_short_fired = false;
+                self.btns.next_repeat_ui = None;
                 res.display_power = Some(true);
                 res.redraw = true;
             }
@@ -902,35 +914,50 @@ impl App {
             return res;
         }
 
-        // BACK: long press (0.8s) opens TOOLS on Idle;
-        // short press (>=20ms) calls handle_back everywhere.
+        // BACK: on Idle, long press (0.8s) opens TOOLS;
+        // elsewhere, fires immediately once held >=20ms, and auto-repeats on safe
+        // list/slider screens after 400ms (braking at index 0 so holding BACK never exits).
         if press_back {
             self.btns.back_hold_start = Some(now_us);
             self.btns.back_long_fired = false;
+            self.btns.back_short_fired = false;
+            self.btns.back_repeat_ui = None;
         }
-        if back && !self.btns.back_long_fired {
+        if back {
             if let Some(t0) = self.btns.back_hold_start {
-                if now_us.wrapping_sub(t0) >= LONG_PRESS_MICROS {
-                    self.btns.back_long_fired = true;
-                    if self.ui == Ui::Idle {
+                let held = now_us.wrapping_sub(t0);
+                if self.ui == Ui::Idle {
+                    if !self.btns.back_long_fired && held >= LONG_PRESS_MICROS {
+                        self.btns.back_long_fired = true;
                         self.tools_cursor = 0;
                         self.ui = Ui::Tools;
                         res.redraw = true;
                     }
+                } else if !self.btns.back_long_fired && !self.btns.back_short_fired {
+                    if held >= DEBOUNCE_MICROS {
+                        self.btns.back_short_fired = true;
+                        let start_ui = self.ui;
+                        res.merge(self.handle_back());
+                        if self.ui == start_ui {
+                            self.btns.back_repeat_ui = Some(start_ui);
+                            self.btns.back_next_repeat = t0.wrapping_add(REPEAT_DELAY_MICROS);
+                        }
+                    }
+                } else if !self.btns.back_long_fired
+                    && self.btns.back_repeat_ui == Some(self.ui)
+                    && self.can_repeat_back()
+                    && now_us.wrapping_sub(self.btns.back_next_repeat) < (u64::MAX / 2)
+                {
+                    self.btns.back_next_repeat = now_us.wrapping_add(REPEAT_INTERVAL_MICROS);
+                    res.merge(self.handle_back());
                 }
             }
         }
         if release_back {
-            let held = self
-                .btns
-                .back_hold_start
-                .map(|t0| now_us.wrapping_sub(t0))
-                .unwrap_or(0);
-            if !self.btns.back_long_fired && held >= DEBOUNCE_MICROS {
-                res.merge(self.handle_back());
-            }
             self.btns.back_hold_start = None;
             self.btns.back_long_fired = false;
+            self.btns.back_short_fired = false;
+            self.btns.back_repeat_ui = None;
         }
 
         // OK: on Idle, long press (0.8s) wipes secrets & requests soft reset;
@@ -961,15 +988,31 @@ impl App {
             self.btns.ok_short_fired = false;
         }
 
-        // NEXT: fires once held for >=20ms.
+        // NEXT: fires once held >=20ms, and auto-repeats on safe list/slider screens
+        // after 400ms (never on delete confirmations or transaction review screens).
         if press_next {
             self.btns.next_hold_start = Some(now_us);
             self.btns.next_short_fired = false;
+            self.btns.next_repeat_ui = None;
         }
-        if next && !self.btns.next_short_fired {
+        if next {
             if let Some(t0) = self.btns.next_hold_start {
-                if now_us.wrapping_sub(t0) >= DEBOUNCE_MICROS {
-                    self.btns.next_short_fired = true;
+                let held = now_us.wrapping_sub(t0);
+                if !self.btns.next_short_fired {
+                    if held >= DEBOUNCE_MICROS {
+                        self.btns.next_short_fired = true;
+                        let start_ui = self.ui;
+                        res.merge(self.handle_next(store));
+                        if self.ui == start_ui {
+                            self.btns.next_repeat_ui = Some(start_ui);
+                            self.btns.next_next_repeat = t0.wrapping_add(REPEAT_DELAY_MICROS);
+                        }
+                    }
+                } else if self.btns.next_repeat_ui == Some(self.ui)
+                    && self.can_repeat_next()
+                    && now_us.wrapping_sub(self.btns.next_next_repeat) < (u64::MAX / 2)
+                {
+                    self.btns.next_next_repeat = now_us.wrapping_add(REPEAT_INTERVAL_MICROS);
                     res.merge(self.handle_next(store));
                 }
             }
@@ -977,9 +1020,52 @@ impl App {
         if release_next {
             self.btns.next_hold_start = None;
             self.btns.next_short_fired = false;
+            self.btns.next_repeat_ui = None;
         }
 
         res
+    }
+
+    fn can_repeat_back(&self) -> bool {
+        match self.ui {
+            Ui::Tools => self.tools_cursor > 0,
+            Ui::Keys => self.key_cursor > 0,
+            Ui::KeyDetail => {
+                self.keys
+                    .get(self.key_cursor)
+                    .is_some_and(|k| k.derived.is_some())
+                    && self.key_menu_cursor > 0
+            }
+            Ui::MorseGap => self.pending_gap > Settings::MIN_GAP,
+            Ui::OledBrightness => self.pending_brightness > 0,
+            Ui::OledRefresh => self.pending_refresh > 0,
+            Ui::ScreenOffTimeout => self.pending_screen_off > Settings::SCREEN_OFF_PRESETS[0],
+            Ui::AutoLockTimeout => self.pending_auto_lock > Settings::AUTO_LOCK_PRESETS[0],
+            _ => false,
+        }
+    }
+
+    fn can_repeat_next(&self) -> bool {
+        match self.ui {
+            Ui::Tools => self.tools_cursor + 1 < TOOLS_MENU_ITEMS,
+            Ui::Keys => self.key_cursor < self.keys.len(),
+            Ui::KeyDetail => {
+                self.keys
+                    .get(self.key_cursor)
+                    .is_some_and(|k| k.derived.is_some())
+                    && self.key_menu_cursor + 1 < KEY_MENU_ITEMS
+            }
+            Ui::MorseGap => self.pending_gap < Settings::MAX_GAP,
+            Ui::OledBrightness => self.pending_brightness < Settings::MAX_BRIGHTNESS,
+            Ui::OledRefresh => self.pending_refresh < Settings::MAX_REFRESH,
+            Ui::ScreenOffTimeout => {
+                self.pending_screen_off < *Settings::SCREEN_OFF_PRESETS.last().unwrap()
+            }
+            Ui::AutoLockTimeout => {
+                self.pending_auto_lock < *Settings::AUTO_LOCK_PRESETS.last().unwrap()
+            }
+            _ => false,
+        }
     }
 
     /// Free-form Morse key entropy capture in `Ui::KeyGenEntropy`:
@@ -4331,6 +4417,69 @@ mod tests {
         let rebooted = App::boot(Network::Bitcoin, &mut store).unwrap();
         assert_eq!(rebooted.screen_off_mins(), 1);
         assert_eq!(rebooted.auto_lock_mins(), 3);
+    }
+
+    #[test]
+    fn hold_back_and_next_repeat_on_menus_and_sliders_but_stop_at_top_and_never_delete() {
+        let mut store = MemStore::new();
+        let mut app = App::boot(Network::Bitcoin, &mut store).unwrap();
+        app.add_mnemonic_indices(abandon_indices(), &mut store).unwrap();
+
+        let hold_btn = |app: &mut App,
+                        store: &mut MemStore,
+                        back: bool,
+                        next: bool,
+                        start_us: u64,
+                        dur_ms: u64| {
+            let mut t = start_us;
+            app.poll_buttons(back, false, next, t, store);
+            for _ in 0..(dur_ms / 25) {
+                t += 25_000;
+                app.poll_buttons(back, false, next, t, store);
+            }
+            t += 25_000;
+            app.poll_buttons(false, false, false, t, store);
+            t + 25_000
+        };
+
+        // 1. Hold NEXT in Tools -> repeats smoothly to the last item (TOOLS_MENU_ITEMS - 1)
+        app.ui = Ui::Tools;
+        app.tools_cursor = 0;
+        let t = hold_btn(&mut app, &mut store, false, true, 100_000, 1_500);
+        assert_eq!(app.ui(), Ui::Tools);
+        assert_eq!(app.tools_cursor, TOOLS_MENU_ITEMS - 1);
+
+        // 2. Hold BACK in Tools -> repeats up to 0 and BRAKES without exiting to Idle!
+        let t = hold_btn(&mut app, &mut store, true, false, t, 1_500);
+        assert_eq!(app.ui(), Ui::Tools);
+        assert_eq!(app.tools_cursor, 0);
+
+        // 3. Releasing and pressing BACK once at 0 exits cleanly to Idle
+        let t = hold_btn(&mut app, &mut store, true, false, t, 50);
+        assert_eq!(app.ui(), Ui::Idle);
+
+        // 4. Hold NEXT on MorseGap -> repeats smoothly up to MAX_GAP (1200ms)
+        app.ui = Ui::MorseGap;
+        app.pending_gap = Settings::default().morse_gap_units;
+        let t = hold_btn(&mut app, &mut store, false, true, t, 2_000);
+        assert_eq!(app.ui(), Ui::MorseGap);
+        assert_eq!(app.pending_gap, Settings::MAX_GAP);
+
+        // 5. Hold BACK on About -> pops back to Tools ONCE and does NOT repeat up Tools!
+        app.tools_cursor = 5;
+        app.ui = Ui::About;
+        let t = hold_btn(&mut app, &mut store, true, false, t, 1_200);
+        assert_eq!(app.ui(), Ui::Tools);
+        assert_eq!(app.tools_cursor, 5);
+
+        // 6. Hold NEXT on KeyConfirm (delete key) -> fires ONCE only, NEVER repeats to delete!
+        app.key_cursor = 0;
+        app.confirm_count = 3;
+        app.ui = Ui::KeyConfirm;
+        let _ = hold_btn(&mut app, &mut store, false, true, t, 1_500);
+        assert_eq!(app.ui(), Ui::KeyConfirm);
+        assert_eq!(app.confirm_count, 2);
+        assert_eq!(app.key_count(), 1);
     }
 
     #[test]
