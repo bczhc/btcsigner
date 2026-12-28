@@ -3040,15 +3040,7 @@ impl App {
             self.auto_lock_mins()
         );
         ui::text_small_center(display, timers.as_str(), 28);
-        let mut info = String::<28>::new();
-        let _ = write!(
-            &mut info,
-            "Net: {} | Keys: {}/{}",
-            self.net_badge(),
-            self.keys.len(),
-            MAX_KEYS
-        );
-        ui::text_small_center(display, info.as_str(), 40);
+        ui::text_small_center(display, concat!("Git: ", env!("BTCSIGNER_GIT_HASH")), 40);
         ui::draw_footer(display, "<BACK", "", "");
     }
 
