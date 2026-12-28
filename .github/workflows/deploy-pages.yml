@@ -1,0 +1,100 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-gh-pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure clang/llvm-ar for secp256k1 wasm32 build
+        run: |
+          if ! command -v clang >/dev/null 2>&1 || ! command -v llvm-ar >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang llvm
+          fi
+          clang --version | head -n 1
+
+      - name: Install matching wasm-bindgen-cli
+        run: |
+          VER="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)"
+          if [ -z "$VER" ]; then
+            echo "Failed to detect wasm-bindgen version from Cargo.lock" >&2
+            exit 1
+          fi
+          echo "Installing wasm-bindgen-cli v${VER}..."
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${VER}/wasm-bindgen-${VER}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/wasm-bindgen" --version
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Build WASM and Web bundle
+        run: pnpm --dir web run build:all
+
+      - name: Publish web/dist to gh-pages branch
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          WORK="$RUNNER_TEMP/gh-pages"
+          rm -rf "$WORK"
+
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch --no-tags --depth=1 origin gh-pages
+            git worktree add --detach "$WORK" FETCH_HEAD
+          else
+            git worktree add --orphan -b gh-pages "$WORK"
+          fi
+
+          # Remove previous build output while keeping .git intact
+          find "$WORK" -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -r web/dist/. "$WORK/"
+          touch "$WORK/.nojekyll"
+
+          git -C "$WORK" config user.name "github-actions[bot]"
+          git -C "$WORK" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WORK" add -A
+
+          if git -C "$WORK" diff --cached --quiet; then
+            echo "No changes in web/dist; skipping gh-pages push."
+            exit 0
+          fi
+
+          git -C "$WORK" commit -m "deploy web from master ${SHORT_SHA}"
+          git -C "$WORK" push origin HEAD:refs/heads/gh-pages
