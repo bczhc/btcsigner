@@ -363,8 +363,62 @@ select {
   align-items: end;
 }
 
+.input-head-actions,
 .output-head-actions {
   margin-left: auto;
+}
+
+.fold-block {
+  border-top: 1px solid var(--border);
+  padding-top: 2px;
+}
+
+.fold-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 6px 5px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  min-height: 32px;
+  transition: color 0.12s;
+}
+
+.fold-toggle:hover {
+  color: var(--text);
+}
+
+.fold-toggle::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 0.16s ease;
+}
+
+.fold-toggle[aria-expanded='true']::after {
+  transform: translateY(2px) rotate(225deg);
+}
+
+.fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+}
+
+.fold-body-grid {
+  padding-top: 8px;
 }
 
 .output-change-note {
@@ -682,6 +736,8 @@ select {
   padding: 9px 11px;
   font-family: var(--mono);
   font-size: 12.5px;
+  line-height: 1.5;
+  min-height: calc(1.5em + 20px);
   max-height: 220px;
   overflow: auto;
   white-space: pre-wrap;
@@ -1285,33 +1341,34 @@ select {
     border-radius: 9px;
   }
 
-  .item-actions {
-    width: 100%;
-    gap: 6px;
-  }
-
-  .item-action-grow {
-    flex: 1;
-  }
-
   .outpoint-row {
     grid-template-columns: minmax(0, 1fr) 72px;
     gap: 6px;
   }
 
+  .input-item-head,
   .output-item-head {
     gap: 7px 6px;
   }
 
+  .input-head-title,
   .output-head-title {
     order: 1;
     gap: 5px;
   }
 
+  .input-head-actions,
   .output-head-actions {
     order: 2;
     margin-left: auto;
     gap: 5px;
+  }
+
+  .input-mode-seg {
+    order: 3;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .output-mode-seg {
@@ -1321,6 +1378,7 @@ select {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
+  .input-mode-seg button,
   .output-mode-seg button {
     padding: 6px 4px;
     text-align: center;

@@ -503,23 +503,9 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
 
       <!-- Input cards -->
       <div v-for="(inp, idx) in inputs" :key="inp.id" class="item-card">
-        <div class="item-head">
-          <div class="row">
+        <div class="item-head input-item-head">
+          <div class="row input-head-title">
             <strong>Input #{{ idx }}</strong>
-            <div class="segmented">
-              <button
-                :class="{ active: inp.mode === 'sign' }"
-                @click="updateField(inp.id, 'mode', 'sign')"
-              >
-                自动签名
-              </button>
-              <button
-                :class="{ active: inp.mode === 'custom' }"
-                @click="updateField(inp.id, 'mode', 'custom')"
-              >
-                自定义脚本
-              </button>
-            </div>
             <template v-if="inp.mode === 'sign' && inp.prevScriptPubKey.trim()">
               <template v-for="res in [inspectPrevScript(inp.prevScriptPubKey)]" :key="inp.id">
                 <span
@@ -565,17 +551,30 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               {{ sighashShortName(effectiveSighash(inp.sighash, inputScriptKind(inp))) }}
             </span>
           </div>
-          <div class="row item-actions">
+
+          <div class="segmented input-mode-seg">
             <button
-              class="btn btn-sm item-action-grow"
+              :class="{ active: inp.mode === 'sign' }"
+              @click="updateField(inp.id, 'mode', 'sign')"
+            >
+              自动签名
+            </button>
+            <button
+              :class="{ active: inp.mode === 'custom' }"
+              @click="updateField(inp.id, 'mode', 'custom')"
+            >
+              自定义脚本
+            </button>
+          </div>
+
+          <div class="row input-head-actions">
+            <button
+              class="btn btn-sm"
               :disabled="inp.fetching || offlineMode"
               :title="offlineMode ? '离线模式已禁用链上拉取' : undefined"
               @click="fetchSingleInput(inp)"
             >
               {{ inp.fetching ? '拉取中...' : '拉取链上数据' }}
-            </button>
-            <button class="btn btn-sm" @click="updateField(inp.id, 'showAdvanced', !inp.showAdvanced)">
-              {{ inp.showAdvanced ? '收起高级' : '高级' }}
             </button>
             <button class="btn btn-sm btn-danger" @click="removeInput(inp.id)">删除</button>
           </div>
@@ -924,72 +923,93 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           </div>
         </template>
 
-        <!-- Per-input advanced sequence & sighash -->
-        <template v-if="inp.showAdvanced">
-          <div class="field">
-            <label class="field-label">
-              <span>Sequence (u32 / 0x hex)</span>
-              <span v-if="parseU32(inp.sequence) !== null" class="muted mono" style="font-size: 12.5px">
-                {{ formatHexU32(parseU32(inp.sequence)!) }} · {{ describeSequence(parseU32(inp.sequence)!) }}
-              </span>
-            </label>
-            <input
-              class="input input-sm mono"
-              :value="inp.sequence"
-              @input="updateField(inp.id, 'sequence', ($event.target as HTMLInputElement).value)"
-            />
-            <div class="row seq-presets" style="gap: 6px; margin-top: 2px">
-              <button
-                v-for="preset in SEQUENCE_PRESETS"
-                :key="preset.value"
-                class="btn btn-sm"
-                :class="parseU32(inp.sequence) === preset.value ? 'btn-primary' : ''"
-                @click="updateField(inp.id, 'sequence', String(preset.value))"
+        <!-- Per-input foldable advanced sequence & sighash -->
+        <div class="fold-block">
+          <button
+            type="button"
+            class="fold-toggle"
+            :aria-expanded="inp.showAdvanced"
+            @click="updateField(inp.id, 'showAdvanced', !inp.showAdvanced)"
+          >
+            <span>
+              {{
+                inp.mode === 'sign' || (inp.mode === 'custom' && countTemplateSlots(inp) > 0)
+                  ? '高级选项 (Sequence / SigHash)'
+                  : '高级选项 (Sequence)'
+              }}
+            </span>
+          </button>
+          <div v-if="inp.showAdvanced" class="fold-body">
+            <div class="field">
+              <label class="field-label">
+                <span>Sequence (u32 / 0x hex)</span>
+                <span v-if="parseU32(inp.sequence) !== null" class="muted mono" style="font-size: 12.5px">
+                  {{ formatHexU32(parseU32(inp.sequence)!) }} · {{ describeSequence(parseU32(inp.sequence)!) }}
+                </span>
+              </label>
+              <input
+                class="input input-sm mono"
+                :value="inp.sequence"
+                @input="updateField(inp.id, 'sequence', ($event.target as HTMLInputElement).value)"
+              />
+              <div class="row seq-presets" style="gap: 6px; margin-top: 2px">
+                <button
+                  v-for="preset in SEQUENCE_PRESETS"
+                  :key="preset.value"
+                  class="btn btn-sm"
+                  :class="parseU32(inp.sequence) === preset.value ? 'btn-primary' : ''"
+                  @click="updateField(inp.id, 'sequence', String(preset.value))"
+                >
+                  {{ preset.label }}
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="inp.mode === 'sign' || (inp.mode === 'custom' && countTemplateSlots(inp) > 0)"
+              class="field"
+            >
+              <label class="field-label">
+                <span>SigHash Type{{ inp.mode === 'custom' ? '（@sig 默认继承）' : '' }}</span>
+                <span
+                  v-if="
+                    effectiveSighash(inp.sighash, inputScriptKind(inp)) !==
+                    defaultSighashForKind(inputScriptKind(inp))
+                  "
+                  style="color: var(--warning); font-weight: 600"
+                >
+                  非默认（将写入未签名 JSON）
+                </span>
+              </label>
+              <select
+                class="select input-sm"
+                :value="effectiveSighash(inp.sighash, inputScriptKind(inp))"
+                @change="onChangeSighash(inp, Number(($event.target as HTMLSelectElement).value))"
               >
-                {{ preset.label }}
-              </button>
+                <option
+                  v-for="opt in inputScriptKind(inp) === 'P2TR' ? SIGHASH_OPTIONS_P2TR : SIGHASH_OPTIONS"
+                  :key="opt.code"
+                  :value="opt.code"
+                >
+                  {{ opt.label }}
+                </option>
+              </select>
             </div>
           </div>
-
-          <div
-            v-if="inp.mode === 'sign' || (inp.mode === 'custom' && countTemplateSlots(inp) > 0)"
-            class="field"
-          >
-            <label class="field-label">
-              <span>SigHash Type{{ inp.mode === 'custom' ? '（@sig 默认继承）' : '' }}</span>
-              <span
-                v-if="
-                  effectiveSighash(inp.sighash, inputScriptKind(inp)) !==
-                  defaultSighashForKind(inputScriptKind(inp))
-                "
-                style="color: var(--warning); font-weight: 600"
-              >
-                非默认（将写入未签名 JSON）
-              </span>
-            </label>
-            <select
-              class="select input-sm"
-              :value="effectiveSighash(inp.sighash, inputScriptKind(inp))"
-              @change="onChangeSighash(inp, Number(($event.target as HTMLSelectElement).value))"
-            >
-              <option
-                v-for="opt in inputScriptKind(inp) === 'P2TR' ? SIGHASH_OPTIONS_P2TR : SIGHASH_OPTIONS"
-                :key="opt.code"
-                :value="opt.code"
-              >
-                {{ opt.label }}
-              </option>
-            </select>
-          </div>
-        </template>
+        </div>
       </div>
 
       <!-- Global TX advanced fields -->
-      <div>
-        <button class="btn btn-sm" @click="showTxAdvanced = !showTxAdvanced">
-          {{ showTxAdvanced ? '收起交易高级字段 (version / lockTime)' : '交易高级字段 (version / lockTime)' }}
+      <div class="fold-block">
+        <button
+          type="button"
+          class="fold-toggle"
+          :aria-expanded="showTxAdvanced"
+          @click="showTxAdvanced = !showTxAdvanced"
+        >
+          <span>交易高级字段 (version / lockTime)</span>
         </button>
-        <div v-if="showTxAdvanced" class="grid-2" style="margin-top: 10px">
+        <div v-if="showTxAdvanced" class="grid-2 fold-body-grid">
           <div class="field">
             <label class="field-label">Version</label>
             <input
