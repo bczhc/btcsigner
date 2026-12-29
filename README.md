@@ -60,7 +60,7 @@
 
 完整 Pico 使用说明书见：[pico/MANUAL.md](pico/MANUAL.md)
 
-在 `KEY MANAGER` 选中密钥，锁定详情按右键 `MENU`，已解锁时选择 `Key options`。可编辑 24 字符的公开备注，选中长备注时自动滚动。`Show words 1+2` 可临时查看前两词以核对纸质备份。详见[钥匙管理说明](pico/MANUAL.md)。
+在 `KEY MANAGER` 选中密钥，锁定详情按右键 `MENU`，已解锁时选择 `Key options`。可编辑 24 字符的公开备注，选中长备注时自动滚动。输入备注或口令时，短按右键插入空格，长按切换大小写。末尾空格在编辑时显示为 `_`。`Show words 1+2` 可临时查看前两词以核对纸质备份。详见[钥匙管理说明](pico/MANUAL.md)。
 
 主页长按左键进入 `TOOLS`，可调节并持久化保存 `Morse Gap`（莫尔斯停顿间隔）、`Brightness`（OLED 亮度）、`OLED Refresh`（OLED 扫描刷新率）、`Screen Off`（息屏时长）与 `Auto Lock`（自动上锁时长）。按中键保存，两个网络共用，重启后保留。
 

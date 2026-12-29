@@ -105,13 +105,21 @@ fn morse_memo_scroll_reboot_hint_and_clear() {
     fs::create_dir(&dir).unwrap();
     let flash = dir.join("flash.bin");
     let args = ["--flash", flash.to_str().unwrap()];
-    let label = "abcdefghijklmnopqrstuvwx";
+    let label = "Cold Wallet BTC test-01 ";
     let start = dir.join("start.png");
     let shifted = dir.join("shifted.png");
     let after = dir.join("after.png");
     let script = format!(
-        "press next\npress ok\n{}morse ab4\npress next\npress ok\npress next\nstate\npress ok\nstate\nmorse {label}\npress ok\npress back\nshot {}\nwait 2100\nshot {}\n",
-        "morse a1\npress next\n".repeat(11), start.display(), shifted.display()
+        concat!(
+            "press next\npress ok\n{}morse ab4\npress next\npress ok\npress next\nstate\npress ok\nstate\n",
+            "morse cold\npress next\nmorse wallet\npress next\n",
+            "hold next 1000\nmorse btc\npress next\n",
+            "hold next 900\nmorse test-01\npress next\n",
+            "press ok\npress back\nshot {}\nwait 2100\nshot {}\n",
+        ),
+        "morse a1\npress next\n".repeat(11),
+        start.display(),
+        shifted.display()
     );
     let (s, _) = simulate_with(&args, &script);
     assert_eq!(s[0]["ui"], "KeyOptions");

@@ -256,6 +256,47 @@ pub struct ReviewOutput {
     pub is_self: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextCase {
+    Lower,
+    Title,
+    Upper,
+}
+
+impl TextCase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lower => "abc",
+            Self::Title => "Abc",
+            Self::Upper => "ABC",
+        }
+    }
+
+    fn next(self, memo: bool) -> Self {
+        match self {
+            Self::Lower if memo => Self::Title,
+            Self::Lower | Self::Title => Self::Upper,
+            Self::Upper => Self::Lower,
+        }
+    }
+
+    fn apply<const N: usize>(self, target: &mut String<N>, seq: &str) {
+        match seq {
+            "----" => {
+                target.pop();
+            }
+            "........" => zeroize_string(target),
+            _ => {
+                if let Some(c) = morse::lookup(seq) {
+                    let upper = self == Self::Upper
+                        || (self == Self::Title && (target.is_empty() || target.ends_with(' ')));
+                    let _ = target.push(if upper { c.to_ascii_uppercase() } else { c });
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct ButtonTracker {
     prev_back: bool,
@@ -268,9 +309,8 @@ struct ButtonTracker {
     back_next_repeat: u64,
     ok_hold_start: Option<u64>,
     ok_short_fired: bool,
-    next_hold_start: Option<u64>,
+    next_hold_start: Option<(u64, Ui)>,
     next_short_fired: bool,
-    next_repeat_ui: Option<Ui>,
     next_next_repeat: u64,
 }
 
@@ -333,6 +373,7 @@ pub struct App {
     seq_overflow: bool,
     words: Vec<String<32>, MNEMONIC_WORDS>,
     idx: u8,
+    text_case: TextCase,
     passphrase: String<MAX_PASSPHRASE>,
     unlock: Option<bip39::Unlock>,
     btns: ButtonTracker,
@@ -448,6 +489,7 @@ impl App {
             seq_overflow: false,
             words: Vec::new(),
             idx: 0,
+            text_case: TextCase::Lower,
             passphrase: String::new(),
             unlock: None,
             btns: ButtonTracker::default(),
@@ -935,7 +977,6 @@ impl App {
                 self.btns.ok_short_fired = false;
                 self.btns.next_hold_start = None;
                 self.btns.next_short_fired = false;
-                self.btns.next_repeat_ui = None;
                 res.display_power = Some(true);
                 res.redraw = true;
             }
@@ -1022,28 +1063,35 @@ impl App {
             self.btns.ok_short_fired = false;
         }
 
-        // NEXT: fires once held >=20ms, and auto-repeats on safe list/slider screens
-        // after 400ms (never on delete confirmations or transaction review screens).
+        // Text entry needs the release edge to distinguish space from case.
+        // Bind each press to its starting screen so it cannot leak into another UI.
         if press_next {
-            self.btns.next_hold_start = Some(now_us);
+            self.btns.next_hold_start = Some((now_us, self.ui));
             self.btns.next_short_fired = false;
-            self.btns.next_repeat_ui = None;
         }
-        if next {
-            if let Some(t0) = self.btns.next_hold_start {
-                let held = now_us.wrapping_sub(t0);
+        if let Some((t0, start_ui)) = self.btns.next_hold_start {
+            let held = now_us.wrapping_sub(t0);
+            if start_ui != self.ui {
+                self.btns.next_hold_start = None;
+            } else if matches!(start_ui, Ui::UnlockKey | Ui::EditMemo) {
+                if held >= LONG_PRESS_MICROS {
+                    self.btns.next_hold_start = None;
+                    if !self.morse_keyer.is_key_on() {
+                        self.finish_text_char();
+                        self.text_case = self.text_case.next(start_ui == Ui::EditMemo);
+                        res.redraw = true;
+                    }
+                } else if release_next && held >= DEBOUNCE_MICROS {
+                    res.merge(self.handle_next(store));
+                }
+            } else if next {
                 if !self.btns.next_short_fired {
                     if held >= DEBOUNCE_MICROS {
                         self.btns.next_short_fired = true;
-                        let start_ui = self.ui;
                         res.merge(self.handle_next(store));
-                        if self.ui == start_ui {
-                            self.btns.next_repeat_ui = Some(start_ui);
-                            self.btns.next_next_repeat = t0.wrapping_add(REPEAT_DELAY_MICROS);
-                        }
+                        self.btns.next_next_repeat = t0.wrapping_add(REPEAT_DELAY_MICROS);
                     }
-                } else if self.btns.next_repeat_ui == Some(self.ui)
-                    && self.can_repeat_next()
+                } else if self.can_repeat_next()
                     && now_us.wrapping_sub(self.btns.next_next_repeat) < (u64::MAX / 2)
                 {
                     self.btns.next_next_repeat = now_us.wrapping_add(REPEAT_INTERVAL_MICROS);
@@ -1054,7 +1102,6 @@ impl App {
         if release_next {
             self.btns.next_hold_start = None;
             self.btns.next_short_fired = false;
-            self.btns.next_repeat_ui = None;
         }
 
         res
@@ -1418,6 +1465,7 @@ impl App {
     }
 
     fn reset_passphrase(&mut self) {
+        self.text_case = TextCase::Lower;
         self.reset_morse_decoder();
         zeroize_string(&mut self.passphrase);
     }
@@ -1819,6 +1867,7 @@ impl App {
                 match self.option_cursor {
                     0 => {
                         self.reset_morse_decoder();
+                        self.text_case = TextCase::Title;
                         self.pending_memo = self.keys[self.key_cursor].memo.clone();
                         self.ui = Ui::EditMemo;
                     }
@@ -1835,7 +1884,7 @@ impl App {
                 res.redraw = true;
             }
             Ui::EditMemo => {
-                if self.seq.is_empty() {
+                if self.text_ready() {
                     self.save_memo(store);
                     res.redraw = true;
                 }
@@ -1854,9 +1903,11 @@ impl App {
                 res.redraw = true;
             }
             Ui::UnlockKey => {
-                self.ui = Ui::ComputingUnlock;
-                res.redraw = true;
-                res.pending_work = true;
+                if self.text_ready() {
+                    self.ui = Ui::ComputingUnlock;
+                    res.redraw = true;
+                    res.pending_work = true;
+                }
             }
         }
         res
@@ -2234,10 +2285,16 @@ impl App {
                 self.option_cursor = (self.option_cursor + 1).min(KEY_OPTIONS.len() - 1);
                 res.redraw = true;
             }
-            Ui::EditMemo => {
-                self.pending_memo.pop();
-                self.reset_morse_decoder();
-                res.redraw = true;
+            Ui::EditMemo | Ui::UnlockKey => {
+                if !self.morse_keyer.is_key_on() {
+                    self.finish_text_char();
+                    if self.ui == Ui::EditMemo {
+                        let _ = self.pending_memo.push(' ');
+                    } else {
+                        let _ = self.passphrase.push(' ');
+                    }
+                    res.redraw = true;
+                }
             }
             Ui::KeyInfo => {
                 self.key_info_kind = (self.key_info_kind + 1) % 4;
@@ -2394,6 +2451,24 @@ impl App {
         }
     }
 
+    fn text_ready(&self) -> bool {
+        self.seq.is_empty() && !self.morse_keyer.is_key_on()
+    }
+
+    // A short NEXT can arrive before Morse Gap elapses. Commit the preceding
+    // character first. The keyer's later space events then see an empty sequence.
+    fn finish_text_char(&mut self) {
+        if !self.seq_overflow && !self.seq.is_empty() {
+            if self.ui == Ui::EditMemo {
+                self.text_case.apply(&mut self.pending_memo, self.seq.as_str());
+            } else {
+                self.text_case.apply(&mut self.passphrase, self.seq.as_str());
+            }
+        }
+        self.seq.clear();
+        self.seq_overflow = false;
+    }
+
     fn tick_morse_text(&mut self, pressed: bool, now: u64) -> StepResult {
         let mut redraw = false;
         if let Some(action) = self.morse_deb.poll(now, pressed) {
@@ -2417,26 +2492,7 @@ impl App {
                     redraw = true;
                 }
                 KeyEvent::CharSpace | KeyEvent::WordSpace => {
-                    if !self.seq_overflow {
-                        fn apply<const N: usize>(target: &mut String<N>, seq: &str) {
-                            match seq {
-                                "----" => { target.pop(); }
-                                "........" => zeroize_string(target),
-                                _ => {
-                                    if let Some(c) = morse::lookup(seq) {
-                                        let _ = target.push(c);
-                                    }
-                                }
-                            }
-                        }
-                        if self.ui == Ui::EditMemo {
-                            apply(&mut self.pending_memo, self.seq.as_str());
-                        } else {
-                            apply(&mut self.passphrase, self.seq.as_str());
-                        }
-                    }
-                    self.seq.clear();
-                    self.seq_overflow = false;
+                    self.finish_text_char();
                     redraw = true;
                 }
                 KeyEvent::KeyOn | KeyEvent::KeyOff => {}
@@ -3542,8 +3598,10 @@ impl App {
 
     fn render_edit_memo<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         let mut badge = String::<12>::new();
-        let memo = self.pending_memo.as_str();
-        let _ = write!(&mut badge, "{}/{}", memo.len(), MEMO_LEN);
+        let mut shown = self.pending_memo.clone();
+        mark_trailing_spaces(&mut shown);
+        let memo = shown.as_str();
+        let _ = write!(&mut badge, "{} {}/{}", self.text_case.label(), memo.len(), MEMO_LEN);
         ui::begin_frame(display, "EDIT MEMO", badge.as_str());
         if memo.is_empty() {
             ui::text_body_center(display, "Morse input", 19);
@@ -3553,14 +3611,16 @@ impl App {
         }
         let hint = if !self.seq.is_empty() {
             self.seq.as_str()
+        } else if self.pending_memo.ends_with(' ') {
+            "Ends in space"
         } else if self.keys[self.key_cursor].ephemeral {
             "RAM only"
         } else {
             "Public label, no secrets"
         };
         ui::text_small_center(display, hint, 40);
-        let save = if self.seq.is_empty() { "SAVE" } else { "WAIT" };
-        ui::draw_footer_cta(display, "<CANCEL", save, "DEL>");
+        let save = if self.text_ready() { "SAVE" } else { "WAIT" };
+        ui::draw_footer_cta(display, "<CANCEL", save, "SPC/ABC*");
     }
 
     fn render_key_info<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -3616,6 +3676,7 @@ impl App {
 
     fn render_unlock<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         let mut badge = String::<16>::new();
+        let _ = write!(&mut badge, "{} ", self.text_case.label());
         if self.passphrase.len() >= MAX_PASSPHRASE {
             let _ = badge.push_str("FULL");
         } else {
@@ -3641,18 +3702,22 @@ impl App {
                 p
             };
             let mut l1 = String::<24>::new();
-            if self.seq.is_empty() {
-                let _ = l1.push_str(shown);
-            } else if shown.is_empty() {
+            let _ = l1.push_str(shown);
+            mark_trailing_spaces(&mut l1);
+            if !self.seq.is_empty() {
+                if !shown.is_empty() {
+                    let _ = l1.push(' ');
+                }
                 let _ = l1.push_str(self.seq.as_str());
-            } else {
-                let _ = write!(&mut l1, "{} {}", shown, self.seq);
             }
             ui::text_body(display, l1.as_str(), 2, 20);
-            ui::text_small(display, "---- del  ........ clr", 2, 40);
+            zeroize_string(&mut l1);
+            let hint = if p.ends_with(' ') { "Ends in space" } else { "---- del  ........ clr" };
+            ui::text_small(display, hint, 2, 40);
         }
 
-        ui::draw_footer_cta(display, "<CANCEL", "UNLOCK", "");
+        let action = if self.text_ready() { "UNLOCK" } else { "WAIT" };
+        ui::draw_footer_cta(display, "<CANCEL", action, "SPC/ABC*");
     }
 
     fn render_adding<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -4141,6 +4206,15 @@ fn is_high_fee(fee: u64, total_in: u64) -> bool {
         || (total_in > 0 && (fee as u128) * 100 > (total_in as u128) * (HIGH_FEE_PCT_NUM as u128))
 }
 
+/// Only call on a display buffer. Spaces in the actual BIP39 salt are significant.
+fn mark_trailing_spaces<const N: usize>(shown: &mut String<N>) {
+    let len = shown.len();
+    shown.truncate(shown.trim_end_matches(' ').len());
+    for _ in shown.len()..len {
+        let _ = shown.push('_');
+    }
+}
+
 fn zeroize_string<const N: usize>(s: &mut String<N>) {
     unsafe {
         zeroize_bytes(s.as_bytes_mut());
@@ -4482,6 +4556,79 @@ mod tests {
         assert!(r1.request_reset);
         assert_eq!(app.ui(), Ui::Restarting);
         assert_eq!(app.unlocked_count(), 0);
+    }
+
+    #[test]
+    fn text_next_commits_pending_morse_and_never_adds_a_space_on_hold() {
+        let mut store = MemStore::new();
+        let mut app = App::new(&[abandon_indices()]);
+        app.ui = Ui::KeyDetail;
+        app.handle_ok(&mut store);
+        assert_eq!(app.text_case, TextCase::Lower);
+        app.tick_morse(true, 100_000);
+        app.tick_morse(false, 160_000);
+        assert!(!app.handle_ok(&mut store).pending_work);
+        app.poll_buttons(false, false, true, 200_000, &mut store);
+        app.poll_buttons(false, false, false, 250_000, &mut store);
+        app.tick_morse(false, 900_000);
+        assert_eq!(app.passphrase.as_str(), "e ");
+
+        // A bounce does nothing. The next press spans multiple repeat intervals.
+        app.poll_buttons(false, false, true, 910_000, &mut store);
+        app.poll_buttons(false, false, false, 915_000, &mut store);
+        for t in [1_000_000, 1_100_000, 1_800_000, 2_800_000] {
+            app.poll_buttons(false, false, true, t, &mut store);
+        }
+        app.poll_buttons(false, false, false, 2_900_000, &mut store);
+        assert_eq!(app.text_case, TextCase::Upper);
+        assert_eq!(app.passphrase.as_str(), "e ");
+        app.tick_morse(true, 3_000_000);
+        app.tick_morse(false, 3_180_000);
+        app.tick_morse(false, 3_800_000);
+        app.handle_next(&mut store);
+        app.handle_next(&mut store);
+        assert_eq!(app.passphrase.as_str(), "e T  ");
+
+        let mut shown = app.passphrase.clone();
+        mark_trailing_spaces(&mut shown);
+        assert_eq!(shown.as_str(), "e T__");
+        assert!(app.handle_ok(&mut store).pending_work);
+        while app.run_pending_work().pending_work {}
+        let actual = app.keys[0].derived.as_ref().unwrap().pubkey.clone();
+        app.unlock_key_direct(0, "e T  ").unwrap();
+        assert_eq!(actual, app.keys[0].derived.as_ref().unwrap().pubkey);
+        assert!(app.passphrase.is_empty());
+        assert_eq!(app.text_case, TextCase::Lower);
+        assert_eq!(TextCase::Lower.next(false), TextCase::Upper);
+        assert_eq!(TextCase::Upper.next(false), TextCase::Lower);
+    }
+
+    #[test]
+    fn memo_title_case_obeys_spaces_deletion_and_capacity() {
+        let mut buf = Memo::new();
+        let title = TextCase::Title;
+        title.apply(&mut buf, ".-");
+        title.apply(&mut buf, "-...");
+        buf.push(' ').unwrap();
+        title.apply(&mut buf, "-.-.");
+        title.apply(&mut buf, "----");
+        title.apply(&mut buf, "-..");
+        title.apply(&mut buf, "..--.-");
+        assert_eq!(buf.as_str(), "Ab D_");
+        title.apply(&mut buf, "........");
+        assert!(buf.is_empty());
+        let mut app = App::new(&[abandon_indices()]);
+        let mut store = MemStore::new();
+        app.ui = Ui::KeyOptions;
+        app.handle_ok(&mut store);
+        assert_eq!(app.text_case, TextCase::Title);
+        app.pending_memo.push_str("12345678901234567890123").unwrap();
+        app.handle_next(&mut store);
+        app.handle_next(&mut store);
+        assert_eq!(app.pending_memo.as_str(), "12345678901234567890123 ");
+        app.handle_back();
+        assert!(app.pending_memo.is_empty());
+        assert!(app.keys[0].memo.is_empty());
     }
 
     #[test]
