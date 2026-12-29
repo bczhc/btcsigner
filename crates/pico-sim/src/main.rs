@@ -412,9 +412,13 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     }
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "06_unlock.png");
-    app.handle_back(); // -> KeyDetail
-    app.handle_back(); // -> move up
-    for _ in 0..6 {
+    app.handle_ok(&mut store);
+    for _ in 0..8 {
+        app.run_pending_work();
+    }
+    save_screen(&app, &mut display, settings, dir, "42_computing.png");
+    while app.run_pending_work().pending_work {}
+    for _ in 0..2 {
         app.handle_back();
     }
     // Back on Idle now.
@@ -515,8 +519,22 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     app.handle_next(&mut store); // -> Keys (cursor=0)
     app.handle_ok(&mut store); // -> KeyDetail
     for _ in 0..5 {
-        app.handle_next(&mut store); // -> Delete key
+        app.handle_next(&mut store); // -> Key options
     }
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "43_key_options.png");
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "44_edit_memo.png");
+    app.handle_back();
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "45_clear_memo.png");
+    app.handle_back();
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "46_word_hint.png");
+    app.handle_back();
+    app.handle_next(&mut store);
     app.handle_ok(&mut store); // -> KeyConfirm
     save_screen(&app, &mut display, settings, dir, "19_confirm_delete.png");
 
@@ -1129,8 +1147,10 @@ fn main() {
         }
         window.update(&display);
 
-        if step.pending_work {
+        let mut pending = step.pending_work;
+        while pending {
             let work_res = app.run_pending_work();
+            pending = work_res.pending_work;
             if work_res.redraw {
                 app.render(&mut display);
                 window.update(&display);

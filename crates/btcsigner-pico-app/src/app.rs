@@ -77,20 +77,21 @@ const KEYGEN_WAVE_CAP: usize = 27;
 /// because P2A outputs are anyone-can-spend (miners can immediately sweep them).
 const P2A_WARN_SATS: u64 = 1_000;
 
-const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, delete
+const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, options
+const KEY_OPTIONS: [&str; 4] = ["Edit memo", "Clear memo", "Show words 1+2", "Delete key"];
+const MEMO_WINDOW: usize = 12;
 const TOOLS_MENU_ITEMS: usize = 9; // Network, Key Generator, Morse Gap, Brightness, OLED Refresh, Screen Off, Auto Lock, About, Lock & Wipe
 const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
 
 pub use crate::journal::KeyStore;
-use crate::journal::{Fault, Keys, LoadStatus, Settings, Words};
+use crate::journal::{Fault, Keys, LoadStatus, Memo, Settings, Words, MEMO_LEN};
 
 /// Side-effects returned by `App` input methods for the platform shell to execute.
 #[derive(Default)]
 pub struct StepResult {
     /// Display contents changed; caller should call `app.render(&mut display)` and flush.
     pub redraw: bool,
-    /// Pending blocking crypto work (e.g. PBKDF2 unlock): flush display first (showing
-    /// `"computing..."`), then call `app.run_pending_work()`.
+    /// Flush the display and call `app.run_pending_work()` again while set.
     pub pending_work: bool,
     /// Caller should flush `"restarting..."`, pause ~150ms, then soft-reset.
     pub request_reset: bool,
@@ -152,6 +153,10 @@ pub enum Ui {
     KeyGenSave,
     Keys,
     KeyDetail,
+    KeyOptions,
+    EditMemo,
+    ClearMemo,
+    WordHint,
     KeyInfo,
     UnlockKey,
     ComputingUnlock,
@@ -198,7 +203,7 @@ impl Drop for DerivedKey {
 
 struct KeyEntry {
     words: [u16; MNEMONIC_WORDS],
-    label: String<24>,
+    memo: Memo,
     derived: Option<DerivedKey>,
     ephemeral: bool,
 }
@@ -213,15 +218,9 @@ impl KeyEntry {
     }
 
     fn new_inner(words: [u16; MNEMONIC_WORDS], ephemeral: bool) -> Self {
-        let mut label = String::<24>::new();
-        let w0 = wordlist::index_to_word(words[0]).unwrap_or("?");
-        let w1 = wordlist::index_to_word(words[1]).unwrap_or("?");
-        let _ = label.push_str(w0);
-        let _ = label.push(' ');
-        let _ = label.push_str(w1);
         Self {
             words,
-            label,
+            memo: Memo::new(),
             derived: None,
             ephemeral,
         }
@@ -233,7 +232,7 @@ impl KeyEntry {
     }
 
     fn zeroize_words(&mut self) {
-        zeroize_string(&mut self.label);
+        zeroize_string(&mut self.memo);
         for w in self.words.iter_mut() {
             unsafe {
                 core::ptr::write_volatile(w, 0);
@@ -282,6 +281,10 @@ pub struct App {
     keys: Vec<KeyEntry, MAX_KEYS>,
     key_cursor: usize,
     key_menu_cursor: usize,
+    option_cursor: usize,
+    pending_memo: Memo,
+    memo_offset: usize,
+    hint_start: Option<u64>,
     key_info_kind: u8,
     key_info_qr: bool,
     confirm_count: u8,
@@ -331,6 +334,7 @@ pub struct App {
     words: Vec<String<32>, MNEMONIC_WORDS>,
     idx: u8,
     passphrase: String<MAX_PASSPHRASE>,
+    unlock: Option<bip39::Unlock>,
     btns: ButtonTracker,
     tools_cursor: usize,
     entropy_pool: [u8; 32],
@@ -365,6 +369,9 @@ impl App {
     pub fn boot(network: Network, store: &mut dyn KeyStore) -> core::result::Result<Self, Fault> {
         let (keys, status) = store.load_keys(network)?;
         let mut app = Self::new(keys);
+        for (key, memo) in app.keys.iter_mut().zip(store.memos()) {
+            key.memo = memo.clone();
+        }
         app.network = network;
         match store.load_settings() {
             Ok(settings) => {
@@ -389,6 +396,10 @@ impl App {
             keys,
             key_cursor: 0,
             key_menu_cursor: 0,
+            option_cursor: 0,
+            pending_memo: Memo::new(),
+            memo_offset: 0,
+            hint_start: None,
             key_info_kind: 0,
             key_info_qr: false,
             confirm_count: 0,
@@ -438,6 +449,7 @@ impl App {
             words: Vec::new(),
             idx: 0,
             passphrase: String::new(),
+            unlock: None,
             btns: ButtonTracker::default(),
             tools_cursor: 0,
             entropy_pool: [0u8; 32],
@@ -606,6 +618,8 @@ impl App {
         let mut out = Keys::default();
         for k in &self.keys {
             if !k.ephemeral {
+                let idx = out.len();
+                out.memos[idx] = k.memo.clone();
                 let _ = out.push(k.words);
             }
         }
@@ -615,6 +629,9 @@ impl App {
     /// Wipe all unlocked private keys, ephemeral RAM-only keys, passphrase, Morse
     /// word buffer, keygen buffers, and signed transaction bytes.
     pub fn wipe_secrets(&mut self) {
+        self.unlock = None;
+        zeroize_string(&mut self.pending_memo);
+        self.hint_start = None;
         // Clear secrets before removing any entry shifts the remaining keys.
         for key in &mut self.keys {
             key.clear_derived();
@@ -690,11 +707,28 @@ impl App {
             self.last_activity_us = Some(now_us);
             return res;
         }
+        if self.ui == Ui::WordHint && now_us.saturating_sub(*self.hint_start.get_or_insert(now_us)) >= 10_000_000 {
+            self.ui = Ui::KeyOptions;
+            res.redraw = true;
+        }
         let Some(last) = self.last_activity_us else {
             self.last_activity_us = Some(now_us);
             return res;
         };
         let idle = now_us.saturating_sub(last);
+        // Pause at both ends. Animation must not reset either idle timer.
+        let overflow = self.keys.get(self.key_cursor)
+            .map_or(0, |key| key.memo.len().saturating_sub(MEMO_WINDOW));
+        let offset = if self.ui == Ui::Keys && !self.screen_off && overflow > 0 {
+            let tick = (idle / 300_000) as usize % (overflow + 7);
+            tick.saturating_sub(3).min(overflow)
+        } else {
+            0
+        };
+        if offset != self.memo_offset {
+            self.memo_offset = offset;
+            res.redraw = true;
+        }
         let auto_lock_us = self.auto_lock_micros();
         let screen_off_us = self.screen_off_micros();
         if idle >= auto_lock_us {
@@ -777,7 +811,7 @@ impl App {
         }
         let mut all_words = self.key_words();
         all_words.push(indices).map_err(|_| "key list full")?;
-        store.save_keys(self.network, &all_words).map_err(|_| "flash save failed")?;
+        store.save_record(self.network, &all_words).map_err(|_| "flash save failed")?;
         self.keys
             .push(KeyEntry::from_words(indices))
             .map_err(|_| "key list full")?;
@@ -854,7 +888,7 @@ impl App {
         }
         match self.ui {
             Ui::AddingKey => self.tick_morse_adding(pressed, now_us),
-            Ui::UnlockKey => self.tick_morse_passphrase(pressed, now_us),
+            Ui::UnlockKey | Ui::EditMemo => self.tick_morse_text(pressed, now_us),
             Ui::KeyGenEntropy => self.tick_morse_keygen(pressed, now_us),
             _ => StepResult::default(),
         }
@@ -1030,6 +1064,7 @@ impl App {
         match self.ui {
             Ui::Tools => self.tools_cursor > 0,
             Ui::Keys => self.key_cursor > 0,
+            Ui::KeyOptions => self.option_cursor > 0,
             Ui::KeyDetail => {
                 self.keys
                     .get(self.key_cursor)
@@ -1049,6 +1084,7 @@ impl App {
         match self.ui {
             Ui::Tools => self.tools_cursor + 1 < TOOLS_MENU_ITEMS,
             Ui::Keys => self.key_cursor < self.keys.len(),
+            Ui::KeyOptions => self.option_cursor + 1 < KEY_OPTIONS.len(),
             Ui::KeyDetail => {
                 self.keys
                     .get(self.key_cursor)
@@ -1208,30 +1244,31 @@ impl App {
         self.unlocked_count() > 0 && (self.review_sign > 0 || self.review_part > 0)
     }
 
-    /// Execute deferred blocking work (PBKDF2 key derivation) after the caller has
-    /// flushed the `"computing..."` frame to the display.
+    /// Run a batch between display flushes. Finish key construction after
+    /// the caller has shown the completed PBKDF2 counter.
     pub fn run_pending_work(&mut self) -> StepResult {
         if self.ui != Ui::ComputingUnlock {
             return StepResult::default();
         }
-        let mut mn = String::<128>::new();
-        let ok_mn = wordlist::format_mnemonic(&self.keys[self.key_cursor].words, &mut mn);
-        if !ok_mn {
+        if self.unlock.is_none() {
+            let mut mn = String::<128>::new();
+            if wordlist::format_mnemonic(&self.keys[self.key_cursor].words, &mut mn) {
+                self.unlock = Some(bip39::Unlock::new(&mn, self.passphrase.as_str()));
+            }
             zeroize_string(&mut mn);
             self.reset_passphrase();
-            self.set_done("ERROR", "bad mnemonic", "");
-            return StepResult {
-                redraw: true,
-                ..Default::default()
-            };
         }
-        let mut seed = bip39::mnemonic_to_seed(&mn, self.passphrase.as_str());
-        zeroize_string(&mut mn);
-        self.reset_passphrase();
-
+        let Some(work) = self.unlock.as_mut() else {
+            self.set_done("ERROR", "bad mnemonic", "");
+            return StepResult { redraw: true, ..Default::default() };
+        };
+        if work.rounds < bip39::ROUNDS {
+            work.advance();
+            return StepResult { redraw: true, pending_work: true, ..Default::default() };
+        }
         let mut secret = [0u8; 32];
-        secret.copy_from_slice(&seed[..32]);
-        zeroize_bytes(&mut seed);
+        secret.copy_from_slice(&work.seed()[..32]);
+        self.unlock = None;
 
         let res = DerivedKey::from_secret(secret, self.network);
         zeroize_bytes(&mut secret);
@@ -1285,6 +1322,9 @@ impl App {
         for &entry in words {
             let _ = self.keys.push(KeyEntry::from_words(entry));
         }
+        for (key, memo) in self.keys.iter_mut().zip(store.memos()) {
+            key.memo = memo.clone();
+        }
         self.ui = Ui::Tools;
         self.show_load_status(status);
     }
@@ -1303,7 +1343,7 @@ impl App {
         }
     }
 
-    /// Silence after key release that commits a character in either input mode.
+    /// Silence after key release that commits a character in Morse text input.
     pub fn morse_gap_ms(&self) -> u64 {
         u64::from(self.settings.morse_gap_units) * MORSE_UNIT_MS
     }
@@ -1394,6 +1434,23 @@ impl App {
         self.done_lines[1].clear();
         let _ = self.done_lines[1].push_str(&l1[..l1.floor_char_boundary(32)]);
         self.ui = Ui::Done;
+    }
+
+    fn save_memo(&mut self, store: &mut dyn KeyStore) {
+        let key = &self.keys[self.key_cursor];
+        if !key.ephemeral && key.memo != self.pending_memo {
+            let mut record = self.key_words();
+            let idx = self.keys[..self.key_cursor].iter().filter(|k| !k.ephemeral).count();
+            record.memos[idx] = self.pending_memo.clone();
+            if store.save_record(self.network, &record).is_err() {
+                zeroize_string(&mut self.pending_memo);
+                self.set_done("FLASH ERROR", "Memo save failed", "Reboot & check keys");
+                return;
+            }
+        }
+        self.keys[self.key_cursor].memo = core::mem::take(&mut self.pending_memo);
+        self.reset_morse_decoder();
+        self.ui = Ui::KeyDetail;
     }
 
     /// Direct discrete OK action (also invoked by `poll_buttons`).
@@ -1594,7 +1651,7 @@ impl App {
                     } else {
                         let mut all_words = self.key_words();
                         let _ = all_words.push(self.keygen_words);
-                        if store.save_keys(self.network, &all_words).is_err() {
+                        if store.save_record(self.network, &all_words).is_err() {
                             self.clear_keygen_buffers();
                             self.set_done("FLASH ERROR", "Failed to save keys", "Reboot & check keys");
                         } else {
@@ -1750,13 +1807,47 @@ impl App {
                             res.redraw = true;
                         }
                         5 => {
-                            self.confirm_count = 3;
-                            self.ui = Ui::KeyConfirm;
+                            self.option_cursor = 0;
+                            self.ui = Ui::KeyOptions;
                             res.redraw = true;
                         }
                         _ => {}
                     }
                 }
+            }
+            Ui::KeyOptions => {
+                match self.option_cursor {
+                    0 => {
+                        self.reset_morse_decoder();
+                        self.pending_memo = self.keys[self.key_cursor].memo.clone();
+                        self.ui = Ui::EditMemo;
+                    }
+                    1 => self.ui = Ui::ClearMemo,
+                    2 => {
+                        self.hint_start = self.last_activity_us;
+                        self.ui = Ui::WordHint;
+                    }
+                    _ => {
+                        self.confirm_count = 3;
+                        self.ui = Ui::KeyConfirm;
+                    }
+                }
+                res.redraw = true;
+            }
+            Ui::EditMemo => {
+                if self.seq.is_empty() {
+                    self.save_memo(store);
+                    res.redraw = true;
+                }
+            }
+            Ui::ClearMemo => {
+                zeroize_string(&mut self.pending_memo);
+                self.save_memo(store);
+                res.redraw = true;
+            }
+            Ui::WordHint => {
+                self.ui = Ui::KeyOptions;
+                res.redraw = true;
             }
             Ui::KeyInfo => {
                 self.key_info_qr = !self.key_info_qr;
@@ -1955,6 +2046,20 @@ impl App {
                 }
                 res.redraw = true;
             }
+            Ui::KeyOptions => {
+                if self.option_cursor == 0 {
+                    self.ui = Ui::KeyDetail;
+                } else {
+                    self.option_cursor -= 1;
+                }
+                res.redraw = true;
+            }
+            Ui::EditMemo | Ui::ClearMemo | Ui::WordHint => {
+                zeroize_string(&mut self.pending_memo);
+                self.reset_morse_decoder();
+                self.ui = Ui::KeyOptions;
+                res.redraw = true;
+            }
             Ui::KeyInfo => {
                 self.ui = Ui::KeyDetail;
                 res.redraw = true;
@@ -2120,10 +2225,19 @@ impl App {
                         res.redraw = true;
                     }
                 } else {
-                    self.confirm_count = 3;
-                    self.ui = Ui::KeyConfirm;
+                    self.option_cursor = 0;
+                    self.ui = Ui::KeyOptions;
                     res.redraw = true;
                 }
+            }
+            Ui::KeyOptions => {
+                self.option_cursor = (self.option_cursor + 1).min(KEY_OPTIONS.len() - 1);
+                res.redraw = true;
+            }
+            Ui::EditMemo => {
+                self.pending_memo.pop();
+                self.reset_morse_decoder();
+                res.redraw = true;
             }
             Ui::KeyInfo => {
                 self.key_info_kind = (self.key_info_kind + 1) % 4;
@@ -2138,10 +2252,12 @@ impl App {
                         let mut all_words = Keys::default();
                         for (i, k) in self.keys.iter().enumerate() {
                             if i != self.key_cursor && !k.ephemeral {
+                                let idx = all_words.len();
+                                all_words.memos[idx] = k.memo.clone();
                                 let _ = all_words.push(k.words);
                             }
                         }
-                        if store.save_keys(self.network, &all_words).is_err() {
+                        if store.save_record(self.network, &all_words).is_err() {
                             self.set_done(
                                 "FLASH ERROR",
                                 "Failed to save keys",
@@ -2191,7 +2307,7 @@ impl App {
                         res.redraw = true;
                         return res;
                     }
-                    if store.save_keys(self.network, &all_words).is_err() {
+                    if store.save_record(self.network, &all_words).is_err() {
                         self.set_done("FLASH ERROR", "Failed to save keys", "Reboot & check keys");
                         res.redraw = true;
                         return res;
@@ -2278,7 +2394,7 @@ impl App {
         }
     }
 
-    fn tick_morse_passphrase(&mut self, pressed: bool, now: u64) -> StepResult {
+    fn tick_morse_text(&mut self, pressed: bool, now: u64) -> StepResult {
         let mut redraw = false;
         if let Some(action) = self.morse_deb.poll(now, pressed) {
             match action {
@@ -2302,18 +2418,21 @@ impl App {
                 }
                 KeyEvent::CharSpace | KeyEvent::WordSpace => {
                     if !self.seq_overflow {
-                        match self.seq.as_str() {
-                            "----" => {
-                                let _ = self.passphrase.pop();
-                            }
-                            "........" => {
-                                zeroize_string(&mut self.passphrase);
-                            }
-                            _ => {
-                                if let Some(c) = morse::lookup(self.seq.as_str()) {
-                                    let _ = self.passphrase.push(c);
+                        fn apply<const N: usize>(target: &mut String<N>, seq: &str) {
+                            match seq {
+                                "----" => { target.pop(); }
+                                "........" => zeroize_string(target),
+                                _ => {
+                                    if let Some(c) = morse::lookup(seq) {
+                                        let _ = target.push(c);
+                                    }
                                 }
                             }
+                        }
+                        if self.ui == Ui::EditMemo {
+                            apply(&mut self.pending_memo, self.seq.as_str());
+                        } else {
+                            apply(&mut self.passphrase, self.seq.as_str());
                         }
                     }
                     self.seq.clear();
@@ -2422,12 +2541,31 @@ impl App {
             Ui::KeyGenSave => self.render_keygen_save(display),
             Ui::Keys => self.render_keys(display),
             Ui::KeyDetail => self.render_key_detail(display),
+            Ui::KeyOptions => self.render_key_options(display),
+            Ui::EditMemo => self.render_edit_memo(display),
+            Ui::ClearMemo => {
+                ui::begin_frame(display, "CLEAR MEMO?", self.net_badge());
+                ui::text_body_center(display, "Remove label only", 25);
+                ui::draw_footer_cta(display, "<CANCEL", "CLEAR", "");
+            }
+            Ui::WordHint => {
+                let words = &self.keys[self.key_cursor].words;
+                ui::begin_frame(display, "WORDS 1 + 2", "10 sec");
+                for (i, &word) in words[..2].iter().enumerate() {
+                    ui::text_body_center(display, wordlist::index_to_word(word).unwrap_or("?"), 17 + i as i32 * 16);
+                }
+                ui::draw_footer_cta(display, "<BACK", "HIDE", "");
+            }
             Ui::KeyInfo => self.render_key_info(display),
             Ui::UnlockKey => self.render_unlock(display),
             Ui::ComputingUnlock => {
                 ui::begin_frame(display, "UNLOCKING", "PBKDF2");
-                ui::text_hero_center(display, "Computing...", 24);
-                ui::text_small_center(display, "2048 rounds SHA-512", 42);
+                let n = self.unlock.as_ref().map_or(0, |work| work.rounds);
+                let mut progress = String::<24>::new();
+                let _ = write!(&mut progress, "{}/{}  {}%", n, bip39::ROUNDS, n * 100 / bip39::ROUNDS);
+                ui::text_hero_center(display, "Computing...", 18);
+                ui::draw_progress_bar(display, 6, 37, 116, 8, n, bip39::ROUNDS);
+                ui::text_body_center(display, progress.as_str(), 49);
             }
             Ui::KeyConfirm => self.render_confirm_delete(display),
             Ui::AddingKey => self.render_adding(display),
@@ -3306,8 +3444,15 @@ impl App {
             let selected = entry == self.key_cursor;
             if entry < num {
                 let mut left = String::<24>::new();
-                let lbl = self.keys[entry].label.as_str();
-                let _ = write!(&mut left, "{}: {}", entry + 1, &lbl[..12.min(lbl.len())]);
+                let memo = self.keys[entry].memo.as_str();
+                if memo.is_empty() {
+                    let _ = write!(&mut left, "Key #{}", entry + 1);
+                } else {
+                    // Both Morse input and Flash decoding restrict memos to ASCII.
+                    let offset = if selected { self.memo_offset.min(memo.len()) } else { 0 };
+                    let end = (offset + MEMO_WINDOW).min(memo.len());
+                    let _ = write!(&mut left, "{}: {}", entry + 1, &memo[offset..end]);
+                }
                 let right = match (self.keys[entry].ephemeral, self.keys[entry].derived.is_some()) {
                     (true, true) => "RAM",
                     (true, false) => "RAM-L",
@@ -3362,18 +3507,60 @@ impl App {
             }
             None => {
                 ui::begin_frame(display, title.as_str(), "LOCKED");
-                let mut lbl = String::<24>::new();
-                let _ = write!(&mut lbl, "{} ...", entry.label.as_str());
-                ui::text_body_center(display, lbl.as_str(), 20);
+                let memo = entry.memo.as_str();
+                if memo.is_empty() {
+                    ui::text_body_center(display, "No memo", 20);
+                } else if memo.len() > 20 {
+                    ui::text_body_center(display, &memo[..12], 13);
+                    ui::text_body_center(display, &memo[12..], 24);
+                } else {
+                    ui::text_body_center(display, memo, 20);
+                }
                 let hint = if entry.ephemeral {
                     "RAM only | Passphrase"
                 } else {
                     "Passphrase required"
                 };
                 ui::text_small_center(display, hint, 36);
-                ui::draw_footer_cta(display, "<BACK", "UNLOCK", "DEL>");
+                ui::draw_footer_cta(display, "<BACK", "UNLOCK", "MENU>");
             }
         }
+    }
+
+    fn render_key_options<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut title = String::<16>::new();
+        let _ = write!(&mut title, "KEY {} OPTIONS", self.key_cursor + 1);
+        ui::begin_frame(display, title.as_str(), self.net_badge());
+        let start = self.option_cursor.saturating_sub(2);
+        for (i, label) in KEY_OPTIONS.iter().enumerate().skip(start).take(3) {
+            ui::draw_menu_row(display, 14 + (i - start) as i32 * 13, label, "", i == self.option_cursor);
+        }
+        let left = if self.option_cursor == 0 { "<BACK" } else { "<UP" };
+        let right = if self.option_cursor + 1 == KEY_OPTIONS.len() { "" } else { "DOWN>" };
+        ui::draw_footer(display, left, "OPEN", right);
+    }
+
+    fn render_edit_memo<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut badge = String::<12>::new();
+        let memo = self.pending_memo.as_str();
+        let _ = write!(&mut badge, "{}/{}", memo.len(), MEMO_LEN);
+        ui::begin_frame(display, "EDIT MEMO", badge.as_str());
+        if memo.is_empty() {
+            ui::text_body_center(display, "Morse input", 19);
+        } else {
+            ui::text_body(display, &memo[..memo.len().min(12)], 4, 15);
+            ui::text_body(display, memo.get(12..).unwrap_or(""), 4, 27);
+        }
+        let hint = if !self.seq.is_empty() {
+            self.seq.as_str()
+        } else if self.keys[self.key_cursor].ephemeral {
+            "RAM only"
+        } else {
+            "Public label, no secrets"
+        };
+        ui::text_small_center(display, hint, 40);
+        let save = if self.seq.is_empty() { "SAVE" } else { "WAIT" };
+        ui::draw_footer_cta(display, "<CANCEL", save, "DEL>");
     }
 
     fn render_key_info<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -3667,8 +3854,8 @@ fn key_menu_parts(idx: usize, d: &DerivedKey) -> (String<16>, String<16>) {
             let _ = right.push_str("passphrase");
         }
         5 => {
-            let _ = left.push_str("Delete key");
-            let _ = right.push_str("erase");
+            let _ = left.push_str("Key options");
+            let _ = right.push_str("memo...");
         }
         _ => {}
     }
@@ -3973,6 +4160,7 @@ mod tests {
     struct MemStore {
         main: crate::journal::Keys,
         test: crate::journal::Keys,
+        selected_test: bool,
         fail_load: bool,
         settings: Settings,
     }
@@ -4005,12 +4193,18 @@ mod tests {
             if self.fail_load {
                 return Err(Fault::Io);
             }
+            self.selected_test = network == Network::Testnet4;
             Ok((self.list(network), LoadStatus::Normal))
         }
 
-        fn save_keys(&mut self, network: Network, keys: &[Words]) -> core::result::Result<(), Fault> {
+        fn memos(&self) -> &[Memo] {
+            if self.selected_test { &self.test.memos } else { &self.main.memos }
+        }
+
+        fn save_record(&mut self, network: Network, keys: &Keys) -> core::result::Result<(), Fault> {
             let mut saved = Keys::default();
-            for &key in keys {
+            saved.memos.clone_from(&keys.memos);
+            for &key in keys.iter() {
                 saved.push(key)?;
             }
             *self.list(network) = saved;
@@ -4022,6 +4216,45 @@ mod tests {
         let mut idx = [0u16; 12];
         idx[11] = wordlist::word_to_index("about").unwrap();
         idx
+    }
+
+    #[test]
+    fn memo_follows_persistent_entry_among_ram_keys_and_duplicates() {
+        let mut store = MemStore::new();
+        let mut app = App::boot(Network::Bitcoin, &mut store).unwrap();
+        let words = abandon_indices();
+        app.add_mnemonic_indices(words, &mut store).unwrap();
+        assert!(app.keys.push(KeyEntry::from_words_ephemeral(words)).is_ok());
+        app.add_mnemonic_indices(words, &mut store).unwrap();
+        for (idx, label) in ["first", "volatile", "last"].into_iter().enumerate() {
+            app.key_cursor = idx;
+            app.ui = Ui::KeyDetail;
+            app.handle_next(&mut store);
+            assert_eq!(app.ui(), Ui::KeyOptions);
+            app.handle_ok(&mut store);
+            assert_eq!(app.ui(), Ui::EditMemo);
+            app.pending_memo.push_str(label).unwrap();
+            app.handle_ok(&mut store);
+            assert_eq!(app.keys[idx].memo.as_str(), label);
+        }
+        assert_eq!(store.main.memos[1].as_str(), "last");
+        assert!(store.main.memos[2].is_empty());
+        app.key_cursor = 0;
+        app.handle_next(&mut store);
+        for _ in 0..3 { app.handle_next(&mut store); }
+        app.handle_ok(&mut store);
+        for _ in 0..2 { app.handle_next(&mut store); }
+        assert_eq!(app.key_count(), 3);
+        app.handle_next(&mut store);
+        assert_eq!(app.key_count(), 2);
+        app.soft_reset(&mut store).unwrap();
+        assert_eq!(app.key_count(), 1);
+        assert_eq!(app.keys[0].memo.as_str(), "last");
+        app.toggle_network(&mut store);
+        app.add_mnemonic_indices(words, &mut store).unwrap();
+        assert!(app.keys[0].memo.is_empty());
+        app.toggle_network(&mut store);
+        assert_eq!(app.keys[0].memo.as_str(), "last");
     }
 
     #[test]

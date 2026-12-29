@@ -189,8 +189,10 @@ async fn main(_spawner: Spawner) {
             let _ = display.set_display_on(on).await;
         }
 
-        if step.pending_work {
+        let mut pending = step.pending_work;
+        while pending {
             let work = app.run_pending_work();
+            pending = work.pending_work;
             if work.redraw {
                 app.render(&mut display);
                 let _ = display.flush().await;

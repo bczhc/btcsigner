@@ -60,6 +60,8 @@
 
 完整 Pico 使用说明书见：[pico/MANUAL.md](pico/MANUAL.md)
 
+在 `KEY MANAGER` 选中密钥，锁定详情按右键 `MENU`，已解锁时选择 `Key options`。可编辑 24 字符的公开备注，选中长备注时自动滚动。`Show words 1+2` 可临时查看前两词以核对纸质备份。详见[钥匙管理说明](pico/MANUAL.md)。
+
 主页长按左键进入 `TOOLS`，可调节并持久化保存 `Morse Gap`（莫尔斯停顿间隔）、`Brightness`（OLED 亮度）、`OLED Refresh`（OLED 扫描刷新率）、`Screen Off`（息屏时长）与 `Auto Lock`（自动上锁时长）。按中键保存，两个网络共用，重启后保留。
 
 简短使用流程：
@@ -117,7 +119,7 @@ cargo run -p pico-sim -- --config crates/pico-sim/demos/demo-config.json --scrip
 ### 测试边界
 
 - `scripts/coverage.py` 使用 Rust 插桩和 LLVM 统计根工作区 `src/` 与 `crates/*/src/` 的生产代码行，排除文件末尾的内联测试模块。可用 `LLVM_PROFDATA` 和 `LLVM_COV` 指定工具路径。独立固件、Android、Vue 及浏览器中的 WASM 执行不计入这个百分比。
-- 无头模拟器测试通过按键、莫尔斯及红外事件驱动共享状态机，覆盖丢包、坏帧、补发、签名和自动锁定。37 张界面截图检查是否能生成不同的 PNG，不检查每个像素的视觉正确性。Flash 另用模拟 NOR 注入断电和数据损坏。
+- 无头模拟器测试通过按键、莫尔斯及红外事件驱动共享状态机，覆盖丢包、坏帧、补发、签名和自动锁定。46 张界面截图检查是否能生成不同的 PNG，不检查每个像素的视觉正确性。Flash 另用模拟 NOR 注入断电和数据损坏。
 - [浏览器测试](web/tests/e2e.mjs)需要 SDL2、`zbarimg`、Chromium、Rust 的 `wasm32-unknown-unknown` 目标及与 Cargo.lock 对应的 wasm-bindgen CLI。可设置 `CHROMIUM_PATH`，或在 web 目录执行 `pnpm exec playwright install chromium`。测试使用公开演示密钥，浏览器仅访问本机服务。测试最多启动三个独立的 Pico 模拟器签名，由 `zbarimg` 从 OLED 截图逐页解码 `BTC1` 或 `BTCP1`。组装后回填网页，不广播交易。
 - 真机验收需要在无资金的测试设备检查红外收发、按键去抖、OLED 扫码、ROSC/ADC 健康状态与断电重启。Android 单元测试只覆盖协议，不驱动相机或红外硬件。
 

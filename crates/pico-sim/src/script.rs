@@ -75,8 +75,10 @@ impl<'a> Runner<'a> {
         if step.redraw && !self.app.is_screen_off() {
             self.app.render(&mut self.display);
         }
-        if step.pending_work {
+        let mut pending = step.pending_work;
+        while pending {
             let work = self.app.run_pending_work();
+            pending = work.pending_work;
             if work.redraw && !self.app.is_screen_off() {
                 self.app.render(&mut self.display);
             }

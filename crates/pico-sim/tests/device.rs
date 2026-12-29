@@ -99,6 +99,45 @@ fn flash_is_separate_across_switch_reset_and_process_restart() {
 }
 
 #[test]
+fn morse_memo_scroll_reboot_hint_and_clear() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("btcsigner-memo-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let flash = dir.join("flash.bin");
+    let args = ["--flash", flash.to_str().unwrap()];
+    let label = "abcdefghijklmnopqrstuvwx";
+    let start = dir.join("start.png");
+    let shifted = dir.join("shifted.png");
+    let after = dir.join("after.png");
+    let script = format!(
+        "press next\npress ok\n{}morse ab4\npress next\npress ok\npress next\nstate\npress ok\nstate\nmorse {label}\npress ok\npress back\nshot {}\nwait 2100\nshot {}\n",
+        "morse a1\npress next\n".repeat(11), start.display(), shifted.display()
+    );
+    let (s, _) = simulate_with(&args, &script);
+    assert_eq!(s[0]["ui"], "KeyOptions");
+    assert_eq!(s[1]["ui"], "EditMemo");
+    assert_ne!(fs::read(&start).unwrap(), fs::read(&shifted).unwrap());
+    let stored = fs::read(&flash).unwrap();
+    assert!(stored.windows(label.len()).any(|s| s == label.as_bytes()));
+
+    let script = format!(
+        "press next\nshot {}\npress ok\npress next\npress next 2\npress ok\nstate\nwait 10100\nstate\npress back\npress ok\nstate\npress back\n",
+        after.display()
+    );
+    let (s, _) = simulate_with(&args, &script);
+    assert_eq!(fs::read(&start).unwrap(), fs::read(&after).unwrap());
+    assert_eq!(s[0]["ui"], "WordHint");
+    assert_eq!(s[1]["ui"], "KeyOptions");
+    assert_eq!(s[2]["ui"], "ClearMemo");
+    assert_eq!(stored, fs::read(&flash).unwrap());
+    let (s, _) = simulate_with(&args, "press next\npress ok\npress next 2\npress ok 2\nstate\n");
+    assert_eq!(s[0]["ui"], "KeyDetail");
+    assert_eq!(s[0]["keys"], 1);
+    assert!(!fs::read(&flash).unwrap().windows(label.len()).any(|s| s == label.as_bytes()));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn morse_gap_persists_across_network_reset_and_restart_on_an_old_image() {
     use std::fs;
     let dir = std::env::temp_dir().join(format!("btcsigner-gap-{}", std::process::id()));
@@ -290,5 +329,5 @@ fn oled_gallery_renders_distinct_screens() {
         fs::remove_file(path).unwrap();
     }
     fs::remove_dir(dir).unwrap();
-    assert!(images.len() >= 41);
+    assert!(images.len() >= 46);
 }

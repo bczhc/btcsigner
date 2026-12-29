@@ -1,4 +1,4 @@
-//! Each network has two erase sectors, one data page and separate commit and cleanup pages.
+//! Each network has two erase sectors, key and optional memo pages, separate commit and cleanup pages.
 //! Each update commits a new record before retiring the previous one.
 use crate::{
     app::{MAX_KEYS, MNEMONIC_WORDS},
@@ -13,31 +13,37 @@ pub use settings::Settings;
 
 pub const PAGE: usize = 256;
 pub type Words = [u16; MNEMONIC_WORDS];
+pub const MEMO_LEN: usize = 24;
+pub type Memo = heapless::String<MEMO_LEN>;
+
 /// Both the cached record and temporary save/decode lists own their cleanup.
 #[derive(Default)]
-pub struct Keys(Vec<Words, MAX_KEYS>);
+pub struct Keys {
+    words: Vec<Words, MAX_KEYS>,
+    pub(crate) memos: [Memo; MAX_KEYS],
+}
 
 impl Keys {
     pub(crate) fn push(&mut self, words: Words) -> Result<(), Fault> {
-        self.0.push(words).map_err(|_| Fault::InvalidKeys)
+        self.words.push(words).map_err(|_| Fault::InvalidKeys)
     }
 
     pub(crate) fn push_blank(&mut self) -> Option<&mut Words> {
         self.push([0; MNEMONIC_WORDS]).ok()?;
-        self.0.last_mut()
+        self.words.last_mut()
     }
 }
 
 impl core::ops::Deref for Keys {
     type Target = Vec<Words, MAX_KEYS>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.words
     }
 }
 
 impl Drop for Keys {
     fn drop(&mut self) {
-        for word in self.0.iter_mut().flatten() {
+        for word in self.words.iter_mut().flatten() {
             unsafe { core::ptr::write_volatile(word, 0) };
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -80,7 +86,8 @@ pub enum LoadStatus {
 pub trait KeyStore {
     /// A failed selection leaves the previously selected network unchanged.
     fn load_keys(&mut self, network: Network) -> Result<(&[Words], LoadStatus), Fault>;
-    fn save_keys(&mut self, network: Network, keys: &[Words]) -> Result<(), Fault>;
+    fn memos(&self) -> &[Memo];
+    fn save_record(&mut self, network: Network, keys: &Keys) -> Result<(), Fault>;
     fn load_settings(&mut self) -> Result<Settings, Fault>;
     fn save_settings(&mut self, settings: Settings) -> Result<(), Fault>;
 }
@@ -155,6 +162,46 @@ fn encode(
     Ok(())
 }
 
+// Bind the optional memo page to the exact key record (including network,
+// generation and order). A torn or damaged label must never hide a valid key.
+fn memo_checksum(data: &[u8; PAGE], page: &[u8; PAGE]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(&data[CHECKSUM..])
+        .chain_update(&page[..CHECKSUM])
+        .finalize()
+        .into()
+}
+
+fn encode_memos(data: &[u8; PAGE], keys: &Keys) -> [u8; PAGE] {
+    let mut page = BLANK;
+    page[..4].copy_from_slice(b"MEM1");
+    for (dst, memo) in page[4..CHECKSUM]
+        .chunks_exact_mut(MEMO_LEN)
+        .zip(&keys.memos[..keys.len()])
+    {
+        dst[..memo.len()].copy_from_slice(memo.as_bytes());
+    }
+    let checksum = memo_checksum(data, &page);
+    page[CHECKSUM..].copy_from_slice(&checksum);
+    page
+}
+
+fn read_memos(data: &[u8; PAGE], page: &[u8; PAGE], keys: &mut Keys) {
+    if &page[..4] != b"MEM1" || page[CHECKSUM..] != memo_checksum(data, page) {
+        return;
+    }
+    let count = keys.len();
+    for (src, memo) in page[4..CHECKSUM]
+        .chunks_exact(MEMO_LEN)
+        .zip(&mut keys.memos[..count])
+    {
+        let n = src.iter().position(|&v| v == 0xff).unwrap_or(MEMO_LEN);
+        if src[..n].iter().all(|v| (32..=126).contains(v)) {
+            let _ = memo.push_str(core::str::from_utf8(&src[..n]).unwrap());
+        }
+    }
+}
+
 enum Slot {
     Empty,
     Legacy(u64),
@@ -171,6 +218,9 @@ fn scan(store: &mut impl Sectors, slot: usize) -> Result<Slot, Fault> {
     if *data == BLANK && marker == BLANK {
         // A torn erase can leave the old cleanup marker programmed.
         store.read(slot, 2, &mut marker)?;
+        if marker == BLANK {
+            store.read(slot, 3, &mut marker)?;
+        }
         return Ok(if marker == BLANK {
             Slot::Empty
         } else {
@@ -193,12 +243,16 @@ fn scan(store: &mut impl Sectors, slot: usize) -> Result<Slot, Fault> {
         return Ok(Slot::Invalid);
     }
     Ok(match decode_keys(&data[13..CHECKSUM]) {
-        Some(keys) => Slot::Valid(Record {
-            slot,
-            generation,
-            keys,
-            purge_previous: data[12] != 0,
-        }),
+        Some(mut keys) => {
+            store.read(slot, 3, &mut marker)?;
+            read_memos(data, &marker, &mut keys);
+            Slot::Valid(Record {
+                slot,
+                generation,
+                keys,
+                purge_previous: data[12] != 0,
+            })
+        }
         None => Slot::Invalid,
     })
 }
@@ -316,7 +370,13 @@ impl<S: Sectors> KeyStore for Journal<S> {
         Ok((self.keys(), status))
     }
 
-    fn save_keys(&mut self, network: Network, keys: &[Words]) -> Result<(), Fault> {
+    fn memos(&self) -> &[Memo] {
+        self.current
+            .as_ref()
+            .map_or(&[], |r| &r.keys.memos[..r.keys.len()])
+    }
+
+    fn save_record(&mut self, network: Network, keys: &Keys) -> Result<(), Fault> {
         if !self.writable {
             return Err(Fault::Io);
         }
@@ -333,7 +393,14 @@ impl<S: Sectors> KeyStore for Journal<S> {
                 r.generation.checked_add(1).ok_or(Fault::Damaged)?,
             ),
         };
-        let purge = self.legacy_slot.is_some() || self.keys().iter().any(|k| !keys.contains(k));
+        let purge = self.legacy_slot.is_some()
+            || self.keys().len() > keys.len()
+            || self.keys().iter().any(|k| !keys.contains(k))
+            || self
+                .memos()
+                .iter()
+                .zip(&keys.memos)
+                .any(|(old, new)| !old.is_empty() && old != new);
         {
             let mut data = SecretPage(BLANK);
             encode(&mut data.0, target, generation, purge, keys)?;
@@ -346,12 +413,23 @@ impl<S: Sectors> KeyStore for Journal<S> {
             if readback.0 != data.0 {
                 return Err(Fault::Io);
             }
+            if keys.memos[..keys.len()].iter().any(|m| !m.is_empty()) {
+                let page = encode_memos(&data.0, keys);
+                self.store.program(target, 3, &page)?;
+                self.store.read(target, 3, &mut readback.0)?;
+                if readback.0 != page {
+                    return Err(Fault::Io);
+                }
+            }
         }
         self.store.program(target, 1, &COMMIT)?;
         let Slot::Valid(record) = scan(&mut self.store, target)? else {
             return Err(Fault::Io);
         };
-        if record.generation != generation || record.keys.as_slice() != keys {
+        if record.generation != generation
+            || record.keys.as_slice() != keys.as_slice()
+            || record.keys.memos != keys.memos
+        {
             return Err(Fault::Io);
         }
         self.current = Some(record);
@@ -368,10 +446,20 @@ impl<S: Sectors> KeyStore for Journal<S> {
 mod tests {
     use super::*;
 
-    // Only the three used pages of each sector. NOR writes can clear bits only.
+    impl Journal<Flash> {
+        fn save_keys(&mut self, network: Network, words: &[Words]) -> Result<(), Fault> {
+            let mut keys = Keys::default();
+            for &entry in words {
+                keys.push(entry)?;
+            }
+            self.save_record(network, &keys)
+        }
+    }
+
+    // Only the four used pages of each sector. NOR writes can clear bits only.
     #[derive(Clone)]
     struct Flash {
-        slots: [[[u8; PAGE]; 3]; 6],
+        slots: [[[u8; PAGE]; 4]; 6],
         cut: Option<(usize, usize)>,
         fail_read: bool,
     }
@@ -379,7 +467,7 @@ mod tests {
     impl Flash {
         fn blank() -> Self {
             Self {
-                slots: [[BLANK; 3]; 6],
+                slots: [[BLANK; 4]; 6],
                 cut: None,
                 fail_read: false,
             }
@@ -410,7 +498,7 @@ mod tests {
         }
         fn erase(&mut self, slot: usize) -> Result<(), Fault> {
             let cut = self.next_cut();
-            self.slots[slot].as_flattened_mut()[..cut.unwrap_or(3 * PAGE)].fill(0xff);
+            self.slots[slot].as_flattened_mut()[..cut.unwrap_or(4 * PAGE)].fill(0xff);
             if cut.is_some() {
                 Err(Fault::Io)
             } else {
@@ -451,7 +539,7 @@ mod tests {
         let old = open(flash.clone(), net);
         let other = first_slot(net).unwrap() ^ 2;
         for op in 0..if deletion { 5 } else { 3 } {
-            let len = if op == 0 || op == 3 { 3 * PAGE } else { PAGE };
+            let len = if op == 0 || op == 3 { 4 * PAGE } else { PAGE };
             for n in [0, 1, 4, 13, 65, 128, 224, 255, len - 1, len] {
                 let mut j = open(flash.clone(), net);
                 j.store.cut = Some((op, n));
@@ -472,7 +560,7 @@ mod tests {
                 if deletion && committed {
                     assert_eq!(
                         reopened.store.slots[old.current.as_ref().unwrap().slot],
-                        [BLANK; 3]
+                        [BLANK; 4]
                     );
                 }
             }
@@ -487,11 +575,9 @@ mod tests {
         j.save_keys(TEST, &[words(2)]).unwrap();
         let keys = j.store.slots[..4].to_vec();
         let mut previous = Settings::default();
-        for (units, bright, refresh, sleep, lock) in [
-            (3, 0, 0, 1, 1),
-            (20, 4, 3, 30, 60),
-            (7, 1, 2, 10, 15),
-        ] {
+        for (units, bright, refresh, sleep, lock) in
+            [(3, 0, 0, 1, 1), (20, 4, 3, 30, 60), (7, 1, 2, 10, 15)]
+        {
             let next = Settings {
                 morse_gap_units: units,
                 oled_brightness: bright,
@@ -500,7 +586,7 @@ mod tests {
                 auto_lock_mins: lock,
             };
             for op in 0..3 {
-                let end = if op == 0 { PAGE * 3 } else { PAGE };
+                let end = if op == 0 { PAGE * 4 } else { PAGE };
                 for n in [0, 1, 12, 16, 128, 224, 255, end - 1, end] {
                     let mut cut = Journal::new(j.store.clone());
                     cut.store.cut = Some((op, n));
@@ -620,6 +706,58 @@ mod tests {
     }
 
     #[test]
+    fn memo_commit_survives_interruption_and_damaged_memos_do_not_hide_keys() {
+        for net in [MAIN, TEST] {
+            let mut j = open(Flash::blank(), net);
+            let mut keys = Keys::default();
+            for i in 0..MAX_KEYS {
+                keys.push(words(i as u8)).unwrap();
+                keys.memos[i].push_str("abcdefghijklmnopqrstuvwx").unwrap();
+            }
+            j.save_keys(net, &keys).unwrap(); // previous firmware, page 3 blank
+            assert!(j.memos().iter().all(|m| m.is_empty()));
+            let old = j.store.clone();
+            for op in 0..4 {
+                for n in [0, 1, 128, 224, 255, 256] {
+                    let mut cut = open(old.clone(), net);
+                    cut.store.cut = Some((op, n));
+                    assert!(cut.save_record(net, &keys).is_err());
+                    let mut reboot = open(cut.store, net);
+                    assert_eq!(reboot.keys(), keys.as_slice());
+                    if op == 3 && n == PAGE {
+                        assert_eq!(reboot.memos(), &keys.memos);
+                    } else {
+                        assert!(reboot.memos().iter().all(|m| m.is_empty()));
+                    }
+                    reboot.save_record(net, &keys).unwrap();
+                    assert_eq!(open(reboot.store, net).memos(), &keys.memos);
+                }
+            }
+            j.save_record(net, &keys).unwrap();
+            let slot = j.current.as_ref().unwrap().slot;
+            let previous = j.store.slots[slot][3];
+            let mut damaged = j.store.clone();
+            damaged.slots[slot][3][9] ^= 1;
+            let reboot = open(damaged, net);
+            assert_eq!(reboot.keys(), keys.as_slice());
+            assert!(reboot.memos().iter().all(|m| m.is_empty()));
+
+            // Editing a memo purges stale labels. Even an erase leaving only
+            // page 3 dirty must be retried before marking cleanup complete.
+            keys.memos[0].clear();
+            j.store.cut = Some((4, 3 * PAGE + 20));
+            assert_eq!(j.save_record(net, &keys), Err(Fault::Cleanup));
+            let mut reboot = open(j.store, net);
+            assert_eq!(reboot.memos(), &keys.memos);
+            assert_eq!(reboot.store.slots[slot], [BLANK; 4]);
+            reboot.store.slots[slot ^ 1][3] = previous;
+            let reboot = open(reboot.store, net);
+            assert_eq!(reboot.keys(), keys.as_slice());
+            assert!(reboot.memos().iter().all(|m| m.is_empty()));
+        }
+    }
+
+    #[test]
     fn torn_erase_of_a_previous_deletion_retries_cleanup() {
         for net in [MAIN, TEST] {
             let mut j = open(Flash::blank(), net);
@@ -634,7 +772,7 @@ mod tests {
                 assert_ne!(torn.store.slots[old][2], BLANK);
                 let reopened = open(torn.store, net);
                 assert!(reopened.keys().is_empty());
-                assert_eq!(reopened.store.slots[old], [BLANK; 3]);
+                assert_eq!(reopened.store.slots[old], [BLANK; 4]);
                 assert_eq!(reopened.store.slots[old ^ 1][2], COMMIT);
             }
         }
@@ -665,7 +803,7 @@ mod tests {
             assert_eq!(j.store.slots[2..], flash.slots[2..]);
             assert_eq!(j.load_keys(MAIN).unwrap().1, LoadStatus::Legacy);
             j.save_keys(MAIN, &[words(3)]).unwrap();
-            assert_eq!(j.store.slots[3], [BLANK; 3]);
+            assert_eq!(j.store.slots[3], [BLANK; 4]);
             assert_eq!(j.load_keys(MAIN).unwrap().0, &[words(3)]);
             assert_eq!(j.load_keys(TEST).unwrap().0, &[words(2)]);
         }
@@ -675,7 +813,7 @@ mod tests {
         // Each prefix before the commit completes must still allow manual reimport.
         for op in 0..3 {
             let end = match op {
-                0 => 3 * PAGE,
+                0 => 4 * PAGE,
                 1 => PAGE,
                 _ => PAGE - 1,
             };
@@ -694,7 +832,7 @@ mod tests {
                 retry.save_keys(MAIN, &[words(4)]).unwrap();
                 let reopened = open(retry.store, MAIN);
                 assert_eq!(reopened.keys(), &[words(4)]);
-                assert_eq!(reopened.store.slots[latest], [BLANK; 3]);
+                assert_eq!(reopened.store.slots[latest], [BLANK; 4]);
                 assert_eq!(reopened.store.slots[..2], flash.slots[..2]);
             }
         }
@@ -720,7 +858,7 @@ mod tests {
             assert_eq!(j.save_keys(MAIN, &[words(3)]), Err(Fault::Cleanup));
             let j = open(j.store, MAIN);
             assert_eq!(j.keys(), &[words(3)]);
-            assert_eq!(j.store.slots[latest], [BLANK; 3]);
+            assert_eq!(j.store.slots[latest], [BLANK; 4]);
         }
     }
 

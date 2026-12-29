@@ -4,6 +4,7 @@
 //! is skipped here. Per BIP39, the salt is `"mnemonic" + passphrase`.
 
 use heapless::Vec;
+use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Digest, Sha256, Sha512};
 
@@ -76,4 +77,91 @@ pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> [u8; 64] {
     pbkdf2_hmac::<Sha512>(mnemonic.as_bytes(), &salt, 2048, &mut seed);
     zeroize_bytes(&mut salt);
     seed
+}
+
+pub(crate) const ROUNDS: u32 = 2048;
+
+/// Incremental PBKDF2 for the interactive unlock only. A BIP39 seed is exactly
+/// one SHA-512 block of output. Keep the library path above as a reference.
+pub(crate) struct Unlock {
+    prf: Hmac<Sha512>,
+    previous: [u8; 64],
+    seed: [u8; 64],
+    pub rounds: u32,
+}
+
+impl Unlock {
+    pub fn new(mnemonic: &str, passphrase: &str) -> Self {
+        let prf = Hmac::<Sha512>::new_from_slice(mnemonic.as_bytes()).unwrap();
+        let mut first = prf.clone();
+        first.update(b"mnemonic");
+        first.update(passphrase.as_bytes());
+        first.update(&1u32.to_be_bytes());
+        let mut u = first.finalize().into_bytes();
+        let mut state = Self {
+            prf,
+            previous: [0; 64],
+            seed: [0; 64],
+            rounds: 1,
+        };
+        state.previous.copy_from_slice(&u);
+        state.seed.copy_from_slice(&u);
+        zeroize_bytes(&mut u);
+        state
+    }
+
+    pub fn advance(&mut self) {
+        let end = ((self.rounds / 128 + 1) * 128).min(ROUNDS);
+        while self.rounds < end {
+            let mut mac = self.prf.clone();
+            mac.update(&self.previous);
+            let mut u = mac.finalize().into_bytes();
+            self.previous.copy_from_slice(&u);
+            for (dst, byte) in self.seed.iter_mut().zip(u.iter()) {
+                *dst ^= byte;
+            }
+            zeroize_bytes(&mut u);
+            self.rounds += 1;
+        }
+    }
+
+    pub fn seed(&self) -> &[u8; 64] {
+        assert_eq!(self.rounds, ROUNDS);
+        &self.seed
+    }
+}
+
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.previous);
+        zeroize_bytes(&mut self.seed);
+        // Hmac and Sha512 also zeroize on drop via their zeroize features.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_seed_matches_reference_and_bip39_vector() {
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        for pass in ["", "TREZOR", "test!123", &"x".repeat(128)] {
+            let mut work = Unlock::new(mnemonic, pass);
+            for n in 1..=16 {
+                work.advance();
+                assert_eq!(work.rounds, n * 128);
+            }
+            assert_eq!(work.seed(), &mnemonic_to_seed(mnemonic, pass));
+            if pass == "TREZOR" {
+                assert_eq!(
+                    crate::encode_hex(work.seed()),
+                    concat!(
+                        "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e5349553",
+                        "1f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04"
+                    )
+                );
+            }
+        }
+    }
 }
