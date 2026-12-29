@@ -1044,20 +1044,6 @@ select {
   }
 }
 
-.draft-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px 12px;
-  font-size: 13px;
-}
-.draft-bar select {
-  padding: 4px;
-  color: var(--text);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-}
 .script-drag-handle.tx-grip {
   justify-content: center;
   font-size: 22px;

@@ -1,7 +1,6 @@
 import type { NetworkId, TxJson, UiInput, UiOutput } from '../types'
 import { validateTxJson } from '../wasmClient'
 
-export type SaveMode = 'session' | 'local' | 'off'
 export interface Draft {
   network: NetworkId
   version: string
@@ -13,49 +12,20 @@ export interface Draft {
   original: TxJson | null
 }
 
-export const preference = 'btcsigner_draft_mode'
 const key = (network: NetworkId) => 'btcsigner_draft_v1_' + network
-const storage = (mode: Exclude<SaveMode, 'off'>) => mode === 'local' ? localStorage : sessionStorage
 
-export function loadMode(): SaveMode {
-  let mode: string | null
-  try { mode = localStorage.getItem(preference) } catch { return 'session' }
-  return mode === 'local' || mode === 'off' ? mode : 'session'
-}
-
-export function clearSessionDrafts() {
-  sessionStorage.removeItem(key('mainnet'))
-  sessionStorage.removeItem(key('testnet4'))
-}
-
-export function changeMode(previous: SaveMode, next: SaveMode) {
-  const names = [key('mainnet'), key('testnet4')]
-  // Copy both drafts before removing the source if storage is full.
-  for (const name of names) {
-    const raw = previous === 'off' ? null : storage(previous).getItem(name)
-    if (next !== 'off' && raw) storage(next).setItem(name, raw)
-  }
-  localStorage.setItem(preference, next)
-  for (const name of names) {
-    if (next !== 'session') sessionStorage.removeItem(name)
-    if (next !== 'local') localStorage.removeItem(name)
-  }
-}
-
-export function writeDraft(mode: SaveMode, draft: Draft): boolean {
-  if (mode === 'off') return false
+export function writeDraft(draft: Draft) {
   const name = key(draft.network)
   if (!draft.inputs.length && !draft.outputs.length && draft.version === '2' &&
       draft.lockTime === '0' && draft.rbfEnabled && draft.targetFeeRate === '1') {
-    storage(mode).removeItem(name)
-    return false
+    localStorage.removeItem(name)
+    return
   }
   // Only editor fields. Never include the hot wallet, broadcast form or API state.
-  storage(mode).setItem(name, JSON.stringify({
+  localStorage.setItem(name, JSON.stringify({
     ...draft,
     inputs: draft.inputs.map(({ fetching, fetchError, ...fields }) => fields),
   }))
-  return true
 }
 
 function strings(items: unknown): boolean {
@@ -64,9 +34,16 @@ function strings(items: unknown): boolean {
 
 // An unfinished form need not be a valid transaction. Check its shape before
 // exposing it to Vue, then let the normal builder validate the transaction.
-export function readDraft(mode: SaveMode, network: NetworkId): Draft | null {
-  if (mode === 'off') return null
-  const raw = storage(mode).getItem(key(network))
+export function readDraft(network: NetworkId): Draft | null {
+  const name = key(network)
+  const saved = localStorage.getItem(name)
+  // Migrate the previous tab-only format once. The local copy takes priority.
+  const legacy = sessionStorage.getItem(name)
+  if (legacy) {
+    if (!saved) localStorage.setItem(name, legacy)
+    sessionStorage.removeItem(name)
+  }
+  const raw = saved ?? legacy
   if (!raw) return null
   const d: Draft = JSON.parse(raw)
   if (d.network !== network || !strings([d.version, d.lockTime, d.targetFeeRate]) ||

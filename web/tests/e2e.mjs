@@ -486,26 +486,33 @@ test('unfinished draft survives reload, networks stay separate, WIF stays in mem
   assert.deepEqual(await exported(), tx)
 })
 
-test('persistent draft survives a new tab, off clears both stores, new removes draft', async () => {
+test('draft persists across tabs automatically and New clears the current network', async () => {
   const tx = await load(fixture('04_multi_in'))
-  const mode = page.locator('.draft-bar select')
-  await mode.selectOption('local')
+  const key = 'btcsigner_draft_v1_mainnet'
+  assert.ok(await page.evaluate(k => localStorage.getItem(k) && !sessionStorage.getItem(k), key))
   const other = await page.context().newPage()
   try {
     await other.goto(origin)
-    await other.getByText('已恢复上次草稿').first().waitFor({ timeout: 5000 })
     await other.getByRole('button', { name: '预览格式化 JSON' }).click()
     assert.deepEqual(JSON.parse(await other.locator('.col-right pre.code-box').innerText()), tx)
   } finally { await other.close() }
   page.once('dialog', d => d.accept())
-  await mode.selectOption('off')
-  assert.equal(await page.evaluate(() => [localStorage, sessionStorage].some(s =>
-    Object.keys(s).some(k => k.startsWith('btcsigner_draft_v1_')))), false)
-  await mode.selectOption('session')
-  page.once('dialog', d => d.accept())
   await button('新建').click()
+  assert.equal(await page.evaluate(k => localStorage.getItem(k), key), null)
   await page.reload()
   await page.getByText('暂无输出').first().waitFor()
+})
+
+test('an open tab upgrades its old session draft on reload', async () => {
+  const tx = await load(fixture('04_multi_in'))
+  const key = 'btcsigner_draft_v1_mainnet'
+  await page.evaluate(k => {
+    sessionStorage.setItem(k, localStorage.getItem(k))
+    localStorage.removeItem(k)
+  }, key)
+  await page.reload()
+  assert.deepEqual(await exported(), tx)
+  assert.ok(await page.evaluate(k => localStorage.getItem(k) && !sessionStorage.getItem(k), key))
 })
 
 test('reload verifies partial signatures, continues multisig and rejects corrupted cache', async () => {
@@ -520,9 +527,9 @@ test('reload verifies partial signatures, continues multisig and rejects corrupt
   await checkFinal(cliHex(tx))
   await page.evaluate(() => {
     const key = 'btcsigner_draft_v1_mainnet'
-    const d = JSON.parse(sessionStorage[key])
+    const d = JSON.parse(localStorage[key])
     d.inputs[0].witness[1] = '00'
-    sessionStorage[key] = JSON.stringify(d)
+    localStorage[key] = JSON.stringify(d)
   })
   await page.reload()
   assert.deepEqual(await exported(), tx)

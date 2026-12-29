@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { changeMode, clearSessionDrafts, loadMode, preference, readDraft, writeDraft, type SaveMode } from './utils/drafts'
+import { readDraft, writeDraft } from './utils/drafts'
 import type {
   EstimateReport,
   LoadedPubkeyOption,
@@ -183,8 +183,6 @@ function toggleOfflineMode() {
 
 function switchNetwork(next: NetworkId) {
   if (network.value === next) return
-  if (saveMode.value === 'off' && (inputs.value.length || outputs.value.length) &&
-      !window.confirm('未开启草稿保存，切换网络将清空当前交易。继续？')) return
   if (signing.value || dirty) {
     const previous = { signing: signing.value, inputs: inputs.value, hex: signedHex.value }
     discardSignatures()
@@ -910,8 +908,6 @@ function clearEditor() {
   showJsonQr.value = false
 }
 
-const saveMode = ref<SaveMode>(loadMode())
-const draftStatus = ref('')
 const editor = computed(() => ({
   network: network.value, version: version.value, lockTime: lockTime.value,
   rbfEnabled: rbfEnabled.value, targetFeeRate: targetFeeRate.value,
@@ -921,19 +917,18 @@ const editor = computed(() => ({
 let dirty = false
 function saveDraft(): boolean {
   try {
-    draftStatus.value = writeDraft(saveMode.value, editor.value) ? '草稿已保存' : ''
+    writeDraft(editor.value)
     dirty = false
     return true
   } catch {
-    draftStatus.value = '草稿保存失败，请导出备份'
+    notify('草稿保存失败，请导出备份')
     return false
   }
 }
 
 function restoreDraft() {
-  draftStatus.value = ''
   try {
-    const d = readDraft(saveMode.value, network.value)
+    const d = readDraft(network.value)
     if (!d) return
     version.value = d.version
     lockTime.value = d.lockTime
@@ -954,25 +949,9 @@ function restoreDraft() {
         return
       }
     }
-    draftStatus.value = '已恢复上次草稿'
-    notify(draftStatus.value)
   } catch {
     clearEditor()
-    draftStatus.value = '草稿损坏，无法恢复'
-  }
-}
-
-function setSaveMode(event: Event) {
-  const select = event.target as HTMLSelectElement
-  const next = select.value as SaveMode
-  select.value = saveMode.value
-  if (next === 'off' && !window.confirm('关闭并删除两网在当前标签页和本机保存的草稿？当前编辑仍然保留。')) return
-  try {
-    changeMode(saveMode.value, next)
-    saveMode.value = next
-    saveDraft()
-  } catch {
-    draftStatus.value = '无法更改保存设置，请检查浏览器存储'
+    notify('无法恢复本机草稿，请检查浏览器存储')
   }
 }
 
@@ -980,24 +959,11 @@ function setSaveMode(event: Event) {
 restoreDraft()
 watch(editor, () => { dirty = true }, { deep: true, flush: 'sync' })
 watch(editor, () => { if (dirty) saveDraft() }, { deep: true, flush: 'post' })
-function syncSaveMode(event: StorageEvent) {
-  if (event.key !== preference) return
-  const next = loadMode()
-  if (next !== saveMode.value) {
-    saveMode.value = next
-    draftStatus.value = '其他标签页更改了保存设置'
-    if (next !== 'session') clearSessionDrafts()
-  }
-}
 function flushHidden() {
   if (document.hidden && dirty) saveDraft()
 }
 document.addEventListener('visibilitychange', flushHidden)
-window.addEventListener('storage', syncSaveMode)
-onBeforeUnmount(() => {
-  document.removeEventListener('visibilitychange', flushHidden)
-  window.removeEventListener('storage', syncSaveMode)
-})
+onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidden))
 </script>
 
 <template>
@@ -1075,17 +1041,6 @@ onBeforeUnmount(() => {
     <!-- Main 2-column Workspace -->
     <main class="workspace">
       <div class="col-left">
-        <div class="draft-bar">
-          <label>草稿
-            <select :value="saveMode" @change="setSaveMode">
-              <option value="session">仅本标签页</option>
-              <option value="local">长期保存在本机</option>
-              <option value="off">不保存</option>
-            </select>
-          </label>
-          <span role="status">{{ draftStatus }}</span>
-          <span v-if="saveMode !== 'off'" class="muted">明文含交易、脚本及合并的签名，不保存热签私钥和回填框。</span>
-        </div>
         <InputsSection
           :key="network"
           v-model:inputs="inputs"
