@@ -19,7 +19,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:outputs', v: UiOutput[]): void
   (e: 'inspect', payload: { title: string; hex: string }): void
-  (e: 'openScriptAddr'): void
+  (e: 'openScriptAddr', output?: UiOutput): void
 }>()
 
 function addOutput(mode: OutputMode) {
@@ -66,10 +66,14 @@ function setMode(o: UiOutput, mode: OutputMode) {
     } catch {
       patch.scriptPubKey = '6a'
     }
-  } else if (mode === 'address' && o.address.trim()) {
+  } else if (mode === 'script' && o.mode === 'op_return' && !o.opReturnValue &&
+      ['6a', '6a00'].includes(o.scriptPubKey.toLowerCase())) {
+    patch.scriptPubKey = ''
+  } else if (mode === 'address') {
     try {
       const r = addressToScript(o.address, props.network)
       patch.scriptPubKey = r.scriptPubKey
+      if (r.kind === 'P2A') patch.isChange = false
     } catch {
       patch.scriptPubKey = ''
     }
@@ -259,13 +263,17 @@ function commitAmountExpr(o: UiOutput) {
                 "
               />
               <button
-                v-if="out.mode !== 'op_return' && ((meta.kind !== 'P2A' && meta.kind !== 'OPRETURN') || out.isChange)"
+                v-if="out.mode !== 'op_return'"
+                :disabled="!out.isChange && (meta.kind === 'P2A' || meta.kind === 'OPRETURN')"
                 class="btn btn-sm"
                 :class="out.isChange ? 'btn-success' : ''"
                 @click="toggleChange(out.id)"
               >
                 {{ out.isChange ? '✓ 找零' : '设为找零' }}
               </button>
+              <span v-if="out.mode !== 'op_return' && (meta.kind === 'P2A' || meta.kind === 'OPRETURN')" class="muted">
+                {{ meta.kind === 'P2A' ? '任何人可花费' : 'OP_RETURN 不可花费' }}，不能找零
+              </span>
               <button class="btn btn-sm btn-danger" @click="removeOutput(out.id)">删除</button>
             </div>
           </div>
@@ -310,7 +318,7 @@ function commitAmountExpr(o: UiOutput) {
                 <span class="muted">
                   {{ meta.opReturnLen ?? 0 }} B
                   <span v-if="meta.exceeds80" style="color: var(--warning); font-weight: 600">
-                    （超过 80 B 标准限制）
+                    （超过 80 B，部分旧版节点可能不转发）
                   </span>
                 </span>
                 <span v-if="meta.resolvedSpk" class="muted mono" style="font-size: 12.5px">
@@ -342,6 +350,10 @@ function commitAmountExpr(o: UiOutput) {
               :value="out.scriptPubKey"
               @input="onRawScriptChange(out, ($event.target as HTMLInputElement).value)"
             />
+            <div v-if="meta.kind === 'UNKNOWN'" class="alert alert-warning">
+              未识别为常见标准输出。采用默认策略的节点通常不会转发含非标准输出的交易，即使它符合共识规则。
+              <button class="btn btn-sm" @click="emit('openScriptAddr', out)">用 P2SH / P2WSH 封装</button>
+            </div>
             <div v-if="meta.asm" class="muted mono" style="font-size: 12.5px">ASM: {{ meta.asm }}</div>
             <div v-if="meta.address" class="addr-out mono">
               地址：{{ meta.address }}

@@ -660,6 +660,13 @@ struct DecodedWithJson {
 }
 
 #[wasm_bindgen]
+pub fn verify_saved_partial(original: &str, saved: &str) -> Result<(), JsValue> {
+    let draft = serde_json::from_str(original).map_err(err_js)?;
+    let merged = serde_json::from_str(saved).map_err(err_js)?;
+    btcsigner_core::patch::verify_saved_partial(&draft, &merged).map_err(err_js)
+}
+
+#[wasm_bindgen]
 pub fn audit_signed_tx(draft_json: &str, tx_hex: &str) -> Result<String, JsValue> {
     let draft: TxJson = serde_json::from_str(draft_json).map_err(err_js)?;
     let tx: Transaction = deserialize(&parse_hex(tx_hex).map_err(err_js)?).map_err(err_js)?;

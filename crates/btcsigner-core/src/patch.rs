@@ -346,11 +346,28 @@ pub fn sign_to_patch(
         return Err(Error::msg("no matching key for any input or @sig slot"));
     }
 
+    let entries = signature_entries(tx_json, &partial.tx_json)?;
+    Ok(SignPatchOutcome {
+        patch: SigPatch {
+            version: PATCH_VERSION,
+            tx_fp8,
+            entries,
+        },
+        updated_tx_json: partial.tx_json,
+        signed_slots: partial.signed_slots,
+        remaining_slots: partial.remaining_slots,
+        signed_inputs: partial.signed_inputs,
+        remaining_inputs: partial.remaining_inputs,
+        complete: partial.complete,
+    })
+}
+
+fn signature_entries(tx_json: &TxJson, updated: &TxJson) -> Result<Vec<PatchEntry>> {
     let mut entries = Vec::new();
     for (idx, (orig, upd)) in tx_json
         .input
         .iter()
-        .zip(partial.tx_json.input.iter())
+        .zip(updated.input.iter())
         .enumerate()
     {
         if idx > u16::MAX as usize {
@@ -398,19 +415,28 @@ pub fn sign_to_patch(
         return Err(Error::msg("no signatures produced for patch"));
     }
 
-    Ok(SignPatchOutcome {
-        patch: SigPatch {
-            version: PATCH_VERSION,
-            tx_fp8,
-            entries,
-        },
-        updated_tx_json: partial.tx_json,
-        signed_slots: partial.signed_slots,
-        remaining_slots: partial.remaining_slots,
-        signed_inputs: partial.signed_inputs,
-        remaining_inputs: partial.remaining_inputs,
-        complete: partial.complete,
-    })
+    Ok(entries)
+}
+
+/// Replay only the signatures from a stored editor snapshot against the original
+/// policy. Reject any other edits, including changes to literal stack items.
+pub fn verify_saved_partial(draft: &TxJson, saved: &TxJson) -> Result<()> {
+    let patch = SigPatch {
+        version: PATCH_VERSION,
+        tx_fp8: compute_tx_fp8(draft)?,
+        entries: signature_entries(draft, saved)?,
+    };
+    let mut replay = apply_sig_patch(draft, &patch)?.tx_json;
+    // The editor omits sighash once an input has no remaining signing slots.
+    for (input, stored) in replay.input.iter_mut().zip(&saved.input) {
+        if input.has_explicit_unlock() && !input.has_placeholders() && stored.sighash.is_none() {
+            input.sighash = None;
+        }
+    }
+    if &replay != saved {
+        return Err(Error::msg("stored partial differs from verified signatures"));
+    }
+    Ok(())
 }
 
 /// Apply a [`SigPatch`] onto a draft `TxJson`.

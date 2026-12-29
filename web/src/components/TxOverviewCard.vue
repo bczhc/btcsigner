@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import type { EstimateReport, UiOutput } from '../types'
+import { computed, ref, watch } from 'vue'
+import Sortable from 'sortablejs'
+import type { EstimateReport, UiInput, UiOutput } from '../types'
 import {
   defaultSighashForKind,
   formatBtc,
@@ -12,6 +13,7 @@ import IconBtn from './IconBtn.vue'
 
 const props = defineProps<{
   report: EstimateReport | null
+  inputs: UiInput[]
   outputs: UiOutput[]
   targetFeeRate: string
   blockingErrors: string[]
@@ -20,10 +22,32 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:targetFeeRate', v: string): void
+  (e: 'reorder', list: 'inputs' | 'outputs', from: number, to: number): void
   (e: 'inspect', payload: { title: string; hex: string }): void
   (e: 'applyFeeToOutput', outputId: string): void
   (e: 'setChangeOutput', outputId: string): void
 }>()
+
+function sortableList(list: 'inputs' | 'outputs') {
+  const container = ref<HTMLDivElement | null>(null)
+  watch(container, (el, _, cleanup) => {
+    if (!el) return
+    const sortable = Sortable.create(el, {
+      handle: '.tx-grip', animation: 150, ghostClass: 'script-step-ghost',
+      onEnd({ oldIndex, newIndex, item, from }) {
+        if (oldIndex === undefined || newIndex === undefined || oldIndex === newIndex) return
+        // Restore the DOM before Vue applies the move or the user cancels.
+        item.remove()
+        from.insertBefore(item, from.children[oldIndex] ?? null)
+        emit('reorder', list, oldIndex, newIndex)
+      },
+    })
+    cleanup(() => sortable.destroy())
+  })
+  return container
+}
+const inputRows = sortableList('inputs')
+const outputRows = sortableList('outputs')
 
 const changeOutputIndex = computed(() => props.outputs.findIndex((o) => o.isChange))
 
@@ -85,47 +109,53 @@ const feeDeltaSat = computed<number | null>(() => {
             </span>
           </div>
           <div v-if="report.inputs.length === 0" class="muted">暂无输入</div>
-          <div v-for="inp in report.inputs" :key="inp.index" class="mini-row">
-            <div class="row" style="justify-content: space-between">
-              <span class="row" style="gap: 6px">
-                <strong>#{{ inp.index }}</strong>
-                <span v-if="inp.passthrough" class="badge">透传</span>
-                <span v-else-if="inp.kindName" class="badge badge-blue">{{ inp.kindName }}</span>
-                <span v-if="inp.templateSlots > 0" class="badge badge-green">
-                  @sig×{{ inp.templateSlots }}
+          <div ref="inputRows" class="mini-list tx-inputs">
+            <div v-for="inp in report.inputs" :key="inputs[inp.index].id" class="mini-row">
+              <div class="row" style="justify-content: space-between">
+                <span class="row" style="gap: 6px">
+                  <button v-if="inputs.length > 1" class="script-drag-handle tx-grip"
+                    :aria-label="`移动输入 #${inp.index}`" title="拖动排序，或按上下箭头"
+                    @keydown.up.prevent="emit('reorder', 'inputs', inp.index, inp.index - 1)"
+                    @keydown.down.prevent="emit('reorder', 'inputs', inp.index, inp.index + 1)">⠿</button>
+                  <strong>#{{ inp.index }}</strong>
+                  <span v-if="inp.passthrough" class="badge">透传</span>
+                  <span v-else-if="inp.kindName" class="badge badge-blue">{{ inp.kindName }}</span>
+                  <span v-if="inp.templateSlots > 0" class="badge badge-green">
+                    @sig×{{ inp.templateSlots }}
+                  </span>
+                  <span
+                    v-for="shCode in inp.nonAllSighashes"
+                    :key="shCode"
+                    class="badge badge-amber"
+                  >
+                    {{ sighashShortName(shCode) }}
+                  </span>
+                  <span
+                    v-if="
+                      !inp.passthrough &&
+                      inp.templateSlots === 0 &&
+                      inp.nonAllSighashes.length === 0 &&
+                      inp.sighash !== null &&
+                      inp.sighash !== defaultSighashForKind(inp.kind)
+                    "
+                    class="badge badge-amber"
+                  >
+                    {{ sighashShortName(inp.sighash) }}
+                  </span>
+                  <IconBtn
+                    v-if="inp.scriptPubKey"
+                    title="查看 prevScriptPubKey 脚本"
+                    @click="emit('inspect', { title: `Input #${inp.index} prevScriptPubKey`, hex: inp.scriptPubKey! })"
+                  />
                 </span>
-                <span
-                  v-for="shCode in inp.nonAllSighashes"
-                  :key="shCode"
-                  class="badge badge-amber"
-                >
-                  {{ sighashShortName(shCode) }}
-                </span>
-                <span
-                  v-if="
-                    !inp.passthrough &&
-                    inp.templateSlots === 0 &&
-                    inp.nonAllSighashes.length === 0 &&
-                    inp.sighash !== null &&
-                    inp.sighash !== defaultSighashForKind(inp.kind)
-                  "
-                  class="badge badge-amber"
-                >
-                  {{ sighashShortName(inp.sighash) }}
-                </span>
-                <IconBtn
-                  v-if="inp.scriptPubKey"
-                  title="查看 prevScriptPubKey 脚本"
-                  @click="emit('inspect', { title: `Input #${inp.index} prevScriptPubKey`, hex: inp.scriptPubKey! })"
-                />
-              </span>
-              <strong class="mono">
-                {{ inp.amount !== null ? formatSats(inp.amount) : '?' }}
-              </strong>
-            </div>
-            <div v-if="inp.address" class="addr-in mono">{{ inp.address }}</div>
-            <div v-else class="muted mono" style="font-size: 12.5px">
-              {{ shortHex(inp.outpoint, 14, 10) }}
+                <strong class="mono">
+                  {{ inp.amount !== null ? formatSats(inp.amount) : '?' }}
+                </strong>
+              </div>
+              <div v-if="inp.address" class="addr-in mono">{{ inp.address }}</div>
+              <div v-else class="muted mono" style="font-size: 12.5px">
+                {{ shortHex(inp.outpoint, 14, 10) }}
+              </div>
             </div>
           </div>
         </div>
@@ -139,30 +169,36 @@ const feeDeltaSat = computed<number | null>(() => {
             </span>
           </div>
           <div v-if="report.outputs.length === 0" class="muted">暂无输出</div>
-          <div v-for="out in report.outputs" :key="out.index" class="mini-row">
-            <div class="row" style="justify-content: space-between">
-              <span class="row" style="gap: 6px">
-                <strong>#{{ out.index }}</strong>
-                <span class="badge badge-blue">{{ out.kindName }}</span>
-                <span v-if="outputs[out.index]?.isChange" class="badge badge-green">找零</span>
-                <span v-if="out.isDust" class="badge badge-amber">Dust</span>
-                <IconBtn
-                  v-if="out.scriptPubKey"
-                  title="查看 scriptPubKey 脚本"
-                  @click="emit('inspect', { title: `Output #${out.index} scriptPubKey`, hex: out.scriptPubKey })"
-                />
-              </span>
-              <strong class="mono">{{ formatSats(out.amount) }}</strong>
-            </div>
-            <div v-if="out.address" class="addr-out mono">{{ out.address }}</div>
-            <div v-else-if="out.opReturnUtf8 !== null" class="addr-out mono">
-              OP_RETURN "{{ out.opReturnUtf8 }}"
-            </div>
-            <div v-else-if="out.opReturnHex !== null" class="addr-out mono">
-              OP_RETURN 0x{{ out.opReturnHex }}
-            </div>
-            <div v-else class="muted mono" style="font-size: 12.5px">
-              {{ shortHex(out.scriptPubKey, 18, 12) }}
+          <div ref="outputRows" class="mini-list tx-outputs">
+            <div v-for="out in report.outputs" :key="outputs[out.index].id" class="mini-row">
+              <div class="row" style="justify-content: space-between">
+                <span class="row" style="gap: 6px">
+                  <button v-if="outputs.length > 1" class="script-drag-handle tx-grip"
+                    :aria-label="`移动输出 #${out.index}`" title="拖动排序，或按上下箭头"
+                    @keydown.up.prevent="emit('reorder', 'outputs', out.index, out.index - 1)"
+                    @keydown.down.prevent="emit('reorder', 'outputs', out.index, out.index + 1)">⠿</button>
+                  <strong>#{{ out.index }}</strong>
+                  <span class="badge badge-blue">{{ out.kindName }}</span>
+                  <span v-if="outputs[out.index]?.isChange" class="badge badge-green">找零</span>
+                  <span v-if="out.isDust" class="badge badge-amber">Dust</span>
+                  <IconBtn
+                    v-if="out.scriptPubKey"
+                    title="查看 scriptPubKey 脚本"
+                    @click="emit('inspect', { title: `Output #${out.index} scriptPubKey`, hex: out.scriptPubKey })"
+                  />
+                </span>
+                <strong class="mono">{{ formatSats(out.amount) }}</strong>
+              </div>
+              <div v-if="out.address" class="addr-out mono">{{ out.address }}</div>
+              <div v-else-if="out.opReturnUtf8 !== null" class="addr-out mono">
+                OP_RETURN "{{ out.opReturnUtf8 }}"
+              </div>
+              <div v-else-if="out.opReturnHex !== null" class="addr-out mono">
+                OP_RETURN 0x{{ out.opReturnHex }}
+              </div>
+              <div v-else class="muted mono" style="font-size: 12.5px">
+                {{ shortHex(out.scriptPubKey, 18, 12) }}
+              </div>
             </div>
           </div>
         </div>

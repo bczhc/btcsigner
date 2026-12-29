@@ -18,6 +18,7 @@ import init, {
   sign_partial_tx_json,
   sign_tx_json,
   validate_tx_json,
+  verify_saved_partial,
 } from './wasm/btcsigner_wasm'
 import type {
   AddressScriptResult,
@@ -128,6 +129,10 @@ export function applySigPatchToTxJson(
   network: NetworkId,
 ): ApplyPatchResult {
   return JSON.parse(apply_sig_patch_to_tx_json(JSON.stringify(txJson), patchText, network))
+}
+
+export function verifySavedPartial(original: TxJson, saved: TxJson) {
+  verify_saved_partial(JSON.stringify(original), JSON.stringify(saved))
 }
 
 export function auditSignedTx(draft: TxJson, hex: string): string[] {

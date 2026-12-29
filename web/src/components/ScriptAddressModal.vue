@@ -31,6 +31,7 @@ interface UiScriptStep {
 
 const props = defineProps<{
   open: boolean
+  initialHex?: string
   network: NetworkId
   loadedPubkeys: LoadedPubkeyOption[]
 }>()
@@ -49,6 +50,12 @@ const steps = ref<UiScriptStep[]>([])
 const scriptText = ref('')
 const textParseError = ref('')
 const rawHex = ref('')
+watch(() => props.open, open => {
+  if (open && props.initialHex) {
+    activeTab.value = 'raw'
+    rawHex.value = props.initialHex
+  }
+})
 
 // SortableJS drag-and-drop reordering (smooth animation, mouse + touch)
 const stepListEl = ref<HTMLDivElement | null>(null)

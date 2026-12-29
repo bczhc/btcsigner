@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { changeMode, clearSessionDrafts, loadMode, preference, readDraft, writeDraft, type SaveMode } from './utils/drafts'
 import type {
   EstimateReport,
   LoadedPubkeyOption,
@@ -17,6 +18,7 @@ import {
   estimateTxJson,
   inspectScriptHex,
   renderQrSvg,
+  verifySavedPartial,
 } from './wasmClient'
 import {
   DEFAULT_API_URLS,
@@ -51,13 +53,17 @@ const LS_NETWORK = 'btcsigner_network'
 const LS_API_MAP = 'btcsigner_api_urls'
 const LS_OFFLINE = 'btcsigner_offline_mode'
 
+function savedPreference(key: string) {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+
 function loadSavedNetwork(): NetworkId {
-  const v = localStorage.getItem(LS_NETWORK)
+  const v = savedPreference(LS_NETWORK)
   return v === 'testnet4' ? 'testnet4' : 'mainnet'
 }
 
 function loadSavedOfflineMode(): boolean {
-  return localStorage.getItem(LS_OFFLINE) === '1'
+  return savedPreference(LS_OFFLINE) === '1'
 }
 
 function loadSavedApiMap(): Record<NetworkId, string> {
@@ -111,6 +117,11 @@ const showPrettyJson = ref(false)
 const showJsonQr = ref(false)
 const showImportModal = ref(false)
 const showScriptAddrModal = ref(false)
+const scriptTarget = ref<UiOutput | undefined>()
+function openScriptAddr(output?: UiOutput) {
+  scriptTarget.value = output
+  showScriptAddrModal.value = true
+}
 const loadedPubkeys = ref<LoadedPubkeyOption[]>([])
 
 // Script inspector modal
@@ -172,18 +183,24 @@ function toggleOfflineMode() {
 
 function switchNetwork(next: NetworkId) {
   if (network.value === next) return
-  network.value = next
-  localStorage.setItem(LS_NETWORK, next)
-  outputs.value = outputs.value.map((o) => {
-    if (o.mode !== 'address') return o
-    if (!o.address.trim()) return { ...o, scriptPubKey: '' }
-    try {
-      const r = addressToScript(o.address, next)
-      return { ...o, scriptPubKey: r.scriptPubKey }
-    } catch {
-      return { ...o, scriptPubKey: '' }
+  if (saveMode.value === 'off' && (inputs.value.length || outputs.value.length) &&
+      !window.confirm('未开启草稿保存，切换网络将清空当前交易。继续？')) return
+  if (signing.value || dirty) {
+    const previous = { signing: signing.value, inputs: inputs.value, hex: signedHex.value }
+    discardSignatures()
+    if (!saveDraft() && !window.confirm('草稿保存失败，切换网络将丢失当前编辑。继续？')) {
+      signing.value = previous.signing
+      inputs.value = previous.inputs
+      signedHex.value = previous.hex
+      return
     }
-  })
+  }
+  signTab.value = 'cold'
+  network.value = next
+  try { localStorage.setItem(LS_NETWORK, next) } catch { notify('未能记住网络设置') }
+  clearEditor()
+  restoreDraft()
+  dirty = false
   apiStatus.value = 'idle'
   apiStatusText.value = ''
 }
@@ -427,7 +444,7 @@ const built = computed<BuiltState>(() => {
             : buildOpReturnHex(out.opReturnValue)
         spkHex = r.scriptPubKey
         if (r.exceedsStandard80) {
-          warnings.push(`Output #${i}: OP_RETURN 数据 ${r.dataLen} B 超过 80 B 标准限制`)
+          warnings.push(`Output #${i}: OP_RETURN 数据 ${r.dataLen} B 超过 80 B，部分旧版或限制数据载荷的节点可能不转发`)
         }
       } catch (e: unknown) {
         blockingErrors.push(`Output #${i}: OP_RETURN 无效 (${String(e)})`)
@@ -612,7 +629,34 @@ function discardSignatures() {
   notify('交易已变更，已撤销合并的签名，请重新签名')
 }
 
-watch(draftKey, discardSignatures)
+watch(draftKey, () => {
+  if (signing.value && transactionKey(signing.value.draft) === draftKey.value) return
+  discardSignatures()
+})
+
+function reorder(list: 'inputs' | 'outputs', from: number, to: number) {
+  const rows = list === 'inputs' ? inputs.value : outputs.value
+  if (!rows[from] || !rows[to] || from === to) return
+  const warnings: string[] = []
+  if (signing.value || signedHex.value) warnings.push('将撤销本次合并的签名并清空回填内容。')
+  const policy = signing.value?.draft ?? built.value.txJson
+  if (policy?.in.some(i => (i.sighash !== undefined && (i.sighash & 0x1f) === 3) ||
+      [...i.witness, ...(i.scriptSigItems ?? [])].some(v => isSigPlaceholder(v) && /:single/i.test(v)))) {
+    warnings.push('SIGHASH_SINGLE 按序号配对输入和输出，请重新核对。')
+  }
+  if (built.value.report?.inputs.some(i => i.passthrough && !signing.value?.templates.has(inputs.value[i.index].id))) {
+    warnings.push('已有透传解锁数据将保留，其中的签名可能失效。')
+  }
+  if (warnings.length && !window.confirm(warnings.join('\n') + '\n确认调整顺序？')) return
+  discardSignatures()
+  function move<T>(items: T[]) {
+    const copy = [...items]
+    copy.splice(to, 0, copy.splice(from, 1)[0])
+    return copy
+  }
+  if (list === 'inputs') inputs.value = move(inputs.value)
+  else outputs.value = move(outputs.value)
+}
 
 const jsonQr = computed<{ svg: string; error: string }>(() => {
   if (!showJsonQr.value || !built.value.report) return { svg: '', error: '' }
@@ -795,6 +839,11 @@ function onLoadPartialJson(txJson: TxJson) {
     return
   }
   onImportJson({ txJson, append: false })
+  bindSigningDraft(draft)
+  notify('已将半签名 JSON 载入编辑器')
+}
+
+function bindSigningDraft(draft: TxJson) {
   const templates = new Map<string, UiInput>()
   convertImportedInputs(draft).forEach((original, index) => {
     const merged = inputs.value[index]
@@ -805,7 +854,6 @@ function onLoadPartialJson(txJson: TxJson) {
     }
   })
   signing.value = { draft, templates }
-  notify('已将半签名 JSON 载入编辑器')
 }
 
 function onUseScriptAddress(payload: {
@@ -813,17 +861,15 @@ function onUseScriptAddress(payload: {
   scriptPubKey: string
   kind: 'P2SH' | 'P2WSH'
 }) {
-  const emptyIdx = outputs.value.findIndex(
-    (o) =>
-      o.mode === 'address' &&
-      !o.address.trim() &&
-      !o.scriptPubKey.trim() &&
-      !o.amount.trim(),
-  )
+  const emptyIdx = scriptTarget.value
+    ? outputs.value.findIndex(o => o.id === scriptTarget.value?.id)
+    : outputs.value.findIndex(o =>
+        o.mode === 'address' && !o.address.trim() && !o.scriptPubKey.trim() && !o.amount.trim(),
+      )
   if (emptyIdx >= 0) {
     outputs.value = outputs.value.map((o, idx) =>
       idx === emptyIdx
-        ? { ...o, address: payload.address, scriptPubKey: payload.scriptPubKey }
+        ? { ...o, mode: 'address', address: payload.address, scriptPubKey: payload.scriptPubKey }
         : o,
     )
   } else {
@@ -848,7 +894,13 @@ function resetTx() {
   if (inputs.value.length > 0 || outputs.value.length > 0 || signedHex.value.trim()) {
     if (!window.confirm('确认清空当前交易草稿？')) return
   }
+  clearEditor()
+  if (saveDraft()) notify('已重置交易')
+}
+
+function clearEditor() {
   version.value = '2'
+  targetFeeRate.value = '1'
   lockTime.value = '0'
   rbfEnabled.value = true
   inputs.value = []
@@ -856,8 +908,96 @@ function resetTx() {
   signing.value = null
   signedHex.value = ''
   showJsonQr.value = false
-  notify('已重置交易')
 }
+
+const saveMode = ref<SaveMode>(loadMode())
+const draftStatus = ref('')
+const editor = computed(() => ({
+  network: network.value, version: version.value, lockTime: lockTime.value,
+  rbfEnabled: rbfEnabled.value, targetFeeRate: targetFeeRate.value,
+  inputs: inputs.value, outputs: outputs.value, original: signing.value?.draft ?? null,
+}))
+
+let dirty = false
+function saveDraft(): boolean {
+  try {
+    draftStatus.value = writeDraft(saveMode.value, editor.value) ? '草稿已保存' : ''
+    dirty = false
+    return true
+  } catch {
+    draftStatus.value = '草稿保存失败，请导出备份'
+    return false
+  }
+}
+
+function restoreDraft() {
+  draftStatus.value = ''
+  try {
+    const d = readDraft(saveMode.value, network.value)
+    if (!d) return
+    version.value = d.version
+    lockTime.value = d.lockTime
+    rbfEnabled.value = d.rbfEnabled
+    targetFeeRate.value = d.targetFeeRate
+    inputs.value = d.inputs
+    outputs.value = d.outputs
+    if (d.original) {
+      try {
+        const merged = built.value.txJson
+        if (!merged) throw new Error('invalid transaction')
+        verifySavedPartial(d.original, merged)
+        bindSigningDraft(d.original)
+      } catch {
+        onImportJson({ txJson: d.original, append: false })
+        notify('已存签名核验失败，已恢复合并前草稿')
+        saveDraft()
+        return
+      }
+    }
+    draftStatus.value = '已恢复上次草稿'
+    notify(draftStatus.value)
+  } catch {
+    clearEditor()
+    draftStatus.value = '草稿损坏，无法恢复'
+  }
+}
+
+function setSaveMode(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const next = select.value as SaveMode
+  select.value = saveMode.value
+  if (next === 'off' && !window.confirm('关闭并删除两网在当前标签页和本机保存的草稿？当前编辑仍然保留。')) return
+  try {
+    changeMode(saveMode.value, next)
+    saveMode.value = next
+    saveDraft()
+  } catch {
+    draftStatus.value = '无法更改保存设置，请检查浏览器存储'
+  }
+}
+
+// Persist even incomplete edits, after the signature rollback watcher has run.
+restoreDraft()
+watch(editor, () => { dirty = true }, { deep: true, flush: 'sync' })
+watch(editor, () => { if (dirty) saveDraft() }, { deep: true, flush: 'post' })
+function syncSaveMode(event: StorageEvent) {
+  if (event.key !== preference) return
+  const next = loadMode()
+  if (next !== saveMode.value) {
+    saveMode.value = next
+    draftStatus.value = '其他标签页更改了保存设置'
+    if (next !== 'session') clearSessionDrafts()
+  }
+}
+function flushHidden() {
+  if (document.hidden && dirty) saveDraft()
+}
+document.addEventListener('visibilitychange', flushHidden)
+window.addEventListener('storage', syncSaveMode)
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', flushHidden)
+  window.removeEventListener('storage', syncSaveMode)
+})
 </script>
 
 <template>
@@ -921,7 +1061,7 @@ function resetTx() {
           <span v-else-if="!offlineMode && apiStatus === 'error'" class="badge badge-amber" :title="apiStatusText">
             API 离线
           </span>
-          <button class="btn btn-sm" @click="showScriptAddrModal = true">脚本构造</button>
+          <button class="btn btn-sm" @click="openScriptAddr()">脚本构造</button>
           <button class="btn btn-sm" @click="showImportModal = true">导入</button>
           <button class="btn btn-sm" @click="resetTx">新建</button>
         </div>
@@ -935,7 +1075,19 @@ function resetTx() {
     <!-- Main 2-column Workspace -->
     <main class="workspace">
       <div class="col-left">
+        <div class="draft-bar">
+          <label>草稿
+            <select :value="saveMode" @change="setSaveMode">
+              <option value="session">仅本标签页</option>
+              <option value="local">长期保存在本机</option>
+              <option value="off">不保存</option>
+            </select>
+          </label>
+          <span role="status">{{ draftStatus }}</span>
+          <span v-if="saveMode !== 'off'" class="muted">明文含交易、脚本及合并的签名，不保存热签私钥和回填框。</span>
+        </div>
         <InputsSection
+          :key="network"
           v-model:inputs="inputs"
           v-model:rbf-enabled="rbfEnabled"
           v-model:version="version"
@@ -954,7 +1106,7 @@ function resetTx() {
           :computed-change-sat="built.computedChangeSat"
           :change-error="built.changeError"
           @inspect="openScriptInspector"
-          @open-script-addr="showScriptAddrModal = true"
+          @open-script-addr="openScriptAddr"
         />
       </div>
 
@@ -962,7 +1114,9 @@ function resetTx() {
         <!-- 1. Standalone Transaction Overview Card -->
         <TxOverviewCard
           :report="built.report"
+          :inputs="inputs"
           :outputs="outputs"
+          @reorder="reorder"
           :target-fee-rate="targetFeeRate"
           :blocking-errors="built.blockingErrors"
           :warnings="built.warnings"
@@ -1081,6 +1235,7 @@ function resetTx() {
 
     <ScriptAddressModal
       :open="showScriptAddrModal"
+      :initial-hex="scriptTarget?.scriptPubKey"
       :network="network"
       :loaded-pubkeys="loadedPubkeys"
       @close="showScriptAddrModal = false"

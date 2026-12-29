@@ -19,10 +19,10 @@ before(async () => {
   origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const executablePath = process.env.CHROMIUM_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined)
   browser = await chromium.launch({ headless: true, executablePath })
-  page = await browser.newPage()
+  page = await (await browser.newContext()).newPage()
   page.setDefaultTimeout(7000)
   page.on('pageerror', e => errors.push(e.message))
-  await page.route('**/*', route => {
+  await page.context().route('**/*', route => {
     const url = new URL(route.request().url())
     if (url.origin === origin) return route.continue()
     errors.push('unexpected external request: ' + url.origin)
@@ -59,7 +59,7 @@ test('OP_RETURN survives JSON import, including noncanonical and multiple pushes
   tx.out = [tx.out[0], ...scripts.map(scriptPubKey => ({ amount: 0, scriptPubKey }))]
   const exported = await load(tx)
   assert.deepEqual(exported.out, tx.out)
-  assert.equal(await button('设为找零').count(), 1)
+  assert.equal(await page.locator('button:enabled').filter({ hasText: /^设为找零$/ }).count(), 1)
 })
 
 test('Testnet4 P2A is a valid address and cannot be used as change', async () => {
@@ -67,7 +67,7 @@ test('Testnet4 P2A is a valid address and cannot be used as change', async () =>
   assert.deepEqual((await load(tx, 'Testnet4')).out, tx.out)
   const addresses = await page.locator('.field').filter({ hasText: '收款地址（testnet4）' }).locator('input').evaluateAll(nodes => nodes.map(n => n.value))
   assert.ok(addresses.includes('tb1pfees9rn5nz'))
-  assert.equal(await button('设为找零').count(), 2)
+  assert.equal(await page.locator('button:enabled').filter({ hasText: /^设为找零$/ }).count(), 2)
 })
 
 test('WASM hot signs P2WPKH, P2TR and P2PKH, detects mismatched hex', async () => {
@@ -465,4 +465,157 @@ test('seven input types, three Picos, ten signatures, bad final entry rolls back
   assert.match(partial.in[4].scriptSigItems[1], /^@sig:/)
   await merge(b)
   await checkFinal(cliHex(tx))
+})
+
+test('unfinished draft survives reload, networks stay separate, WIF stays in memory', async () => {
+  const tx = await load(fixture('04_multi_in'))
+  await hotKey(0)
+  const amount = page.locator('.field').filter({ hasText: '金额 (sat)' }).locator('input').first()
+  await amount.fill('42+')
+  assert.equal(await page.evaluate(w => JSON.stringify([sessionStorage, localStorage]).includes(w), wifs[0]), false)
+  await page.reload()
+  assert.equal(await amount.inputValue(), '42+')
+  await button('网页热签').click()
+  assert.equal(await page.locator('textarea[autocomplete="off"]').inputValue(), '')
+  await button('Testnet4').click()
+  if (await amount.count()) assert.notEqual(await amount.inputValue(), '42+')
+  await button('Mainnet').click()
+  assert.equal(await amount.inputValue(), '42+')
+  await button('冷签导出').click()
+  await amount.fill(String(tx.out[0].amount))
+  assert.deepEqual(await exported(), tx)
+})
+
+test('persistent draft survives a new tab, off clears both stores, new removes draft', async () => {
+  const tx = await load(fixture('04_multi_in'))
+  const mode = page.locator('.draft-bar select')
+  await mode.selectOption('local')
+  const other = await page.context().newPage()
+  try {
+    await other.goto(origin)
+    await other.getByText('已恢复上次草稿').first().waitFor({ timeout: 5000 })
+    await other.getByRole('button', { name: '预览格式化 JSON' }).click()
+    assert.deepEqual(JSON.parse(await other.locator('.col-right pre.code-box').innerText()), tx)
+  } finally { await other.close() }
+  page.once('dialog', d => d.accept())
+  await mode.selectOption('off')
+  assert.equal(await page.evaluate(() => [localStorage, sessionStorage].some(s =>
+    Object.keys(s).some(k => k.startsWith('btcsigner_draft_v1_')))), false)
+  await mode.selectOption('session')
+  page.once('dialog', d => d.accept())
+  await button('新建').click()
+  await page.reload()
+  await page.getByText('暂无输出').first().waitFor()
+})
+
+test('reload verifies partial signatures, continues multisig and rejects corrupted cache', async () => {
+  const tx = await load(fixture('03_multisig_partial'))
+  const a = signOnPico(scratch, tx)
+  const b = signOnPico(scratch, tx, { keys: 'B' })
+  await merge(a)
+  const partial = await exported()
+  await page.reload()
+  assert.deepEqual(await exported(), partial)
+  await merge(b)
+  await checkFinal(cliHex(tx))
+  await page.evaluate(() => {
+    const key = 'btcsigner_draft_v1_mainnet'
+    const d = JSON.parse(sessionStorage[key])
+    d.inputs[0].witness[1] = '00'
+    sessionStorage[key] = JSON.stringify(d)
+  })
+  await page.reload()
+  assert.deepEqual(await exported(), tx)
+})
+
+test('OP_RETURN switches to raw, preserves real data, warns and wraps unknown script in place', async () => {
+  const tx = await load(fixture('04_multi_in'))
+  await button('+ OP_RETURN').click()
+  const last = page.locator('.col-left .item-card').last()
+  await last.getByText('原始脚本', { exact: true }).click()
+  const change = last.getByRole('button', { name: '设为找零' })
+  assert.ok(await change.isEnabled())
+  const hex = last.locator('input').first()
+  assert.equal(await hex.inputValue(), '')
+  await last.getByText('OP_RETURN', { exact: true }).first().click()
+  await last.locator('input').first().fill('hi')
+  await last.getByText('原始脚本', { exact: true }).click()
+  assert.equal(await hex.inputValue(), '6a026869')
+  assert.ok(await change.isDisabled())
+  await hex.fill('51024e73')
+  assert.ok(await change.isDisabled())
+  await hex.fill('51')
+  assert.ok(await change.isEnabled())
+  await button('用 P2SH / P2WSH 封装').click()
+  await button('填入输出').last().click()
+  const result = await exported()
+  assert.equal(result.out.length, tx.out.length + 1)
+  assert.match(result.out.at(-1).scriptPubKey, /^0020/)
+})
+
+async function dragFirstDown(list) {
+  const rows = page.locator('.tx-' + list + ' .mini-row')
+  await rows.nth(1).scrollIntoViewIfNeeded()
+  const grip = await rows.first().locator('.tx-grip').boundingBox()
+  const dest = await rows.nth(1).boundingBox()
+  await page.mouse.move(grip.x + 12, grip.y + 12)
+  await page.mouse.down()
+  await page.mouse.move(dest.x + 32, dest.y + dest.height - 5, { steps: 12 })
+  await page.mouse.up()
+}
+
+test('overview drag changes editor order, keeps change attached and rolls back a signed draft', async () => {
+  const tx = await load(fixture('04_multi_in'))
+  await merge(signOnPico(scratch, tx, { mode: 'switch-to-patch', pages: 4 }))
+  await checkFinal(cliHex(tx))
+  page.once('dialog', d => d.dismiss())
+  await dragFirstDown('inputs')
+  await checkFinal(cliHex(tx))
+  page.once('dialog', d => d.accept())
+  await dragFirstDown('inputs')
+  assert.equal(await raw().inputValue(), '')
+  tx.in.splice(1, 0, tx.in.shift())
+  assert.deepEqual(await exported(), tx)
+  await button('设为找零').first().click()
+  const before = await exported()
+  await dragFirstDown('outputs')
+  assert.deepEqual((await exported()).out, before.out.reverse())
+  await page.reload()
+  await page.locator('.tx-outputs .mini-row').nth(1).getByText('找零').waitFor()
+})
+
+test('phone-sized touch drag and keyboard reorder warn about SINGLE pairing', async () => {
+  const data = fixture('04_multi_in')
+  data.in[0].sighash = 3
+  const tx = await load(data)
+  const cdp = await page.context().newCDPSession(page)
+  const oldSize = page.viewportSize()
+  try {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true })
+    const list = page.locator('.tx-outputs')
+    await list.evaluate(el => el.scrollIntoView({ block: 'center' }))
+    const grip = list.locator('.tx-grip').first()
+    const a = await grip.boundingBox()
+    const b = await list.locator('.mini-row').last().boundingBox()
+    const send = (type, y) => cdp.send('Input.dispatchTouchEvent', {
+      type, touchPoints: y ? [{ x: a.x + 15, y }] : [],
+    })
+    let warning = ''
+    page.once('dialog', d => { warning = d.message(); return d.accept() })
+    await send('touchStart', a.y + 14)
+    for (let y = a.y + 20; y < b.y + b.height - 5; y += 10) await send('touchMove', y)
+    // Sortable's touch fallback polls the element underneath the finger.
+    await page.waitForTimeout(180)
+    await send('touchEnd')
+    assert.match(warning, /SIGHASH_SINGLE/)
+    assert.deepEqual((await exported()).out, [...tx.out].reverse())
+    page.once('dialog', d => d.accept())
+    await grip.press('ArrowDown')
+    assert.deepEqual((await exported()).out, tx.out)
+  } finally {
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false })
+    await cdp.detach()
+    await page.setViewportSize(oldSize)
+  }
 })
