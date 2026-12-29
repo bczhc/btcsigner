@@ -248,7 +248,7 @@ const feeDeltaSat = computed<number | null>(() => {
           <div v-if="changeOutputIndex >= 0" class="muted" style="color: var(--success)">
             Output #{{ changeOutputIndex }} 已设为找零，金额会随上述费率自动增减。
           </div>
-          <div v-else-if="adjustableOutput" class="row">
+          <div v-else-if="adjustableOutput" class="row fee-actions">
             <button
               class="btn btn-sm btn-primary"
               @click="emit('applyFeeToOutput', adjustableOutput.id)"

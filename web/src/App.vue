@@ -96,7 +96,20 @@ const apiBaseUrl = computed({
 const offlineMode = ref<boolean>(loadSavedOfflineMode())
 const apiStatus = ref<'idle' | 'checking' | 'ok' | 'mismatch' | 'error'>('idle')
 const apiStatusText = ref('')
+const showMobileApi = ref(false)
 const targetFeeRate = ref('1')
+
+watch(apiStatus, (st) => {
+  if (st === 'mismatch' || st === 'error') {
+    showMobileApi.value = true
+  }
+})
+
+function scrollToSection(id: string) {
+  const el = document.getElementById(id)
+  if (!el) return
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 
 // Transaction state
 const version = ref('2')
@@ -971,27 +984,67 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
     <!-- Top Bar -->
     <header class="topbar">
       <div class="topbar-inner">
-        <div class="brand">
-          <span>btcsigner</span>
-          <span class="brand-tag">Web</span>
+        <div class="topbar-row-primary">
+          <div class="brand">
+            <span>btcsigner</span>
+            <span class="brand-tag">Web</span>
+          </div>
+
+          <div class="net-switch" role="group" aria-label="网络切换">
+            <button
+              :class="{ 'active-mainnet': network === 'mainnet' }"
+              @click="switchNetwork('mainnet')"
+            >
+              Mainnet
+            </button>
+            <button
+              :class="{ 'active-testnet4': network === 'testnet4' }"
+              @click="switchNetwork('testnet4')"
+            >
+              Testnet4
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-sm mobile-api-toggle"
+            :class="{
+              'is-open': showMobileApi,
+              'api-ok': !offlineMode && apiStatus === 'ok',
+              'api-err': !offlineMode && (apiStatus === 'mismatch' || apiStatus === 'error'),
+              'api-off': offlineMode,
+            }"
+            :aria-expanded="showMobileApi"
+            @click="showMobileApi = !showMobileApi"
+          >
+            <span>{{
+              offlineMode
+                ? '离线'
+                : apiStatus === 'ok'
+                  ? 'API ✓'
+                  : apiStatus === 'mismatch'
+                    ? '跨网'
+                    : apiStatus === 'error'
+                      ? 'API !'
+                      : 'API'
+            }}</span>
+            <svg
+              class="mobile-api-chevron"
+              viewBox="0 0 24 24"
+              width="12"
+              height="12"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
         </div>
 
-        <div class="net-switch" role="group" aria-label="网络切换">
-          <button
-            :class="{ 'active-mainnet': network === 'mainnet' }"
-            @click="switchNetwork('mainnet')"
-          >
-            Mainnet
-          </button>
-          <button
-            :class="{ 'active-testnet4': network === 'testnet4' }"
-            @click="switchNetwork('testnet4')"
-          >
-            Testnet4
-          </button>
-        </div>
-
-        <div class="api-box">
+        <div class="api-box" :class="{ 'mobile-open': showMobileApi }">
           <input
             v-model="apiBaseUrl"
             class="input input-sm mono"
@@ -1018,13 +1071,13 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
           >
             {{ offlineMode ? '离线模式 ✓' : '离线模式' }}
           </button>
-          <span v-if="!offlineMode && apiStatus === 'ok'" class="badge badge-green" :title="apiStatusText">
+          <span v-if="!offlineMode && apiStatus === 'ok'" class="badge badge-green desktop-api-badge" :title="apiStatusText">
             API ✓
           </span>
-          <span v-else-if="!offlineMode && apiStatus === 'mismatch'" class="badge badge-red" :title="apiStatusText">
+          <span v-else-if="!offlineMode && apiStatus === 'mismatch'" class="badge badge-red desktop-api-badge" :title="apiStatusText">
             API 跨网
           </span>
-          <span v-else-if="!offlineMode && apiStatus === 'error'" class="badge badge-amber" :title="apiStatusText">
+          <span v-else-if="!offlineMode && apiStatus === 'error'" class="badge badge-amber desktop-api-badge" :title="apiStatusText">
             API 离线
           </span>
           <button class="btn btn-sm" @click="openScriptAddr()">脚本构造</button>
@@ -1036,12 +1089,25 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
       <div v-if="network === 'testnet4'" class="net-strip testnet4">
         Testnet4 测试网
       </div>
+
+      <nav class="mobile-jump-nav" aria-label="快捷跳转">
+        <a href="#sec-inputs" @click.prevent="scrollToSection('sec-inputs')">
+          输入<span v-if="inputs.length > 0" class="jump-count">{{ inputs.length }}</span>
+        </a>
+        <a href="#sec-outputs" @click.prevent="scrollToSection('sec-outputs')">
+          输出<span v-if="outputs.length > 0" class="jump-count">{{ outputs.length }}</span>
+        </a>
+        <a href="#sec-overview" @click.prevent="scrollToSection('sec-overview')">概览</a>
+        <a href="#sec-sign" @click.prevent="scrollToSection('sec-sign')">签名</a>
+        <a href="#sec-verify" @click.prevent="scrollToSection('sec-verify')">核对</a>
+      </nav>
     </header>
 
     <!-- Main 2-column Workspace -->
     <main class="workspace">
       <div class="col-left">
         <InputsSection
+          id="sec-inputs"
           :key="network"
           v-model:inputs="inputs"
           v-model:rbf-enabled="rbfEnabled"
@@ -1056,6 +1122,7 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
         />
 
         <OutputsSection
+          id="sec-outputs"
           v-model:outputs="outputs"
           :network="network"
           :computed-change-sat="built.computedChangeSat"
@@ -1068,6 +1135,7 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
       <aside class="col-right">
         <!-- 1. Standalone Transaction Overview Card -->
         <TxOverviewCard
+          id="sec-overview"
           :report="built.report"
           :inputs="inputs"
           :outputs="outputs"
@@ -1082,7 +1150,7 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
         />
 
         <!-- 2. Standalone Signing Card (Cold Export / Hot Sign only) -->
-        <section class="card">
+        <section id="sec-sign" class="card">
           <div class="tabs">
             <button :class="{ active: signTab === 'cold' }" @click="signTab = 'cold'">
               冷签导出
@@ -1116,8 +1184,8 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
                   </div>
                 </div>
 
-                <div class="row">
-                  <button class="btn btn-primary" style="flex: 1" @click="copyMinifiedJson">
+                <div class="row cold-primary-actions">
+                  <button class="btn btn-primary cold-copy-main" style="flex: 1" @click="copyMinifiedJson">
                     复制紧凑 JSON
                   </button>
                   <button class="btn" @click="downloadJson">下载 .json</button>
@@ -1126,7 +1194,7 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
                   </button>
                 </div>
 
-                <div class="row">
+                <div class="row cold-secondary-actions">
                   <button class="btn btn-sm" @click="showPrettyJson = !showPrettyJson">
                     {{ showPrettyJson ? '收起 JSON 预览' : '预览格式化 JSON' }}
                   </button>
@@ -1164,6 +1232,7 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', flushHidd
 
         <!-- 3. Standalone Verify & Broadcast Card -->
         <SignedTxVerifyPanel
+          id="sec-verify"
           v-model="signedHex"
           :network="network"
           :api-base-url="apiBaseUrl"

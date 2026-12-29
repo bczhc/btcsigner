@@ -522,7 +522,7 @@ function applyPartialToEditor() {
       <span>允许部分签名</span>
     </label>
 
-    <div class="row">
+    <div class="row hot-sign-actions">
       <button class="btn btn-primary" style="flex: 1" :disabled="!canSign" @click="runHotSign">
         一键热签所有可签输入
       </button>

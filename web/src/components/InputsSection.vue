@@ -464,16 +464,18 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
 
 <template>
   <section class="card">
-    <div class="card-header">
-      <h2 class="card-title">
-        Inputs 输入
-        <span class="badge">{{ inputs.length }}</span>
-      </h2>
-      <div class="row">
-        <label class="row" style="gap: 5px; font-size: 13.5px; cursor: pointer">
+    <div class="card-header section-header">
+      <div class="section-title-row">
+        <h2 class="card-title">
+          Inputs 输入
+          <span class="badge">{{ inputs.length }}</span>
+        </h2>
+        <label class="rbf-toggle">
           <input type="checkbox" :checked="rbfEnabled" @change="toggleGlobalRbf" />
           <span>RBF</span>
         </label>
+      </div>
+      <div class="row section-actions inputs-actions">
         <button
           class="btn btn-sm btn-primary"
           :disabled="offlineMode"
@@ -482,15 +484,15 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
         >
           按地址查 UTXO
         </button>
+        <button class="btn btn-sm" @click="addManualInput('sign')">+ 手动输入</button>
         <button
-          class="btn btn-sm"
+          class="btn btn-sm inputs-batch-btn"
           :disabled="offlineMode"
           :title="offlineMode ? '离线模式已禁用链上查询' : undefined"
           @click="showBatchBox = true"
         >
           批量追加 txid:vout
         </button>
-        <button class="btn btn-sm" @click="addManualInput('sign')">+ 手动输入</button>
       </div>
     </div>
 
@@ -563,9 +565,9 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               {{ sighashShortName(effectiveSighash(inp.sighash, inputScriptKind(inp))) }}
             </span>
           </div>
-          <div class="row">
+          <div class="row item-actions">
             <button
-              class="btn btn-sm"
+              class="btn btn-sm item-action-grow"
               :disabled="inp.fetching || offlineMode"
               :title="offlineMode ? '离线模式已禁用链上拉取' : undefined"
               @click="fetchSingleInput(inp)"
@@ -581,8 +583,8 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
 
         <div v-if="inp.fetchError" class="alert alert-danger">{{ inp.fetchError }}</div>
 
-        <div class="row" style="align-items: flex-end">
-          <div class="field" style="flex: 1 1 280px">
+        <div class="outpoint-row">
+          <div class="field">
             <label class="field-label">Outpoint TXID</label>
             <input
               class="input mono"
@@ -590,7 +592,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               @input="updateField(inp.id, 'outpointTxId', ($event.target as HTMLInputElement).value)"
             />
           </div>
-          <div class="field" style="width: 96px">
+          <div class="field">
             <label class="field-label">Vout</label>
             <input
               class="input mono"
@@ -715,8 +717,8 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
             "
             class="field"
           >
-            <div class="field-label">
-              <span class="label-inline" style="gap: 8px">
+            <div class="field-label stack-field-label">
+              <span class="label-inline" style="gap: 8px; flex-wrap: wrap">
                 <span>
                   {{
                     inp.scriptSigMode === 'items'
@@ -744,7 +746,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                   @click="emit('inspect', { title: `Input #${idx} scriptSig`, hex: inp.scriptSig })"
                 />
               </span>
-              <span v-if="inp.scriptSigMode === 'items'" class="row" style="gap: 6px">
+              <span v-if="inp.scriptSigMode === 'items'" class="row stack-add-btns" style="gap: 6px">
                 <button class="btn btn-sm" @click="addScriptSigItem(inp.id)">+ Hex 项</button>
                 <button class="btn btn-sm btn-primary" @click="addScriptSigSlot(inp.id)">
                   + @sig
@@ -936,7 +938,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               :value="inp.sequence"
               @input="updateField(inp.id, 'sequence', ($event.target as HTMLInputElement).value)"
             />
-            <div class="row" style="gap: 6px; margin-top: 2px">
+            <div class="row seq-presets" style="gap: 6px; margin-top: 2px">
               <button
                 v-for="preset in SEQUENCE_PRESETS"
                 :key="preset.value"

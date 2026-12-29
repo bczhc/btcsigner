@@ -379,8 +379,8 @@ function useAddr(kind: 'P2SH' | 'P2WSH') {
       <div class="modal-body">
         <!-- Tab 1: Strict Step-by-Step Builder -->
         <template v-if="activeTab === 'list'">
-          <div class="row" style="justify-content: space-between">
-            <div class="row">
+          <div class="row script-add-toolbar" style="justify-content: space-between">
+            <div class="row script-add-grid">
               <button class="btn btn-sm btn-primary" @click="addStep('push_opcode')">
                 + push_opcode
               </button>

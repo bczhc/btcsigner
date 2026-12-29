@@ -210,12 +210,12 @@ function commitAmountExpr(o: UiOutput) {
 
 <template>
   <section class="card">
-    <div class="card-header">
+    <div class="card-header section-header">
       <h2 class="card-title">
         Outputs 输出
         <span class="badge">{{ outputs.length }}</span>
       </h2>
-      <div class="row">
+      <div class="row section-actions outputs-actions">
         <button class="btn btn-sm btn-primary" @click="addOutput('address')">+ 收款地址</button>
         <button class="btn btn-sm" @click="addOutput('op_return')">+ OP_RETURN</button>
         <button class="btn btn-sm" @click="addOutput('script')">+ 原始脚本</button>
@@ -230,28 +230,29 @@ function commitAmountExpr(o: UiOutput) {
 
       <div v-for="(out, idx) in outputs" :key="out.id" class="item-card">
         <template v-for="meta in [validateOutput(out)]" :key="out.id">
-          <div class="item-head">
-            <div class="row">
+          <div class="item-head output-item-head">
+            <div class="row output-head-title">
               <strong>Output #{{ idx }}</strong>
-              <div class="segmented">
-                <button :class="{ active: out.mode === 'address' }" @click="setMode(out, 'address')">
-                  地址
-                </button>
-                <button
-                  :class="{ active: out.mode === 'op_return' }"
-                  @click="setMode(out, 'op_return')"
-                >
-                  OP_RETURN
-                </button>
-                <button :class="{ active: out.mode === 'script' }" @click="setMode(out, 'script')">
-                  原始脚本
-                </button>
-              </div>
               <span v-if="meta.kindName" class="badge badge-blue">{{ meta.kindName }}</span>
               <span v-if="out.isChange" class="badge badge-green">找零</span>
             </div>
 
-            <div class="row">
+            <div class="segmented output-mode-seg">
+              <button :class="{ active: out.mode === 'address' }" @click="setMode(out, 'address')">
+                地址
+              </button>
+              <button
+                :class="{ active: out.mode === 'op_return' }"
+                @click="setMode(out, 'op_return')"
+              >
+                OP_RETURN
+              </button>
+              <button :class="{ active: out.mode === 'script' }" @click="setMode(out, 'script')">
+                原始脚本
+              </button>
+            </div>
+
+            <div class="row output-head-actions">
               <IconBtn
                 v-if="meta.resolvedSpk"
                 title="查看 scriptPubKey 脚本"
@@ -271,10 +272,10 @@ function commitAmountExpr(o: UiOutput) {
               >
                 {{ out.isChange ? '✓ 找零' : '设为找零' }}
               </button>
-              <span v-if="out.mode !== 'op_return' && (meta.kind === 'P2A' || meta.kind === 'OPRETURN')" class="muted">
-                {{ meta.kind === 'P2A' ? '任何人可花费' : 'OP_RETURN 不可花费' }}，不能找零
-              </span>
               <button class="btn btn-sm btn-danger" @click="removeOutput(out.id)">删除</button>
+            </div>
+            <div v-if="out.mode !== 'op_return' && (meta.kind === 'P2A' || meta.kind === 'OPRETURN')" class="muted output-change-note">
+              {{ meta.kind === 'P2A' ? '任何人可花费' : 'OP_RETURN 不可花费' }}，不能找零
             </div>
           </div>
 
