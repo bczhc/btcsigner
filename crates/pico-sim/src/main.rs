@@ -651,10 +651,174 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     app.handle_next(&mut store); // item 7 (About)
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "26_about.png");
+    app.handle_back(); // -> Tools (item 7)
+    app.handle_next(&mut store); // item 8 (Lock & Wipe)
+    app.handle_next(&mut store); // item 9 (Arcade)
+    app.handle_ok(&mut store); // -> Arcade menu (cursor 0)
+    save_screen(&app, &mut display, settings, dir, "47_arcade_menu.png");
 
+    let mut dt = 3_000_000u64;
+    // 0. Dino Run (Ready -> Playing -> GameOver)
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "48_dino_ready.png");
+    app.handle_ok(&mut store);
+    app.tick_idle(dt);
+    for _ in 0..34 {
+        dt += btcsigner_pico_app::dino::FRAME_MICROS;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "49_dino_playing.png");
+    for _ in 0..120 {
+        dt += btcsigner_pico_app::dino::FRAME_MICROS;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "50_dino_gameover.png");
+    app.handle_back(); // -> Arcade (0)
+
+    // 1. Morse Invaders
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    app.handle_ok(&mut store); // start
+    for _ in 0..40 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "51_morse_invaders.png");
+    app.handle_back(); // -> Arcade (1)
+
+    // 2. Flappy Bit
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    app.handle_ok(&mut store); // start flap
+    for _ in 0..24 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    app.handle_ok(&mut store); // mid-air flap
+    for _ in 0..6 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "52_flappy_bit.png");
+    app.handle_back(); // -> Arcade (2)
+
+    // 3. Brick Breaker
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    app.handle_ok(&mut store); // launch
+    for _ in 0..20 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "53_brick_breaker.png");
+    app.handle_ok(&mut store); // pause
+    app.handle_back(); // -> Arcade (3)
+
+    // 4. Snake
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    app.handle_ok(&mut store); // start
+    for _ in 0..4 {
+        dt += 160_000;
+        app.tick_idle(dt);
+    }
+    app.handle_next(&mut store); // turn right
+    for _ in 0..3 {
+        dt += 160_000;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "54_snake.png");
+    app.handle_ok(&mut store); // pause
+    app.handle_back(); // -> Arcade (4)
+
+    // 5. Life Lab (Glider Gun)
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    for _ in 0..25 {
+        dt += 95_000;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "55_life_lab.png");
+    app.handle_back(); // -> Arcade (5)
+
+    // 6. 3D Toybox (Donut, Cube, Starfield)
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    for _ in 0..10 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "56_3d_donut.png");
+    app.handle_next(&mut store); // -> Cube
+    for _ in 0..10 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "57_3d_cube.png");
+    app.handle_next(&mut store); // -> Starfield
+    for _ in 0..10 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "58_3d_starfield.png");
+    app.handle_back(); // -> Arcade (6)
+
+    // 7. Entropy Oracle (D6 face + I-Ching 64 hexagram)
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    app.handle_next(&mut store); // D20 -> D6
+    app.handle_ok(&mut store); // roll D6
+    for _ in 0..10 {
+        dt += 50_000;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "59_oracle_d6.png");
+    app.handle_next(&mut store); // Coin
+    app.handle_next(&mut store); // I-Ching
+    for _ in 0..6 {
+        dt += 71_234;
+        app.tick_idle(dt);
+        app.handle_ok(&mut store);
+    }
+    save_screen(&app, &mut display, settings, dir, "60_oracle_iching.png");
+    app.handle_back(); // -> Arcade (7)
+
+    // 8. Tiny Miner (ECO default + OK toggles MAX)
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    for _ in 0..12 {
+        dt += 55_000;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "61_tiny_miner_eco.png");
+    app.handle_ok(&mut store); // toggle MAX full-throttle!
+    for _ in 0..10 {
+        dt += 15_000;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "62_tiny_miner_max.png");
+    app.handle_back(); // -> Arcade (8)
+
+    // 9. 3D StarRun (first-person 3D wireframe trench shooter)
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    app.handle_ok(&mut store); // start
+    for _ in 0..18 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    app.tick_morse(true, dt + 10_000); // fire twin converging lasers!
+    save_screen(&app, &mut display, settings, dir, "63_3d_starrun.png");
+    app.tick_morse(false, dt + 25_000);
+    app.handle_ok(&mut store); // pause
+    app.handle_back(); // -> Arcade (9)
+
+    // Exit Arcade (9 -> 0 -> Tools) -> Idle
+    for _ in 0..10 {
+        app.handle_back();
+    }
     // High-fee warning & Confirm with !HIGH FEE! badge
-    app.handle_back(); // -> Tools
-    for _ in 0..8 {
+    for _ in 0..10 {
         app.handle_back(); // -> Idle
     }
     let high_fee_tx = TxJson {

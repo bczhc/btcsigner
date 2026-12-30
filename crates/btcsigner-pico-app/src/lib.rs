@@ -8,9 +8,12 @@
 extern crate alloc;
 
 pub mod app;
+pub mod arcade;
 pub mod bip39;
 pub mod debouncer;
 pub mod frame_rx;
+
+pub use arcade::dino;
 pub mod infrared;
 pub mod journal;
 pub mod keyer;
