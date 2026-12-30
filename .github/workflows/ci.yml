@@ -17,10 +17,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies (SDL2 for pico-sim)
+      - name: Install SDL2 and ARM cross compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsdl2-dev
+          sudo apt-get install -y libsdl2-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
+
+      - name: Install pinned Bitcoin Core for regtest
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 https://bitcoincore.org/bin/bitcoin-core-29.0/bitcoin-29.0-x86_64-linux-gnu.tar.gz
+          echo "a681e4f6ce524c338a105f214613605bac6c33d58c31dc5135bbc02bc458bb6c  bitcoin-29.0-x86_64-linux-gnu.tar.gz" | sha256sum -c -
+          tar xzf bitcoin-29.0-x86_64-linux-gnu.tar.gz bitcoin-29.0/bin/bitcoind
+          echo "$RUNNER_TEMP/bitcoin-29.0/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -31,6 +39,9 @@ jobs:
 
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
+
+      - name: Verify transactions with Bitcoin Core
+        run: cargo test --locked --test regtest_consensus -- --include-ignored
 
       - name: Install flip-link for RP2040 firmware
         run: |

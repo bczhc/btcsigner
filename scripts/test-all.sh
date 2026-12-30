@@ -3,8 +3,13 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+command -v bitcoind >/dev/null || { echo 'Full tests require bitcoind in PATH' >&2; exit 1; }
+
 echo '== Rust workspace, CLI, WASM API and Pico simulator =='
 cargo test --workspace --locked
+
+echo '== Bitcoin Core regtest (isolated local node) =='
+cargo test --locked --test regtest_consensus -- --include-ignored
 
 echo '== RP2040 release firmware (all binaries) =='
 (cd pico && cargo build --locked --release --bins)

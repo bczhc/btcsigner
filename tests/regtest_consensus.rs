@@ -41,17 +41,7 @@ struct RegtestNode {
 }
 
 impl RegtestNode {
-    fn start() -> Option<Self> {
-        let bitcoind = Command::new("bitcoind")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok()?;
-        if !bitcoind.success() {
-            return None;
-        }
-
+    fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -113,7 +103,7 @@ impl RegtestNode {
                         .to_string();
                     // 105 blocks so coinbase rewards are mature and block height > 100.
                     node.mine(105);
-                    return Some(node);
+                    return node;
                 }
                 Err(e) => last_err = e,
             }
@@ -449,9 +439,9 @@ fn scenario_sighash_matrix_mixed_and_single_boundary(node: &RegtestNode) {
     }
 
     // SIGHASH_SINGLE boundary when input_index >= outputs.len():
-    // - Legacy P2PKH & SegWit v0 P2WPKH commit to the famous 0x000...001 hash and Bitcoin Core ACCEPTS.
+    // Exercise both legacy and SegWit v0 at input #1 (no matching output).
     for code in [0x03u32, 0x83] {
-        let single_oob = TxJson {
+        let mut single_oob = TxJson {
             version: 2,
             lock_time: 0,
             input: vec![
@@ -462,7 +452,10 @@ fn scenario_sighash_matrix_mixed_and_single_boundary(node: &RegtestNode) {
             out: vec![tx_out(198_000, &p2wpkh)],
         };
         let (_, hex) = sign_and_audit(&single_oob, &[key(0x11)]);
-        node.assert_accepted(&format!("ECDSA SIGHASH_SINGLE oob 0x{code:02x}"), &hex);
+        node.assert_accepted(&format!("legacy SIGHASH_SINGLE oob 0x{code:02x}"), &hex);
+        single_oob.input.swap(0, 1);
+        let (_, hex) = sign_and_audit(&single_oob, &[key(0x11)]);
+        node.assert_accepted(&format!("SegWit v0 SIGHASH_SINGLE oob 0x{code:02x}"), &hex);
     }
 
     // - Taproot BIP341 forbids SIGHASH_SINGLE when input_index >= outputs.len(): signer must refuse.
@@ -1743,14 +1736,9 @@ fn scenario_minimaldata_script_sig_items(node: &RegtestNode) {
 }
 
 #[test]
+#[ignore = "requires bitcoind, run scripts/test-all.sh or cargo test --test regtest_consensus -- --include-ignored"]
 fn bitcoind_regtest_consensus_matrix() {
-    let Some(node) = RegtestNode::start() else {
-        if std::env::var_os("CI_REQUIRE_BITCOIND").is_some() {
-            panic!("CI_REQUIRE_BITCOIND is set, but `bitcoind` is not available in PATH");
-        }
-        eprintln!("skipping regtest consensus test: `bitcoind` not found in PATH");
-        return;
-    };
+    let node = RegtestNode::start();
 
     scenario_standard_spends_and_all_output_types(&node);
     scenario_sighash_matrix_mixed_and_single_boundary(&node);
