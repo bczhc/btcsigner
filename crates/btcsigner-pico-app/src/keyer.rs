@@ -1,5 +1,7 @@
 //! Straight-key Morse keyer timing decoder.
 //!
+//! Adapted from <https://github.com/bczhc/cw-keyer>.
+//!
 //! All time values are in **microseconds** (`u64`).
 
 use heapless::Vec as HVec;

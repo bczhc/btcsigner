@@ -1,5 +1,7 @@
 //! Per-paddle debounce filter with two independent layers.
 //!
+//! Adapted from <https://github.com/bczhc/cw-keyer>.
+//!
 //! **Layer 1 — Post-up inhibit (6 ms)**
 //! After an up event is emitted, any down arriving within this window is
 //! silently dropped.  This catches the "release bounce".
