@@ -217,7 +217,7 @@ impl Arcade {
             5 => ArcadeGame::Life(life::LifeLab::new(seed)),
             6 => ArcadeGame::Donut(donut::Toybox3D::new(seed)),
             7 => ArcadeGame::Oracle(oracle::EntropyOracle::new(seed, entropy)),
-            _ => ArcadeGame::Miner(miner::TinyMiner::new(entropy, best)),
+            _ => ArcadeGame::Miner(miner::TinyMiner::new(entropy, now_us)),
         };
         self.active = Some(Box::new(game));
     }
@@ -244,8 +244,10 @@ impl Arcade {
             ArcadeGame::Flappy(g) => g.high_score(),
             ArcadeGame::Breakout(g) => g.high_score(),
             ArcadeGame::Snake(g) => g.high_score(),
-            ArcadeGame::Miner(g) => g.best_bits(),
-            ArcadeGame::Life(_) | ArcadeGame::Donut(_) | ArcadeGame::Oracle(_) => 0,
+            ArcadeGame::Life(_)
+            | ArcadeGame::Donut(_)
+            | ArcadeGame::Oracle(_)
+            | ArcadeGame::Miner(_) => 0,
         };
         if score > self.high_scores[idx] {
             self.high_scores[idx] = score;
@@ -515,11 +517,7 @@ impl Arcade {
                     "Entropy Oracle"
                 }
                 _ => {
-                    if hi > 0 {
-                        let _ = write!(&mut right, "{hi}b");
-                    } else {
-                        let _ = right.push_str("sha256");
-                    }
+                    let _ = right.push_str("sha256");
                     "Tiny Miner"
                 }
             };

@@ -42,13 +42,13 @@ pub struct TinyMiner {
 }
 
 impl TinyMiner {
-    pub fn new(entropy: &[u8; 32], prev_best_bits: u32) -> Self {
+    pub fn new(entropy: &[u8; 32], now_us: u64) -> Self {
         let mut m = Self {
             header: [0u8; 80],
             nonce: 0,
             total_hashes: 0,
             last_hash: [0u8; 32],
-            best_bits: prev_best_bits,
+            best_bits: 0,
             best_hash: [0u8; 32],
             best_nonce: 0,
             rate_hps: 0,
@@ -59,7 +59,7 @@ impl TinyMiner {
             tick_count: 0,
             last_tick_us: None,
         };
-        m.seed_header(entropy, 0);
+        m.seed_header(entropy, now_us);
         // Compute one initial hash so the display starts populated
         m.mine_batch(4);
         m
@@ -126,6 +126,10 @@ impl TinyMiner {
     pub fn on_reset_block(&mut self, entropy: &[u8; 32], now_us: u64) -> GameStep {
         self.seed_header(entropy, now_us);
         self.total_hashes = 0;
+        self.best_bits = 0;
+        self.best_hash = [0u8; 32];
+        self.best_nonce = 0;
+        self.record_flash = 0;
         self.window_hashes = 0;
         self.window_start_us = Some(now_us);
         self.mine_batch(4);
@@ -337,5 +341,11 @@ mod tests {
         // Over 76 hashes, probability of >= 3 leading zero bits is > 99.99%
         assert!(m.best_bits() >= 1);
         assert_eq!(leading_zero_bits_be_rev(&[0u8; 32]), 256);
+
+        // Re-entering or resetting starts fresh from 0
+        m.best_bits = 99;
+        m.on_reset_block(&ent, 12345);
+        assert!(m.best_bits() < 99);
+        assert_eq!(m.total_hashes(), 4);
     }
 }

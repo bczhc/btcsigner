@@ -345,7 +345,7 @@ impl BreakoutGame {
                 } else {
                     vx
                 };
-                self.ball_vy_fp = -(34 + boost - (vx.abs() / 6)).min(-24);
+                self.ball_vy_fp = -((34 + boost - (vx.abs() / 6)).max(24));
             }
 
             // Brick collision
@@ -582,5 +582,26 @@ mod tests {
         g.on_ok_press();
         assert_eq!(g.phase(), Phase::Paused);
         assert!(g.on_back_press().exit);
+    }
+
+    #[test]
+    fn ball_bounces_upward_off_paddle() {
+        let mut g = BreakoutGame::new(11, 0);
+        g.on_ok_press();
+        // Position ball just above the paddle moving downward
+        g.ball_x_fp = g.paddle_x_fp + (PADDLE_W / 2) * FP;
+        g.ball_y_fp = (PADDLE_Y - BALL_SIZE) * FP;
+        g.ball_vx_fp = 12;
+        g.ball_vy_fp = 32;
+        let mut t = 0u64;
+        g.tick(t);
+        t += FRAME_MICROS;
+        g.tick(t);
+        assert!(
+            g.ball_vy_fp < 0,
+            "ball must bounce upward off paddle, got vy={}",
+            g.ball_vy_fp
+        );
+        assert_eq!(g.lives, 3);
     }
 }
