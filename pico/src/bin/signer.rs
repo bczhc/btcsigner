@@ -124,6 +124,10 @@ async fn main(_spawner: Spawner) {
     app.render(&mut display);
     let _ = display.flush().await;
 
+    let mut cat = btcsigner_pico::ui::cat::Animation::default();
+    cat.reset(Instant::now().as_micros());
+    let mut last_carrier = 0;
+
     loop {
         if !btn_bootsel.is_high() {
             app.wipe_secrets();
@@ -141,7 +145,11 @@ async fn main(_spawner: Spawner) {
         }
 
         // IR polling for the unsigned tx.
-        step.merge(app.tick_ir(ir_pin.is_low(), now));
+        let carrier = ir_pin.is_low();
+        if carrier {
+            last_carrier = now;
+        }
+        step.merge(app.tick_ir(carrier, now));
 
         // Morse polling for mnemonic / passphrase entry.
         step.merge(app.tick_morse(!morse_pin.is_high(), now));
@@ -167,6 +175,27 @@ async fn main(_spawner: Spawner) {
         // Auto screen-off (2 min) and auto-lock / wipe (5 min).
         step.merge(app.tick_idle(now));
 
+        if !step.redraw
+            && !app.is_screen_off()
+            && now.saturating_sub(last_carrier) > 20_000
+            && cat.tick(&mut display, app.ui(), now)
+        {
+            // A new IR preamble may begin during the I2C transfer. Keep sampling
+            // until flush finishes, then defer further animation while IR is busy.
+            embassy_futures::select::select(display.flush(), async {
+                loop {
+                    let t = Instant::now().as_micros();
+                    let carrier = ir_pin.is_low();
+                    if carrier {
+                        last_carrier = t;
+                    }
+                    step.merge(app.tick_ir(carrier, t));
+                    Timer::after_micros(80).await;
+                }
+            })
+            .await;
+        }
+
         if let Some((hex, txid)) = step.signed_log {
             info!("signed: {}", hex.as_str());
             info!("txid: {}", txid.as_str());
@@ -181,6 +210,7 @@ async fn main(_spawner: Spawner) {
         }
 
         if step.redraw && !app.is_screen_off() {
+            cat.reset(now);
             app.render(&mut display);
             let _ = display.flush().await;
         }

@@ -339,3 +339,30 @@ fn oled_gallery_renders_distinct_screens() {
     fs::remove_dir(dir).unwrap();
     assert!(images.len() >= 46);
 }
+
+#[test]
+fn idle_animation_sleeps_locks_and_restarts_on_wake() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("btcsigner-cat-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let d = dir.display();
+    let script = format!(
+        "shot {d}/sit.png\nwait 600\nshot {d}/tail.png\nwait 9400\nshot {d}/nap.png\n\
+         wait 16000\nshot {d}/box.png\nstate\nwait 94000\nstate\nshot {d}/off.png\n\
+         wait 180000\nstate\nshot {d}/lock.png\npress next\nstate\nshot {d}/wake.png\n"
+    );
+    let (s, _) = simulate_with(&["--demo", "--ephemeral", "--scale", "1"], &script);
+    let shot = |name: &str| fs::read(dir.join(format!("{name}.png"))).unwrap();
+    for pair in ["sit", "tail", "nap", "box", "off"].windows(2) {
+        assert_ne!(shot(pair[0]), shot(pair[1]));
+    }
+    assert_eq!(s[0]["screenOff"], false);
+    assert_eq!(s[1]["screenOff"], true);
+    assert_eq!(s[1]["unlocked"], 1);
+    assert_eq!(s[2]["unlocked"], 0);
+    assert_eq!(shot("off"), shot("lock"));
+    assert_eq!(s[3]["screenOff"], false);
+    assert_eq!(s[3]["ui"], "Idle");
+    assert_ne!(shot("off"), shot("wake"));
+    fs::remove_dir_all(dir).unwrap();
+}

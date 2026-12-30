@@ -2615,7 +2615,7 @@ impl App {
                 let n = self.unlock.as_ref().map_or(0, |work| work.rounds);
                 let mut progress = String::<24>::new();
                 let _ = write!(&mut progress, "{}/{}  {}%", n, bip39::ROUNDS, n * 100 / bip39::ROUNDS);
-                ui::text_hero_center(display, "Computing...", 18);
+                ui::cat::running(display, n, bip39::ROUNDS);
                 ui::draw_progress_bar(display, 6, 37, 116, 8, n, bip39::ROUNDS);
                 ui::text_body_center(display, progress.as_str(), 49);
             }
@@ -2643,17 +2643,18 @@ impl App {
         let mut sub = String::<28>::new();
         if key_count == 0 {
             let _ = hero.push_str("NO KEY");
-            let _ = sub.push_str("Press KEYS to add");
+            let _ = sub.push_str("KEYS to add");
         } else if unlocked == 0 {
             let _ = write!(&mut hero, "{} LOCKED", key_count);
-            let _ = sub.push_str("Unlock key to sign");
+            let _ = sub.push_str("Unlock to sign");
         } else {
             let _ = write!(&mut hero, "{} READY", unlocked);
-            let _ = write!(&mut sub, "{}/{} keys | IR ready", unlocked, key_count);
+            let _ = write!(&mut sub, "{}/{}  IR ready", unlocked, key_count);
         }
 
-        ui::text_hero_center(display, hero.as_str(), 18);
-        ui::text_small_center(display, sub.as_str(), 38);
+        ui::text_hero_at(display, hero.as_str(), 45, 18);
+        ui::text_small(display, sub.as_str(), 45 - (sub.len() * 5 / 2) as i32, 37);
+        ui::cat::idle(display);
 
         let center = if unlocked > 0 { "LOCK*" } else { "" };
         ui::draw_footer(display, "TOOLS*", center, "KEYS>");
@@ -3039,47 +3040,35 @@ impl App {
     }
 
     fn render_signed<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut line = String::<28>::new();
         if self.signed_is_partial {
             ui::begin_frame(display, "PARTIAL SIGN", self.net_badge());
-            let mut counts = String::<24>::new();
-            let _ = write!(
-                &mut counts,
-                "Sigs: {}  Rem: {}",
-                self.signed_slots, self.signed_rem_slots
-            );
-            ui::text_body_center(display, counts.as_str(), 18);
-
-            let mut chunks = String::<28>::new();
-            let _ = write!(&mut chunks, "Patch QR: {} (BTCP1)", self.active_qr_total());
-            ui::text_small_center(display, chunks.as_str(), 36);
-
+            let _ = write!(&mut line, "Sigs: {}", self.signed_slots);
+            ui::text_body(display, line.as_str(), 4, 15);
+            line.clear();
+            let _ = write!(&mut line, "Rem: {}", self.signed_rem_slots);
+            ui::text_body(display, line.as_str(), 4, 27);
+            line.clear();
+            let _ = write!(&mut line, "BTCP1  QR: {}", self.active_qr_total());
+            ui::text_small(display, line.as_str(), 4, 41);
             ui::draw_footer_cta(display, "<HOME", "QR", "");
-            return;
-        }
-
-        ui::begin_frame(display, "TX SIGNED", self.net_badge());
-
-        let t = self.txid.as_str();
-        let mut txid_line = String::<28>::new();
-        if t.len() >= 16 {
-            let _ = write!(&mut txid_line, "ID: {} {}", &t[..8], &t[8..16]);
         } else {
-            let _ = write!(&mut txid_line, "ID: {}", t);
+            ui::begin_frame(display, "TX SIGNED", self.net_badge());
+            let id = self.txid.as_str();
+            if id.len() >= 16 {
+                let _ = write!(&mut line, "{} {}", &id[..8], &id[8..16]);
+            } else {
+                let _ = line.push_str(id);
+            }
+            ui::text_small(display, line.as_str(), 2, 15);
+            let mode = if self.signed_use_patch { "PATCH (BTCP1)" } else { "FULL (BTC1)" };
+            ui::text_body(display, mode, 3, 26);
+            line.clear();
+            let _ = write!(&mut line, "QR:{}  OK=switch", self.active_qr_total());
+            ui::text_small(display, line.as_str(), 3, 41);
+            ui::draw_footer(display, "<HOME", "MODE", "QR>");
         }
-        ui::text_small_center(display, txid_line.as_str(), 14);
-
-        let mode_line = if self.signed_use_patch {
-            "Mode: PATCH (BTCP1)"
-        } else {
-            "Mode: FULL (BTC1)"
-        };
-        ui::text_body_center(display, mode_line, 26);
-
-        let mut chunks = String::<28>::new();
-        let _ = write!(&mut chunks, "QR: {}  (OK=switch)", self.active_qr_total());
-        ui::text_small_center(display, chunks.as_str(), 40);
-
-        ui::draw_footer(display, "<HOME", "MODE", "QR>");
+        ui::cat::signed(display);
     }
 
     fn render_qr<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -3946,21 +3935,22 @@ fn render_receiving<D: DrawTarget<Color = BinaryColor>>(display: &mut D, rx: &Fr
     ui::begin_frame(display, "IR RECEIVE", badge.as_str());
 
     let max = rx.total_frames.map(|n| n as u32).unwrap_or(0);
-    ui::draw_progress_bar(display, 6, 18, 116, 11, rx.received as u32, max);
+    ui::draw_progress_bar(display, 3, 19, 84, 10, rx.received as u32, max);
 
     let mut info = String::<28>::new();
     match rx.total_frames {
         Some(n) if rx.received as usize >= n as usize => {
-            let _ = write!(&mut info, "All {} frames received", n);
+            let _ = write!(&mut info, "Got {} frames", n);
         }
         Some(n) => {
-            let _ = write!(&mut info, "Receiving {} of {}...", rx.received, n);
+            let _ = write!(&mut info, "RX: {} / {}", rx.received, n);
         }
         None => {
-            let _ = info.push_str("Waiting for header...");
+            let _ = info.push_str("Waiting header");
         }
     }
-    ui::text_small_center(display, info.as_str(), 36);
+    ui::text_small(display, info.as_str(), 4, 36);
+    ui::cat::listening(display, rx.received);
 
     ui::draw_footer_cta(display, "<CANCEL", "VERIFY", "");
 }
@@ -3979,6 +3969,7 @@ fn render_errors<D: DrawTarget<Color = BinaryColor>>(
     ui::text_small(display, l1.as_str(), 2, 16);
     ui::text_small(display, l2.as_str(), 2, 28);
     ui::text_small(display, "Resend batch then OK", 2, 42);
+    ui::cat::startled(display);
     ui::draw_footer_cta(display, "<CANCEL", "RETRY", "");
 }
 

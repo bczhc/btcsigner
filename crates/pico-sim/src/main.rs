@@ -1011,6 +1011,7 @@ fn main() {
     }
 
     let start = Instant::now();
+    let mut cat = btcsigner_pico_app::ui::cat::Animation::default();
     let mut time_offset_us: u64 = 0;
     let mut btn_back = false;
     let mut btn_ok = false;
@@ -1143,7 +1144,10 @@ fn main() {
         }
 
         if step.redraw && !app.is_screen_off() {
+            cat.reset(now_us);
             app.render(&mut display);
+        } else if !app.is_screen_off() {
+            cat.tick(&mut display, app.ui(), now_us);
         }
         window.update(&display);
 
@@ -1165,6 +1169,7 @@ fn main() {
             btn_next = false;
             btn_morse = false;
             println!("[sim] soft reboot complete (all RAM keys wiped)");
+            cat.reset(now_us);
             app.render(&mut display);
             window.update(&display);
         }

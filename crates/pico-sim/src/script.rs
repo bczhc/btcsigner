@@ -30,6 +30,7 @@ struct Runner<'a> {
     display: SimulatorDisplay<BinaryColor>,
     output_settings: &'a OutputSettings,
     now_us: u64,
+    cat: btcsigner_pico_app::ui::cat::Animation,
 }
 
 impl<'a> Runner<'a> {
@@ -43,7 +44,10 @@ impl<'a> Runner<'a> {
         app.render(&mut display);
         // Seed initial idle timestamp at t = 100ms
         let _ = app.tick_idle(100_000);
+        let mut cat = btcsigner_pico_app::ui::cat::Animation::default();
+        cat.reset(100_000);
         Self {
+            cat,
             app,
             store,
             playlist,
@@ -73,7 +77,10 @@ impl<'a> Runner<'a> {
             }
         }
         if step.redraw && !self.app.is_screen_off() {
+            self.cat.reset(self.now_us);
             self.app.render(&mut self.display);
+        } else if !self.app.is_screen_off() {
+            self.cat.tick(&mut self.display, self.app.ui(), self.now_us);
         }
         let mut pending = step.pending_work;
         while pending {
@@ -87,6 +94,7 @@ impl<'a> Runner<'a> {
             crate::reset_device(self.app, self.store);
             self.now_us += 200_000;
             let _ = self.app.tick_idle(self.now_us);
+            self.cat.reset(self.now_us);
             self.app.render(&mut self.display);
             println!("[script] soft_reset=ok");
         }
@@ -447,11 +455,6 @@ impl<'a> Runner<'a> {
                     if !parent.as_os_str().is_empty() {
                         let _ = fs::create_dir_all(parent);
                     }
-                }
-                if self.app.is_screen_off() {
-                    let _ = self.display.clear(BinaryColor::Off);
-                } else {
-                    self.app.render(&mut self.display);
                 }
                 self.display
                     .to_rgb_output_image(self.output_settings)

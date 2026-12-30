@@ -5,6 +5,8 @@
 //! - Clean 40px content area (`y = 13..52`)
 //! - 1px horizontal rule (`y = 54`) + 3-zone spatially aligned footer (`y = 56..63`)
 
+pub mod cat;
+
 use embedded_graphics::geometry::{Point, Size};
 use embedded_graphics::mono_font::ascii::{FONT_5X8, FONT_6X10, FONT_7X13_BOLD};
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -181,12 +183,16 @@ pub fn text_hero_center<D>(display: &mut D, text: &str, y: i32)
 where
     D: DrawTarget<Color = BinaryColor>,
 {
+    text_hero_at(display, text, WIDTH / 2, y);
+}
+
+pub(crate) fn text_hero_at<D: DrawTarget<Color = BinaryColor>>(display: &mut D, text: &str, x: i32, y: i32) {
     let style = MonoTextStyle::new(&FONT_7X13_BOLD, BinaryColor::On);
     let ts = TextStyleBuilder::new()
         .baseline(Baseline::Top)
         .alignment(Alignment::Center)
         .build();
-    let _ = Text::with_text_style(text, Point::new(WIDTH / 2, y), style, ts).draw(display);
+    let _ = Text::with_text_style(text, Point::new(x, y), style, ts).draw(display);
 }
 
 /// Draw an inverted pill/badge centered at `y` (e.g. warning callout).
