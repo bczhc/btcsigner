@@ -1,13 +1,10 @@
-//! `hdaddr` — derive the standard P2WPKH address + WIF from a BIP39 mnemonic.
-//!
-//! BIP39 seed -> BIP32 master -> BIP84 m/84'/coin'/0'/0/0 (native segwit).
-//! This is the address format every modern wallet/exchange uses (OKX, etc.).
-
+//! Offline recovery of the three standard Pico leaves using host BIP32.
 use bitcoin::{Network, PrivateKey};
+use btcsigner_core::derivation::{Coordinates, Purpose};
 
 use btcsigner::bip32::{self, HARDENED};
 use btcsigner::key::LoadedKey;
-use btcsigner::{anyhow, bip39, encode_hex, network_name, parse_network, Result};
+use btcsigner::{Result, anyhow, bip39, encode_hex, network_name, parse_network};
 
 fn main() {
     if let Err(e) = run() {
@@ -20,6 +17,7 @@ struct Args {
     mnemonic: String,
     salt: String,
     network: Network,
+    coords: Coordinates,
 }
 
 fn parse_args() -> Result<Args> {
@@ -27,14 +25,29 @@ fn parse_args() -> Result<Args> {
     let mut salt = String::new();
     let mut network = Network::Bitcoin;
 
+    let (mut account, mut change, mut index) = (0u32, 0u32, 0u32);
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--salt" | "--passphrase" => {
                 salt = it.next().ok_or_else(|| anyhow!("{arg} needs a value"))?;
             }
+            "--account" | "--change" | "--index" => {
+                let n: u32 = it
+                    .next()
+                    .ok_or_else(|| anyhow!("{arg} needs a value"))?
+                    .parse()?;
+                match arg.as_str() {
+                    "--account" => account = n,
+                    "--change" if n <= 1 => change = n,
+                    "--change" => return Err(anyhow!("change must be 0 or 1")),
+                    _ => index = n,
+                }
+            }
             "--network" => {
-                let v = it.next().ok_or_else(|| anyhow!("--network needs a value"))?;
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow!("--network needs a value"))?;
                 network = parse_network(&v)?;
             }
             "-h" | "--help" => {
@@ -54,46 +67,79 @@ fn parse_args() -> Result<Args> {
         mnemonic: words.join(" "),
         salt,
         network,
+        coords: Coordinates::new(account, change == 1, index)
+            .ok_or_else(|| anyhow!("account and index must be in 0..=2147483647"))?,
     })
 }
 
 fn run() -> Result<()> {
     let args = parse_args()?;
 
-    let seed = bip39::mnemonic_to_seed(&args.mnemonic, &args.salt);
+    let mnemonic = args
+        .mnemonic
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    bip39::mnemonic_to_entropy(&mnemonic)?;
+    let seed = bip39::mnemonic_to_seed(&mnemonic, &args.salt);
     let master = bip32::master_extended(&seed)?;
 
     // BIP44/84 coin type: 0' for mainnet, 1' for testnet.
-    let coin_type = if args.network == Network::Bitcoin { 0 } else { 1 };
+    let coin_type = if args.network == Network::Bitcoin {
+        0
+    } else {
+        1
+    };
     let h = HARDENED;
-
-    let leaf = bip32::derive_path(&master, &[84 + h, coin_type + h, h, 0, 0])?;
-    let private = PrivateKey::new(leaf.secret, args.network);
-    let wif = private.to_wif();
-    let key = LoadedKey::from_wif_network(&wif, args.network)?;
 
     println!("network: {}", network_name(args.network));
     println!("seed:    {}", encode_hex(&seed));
-    println!();
-    println!("BIP84 m/84'/{}'/0'/0/0  (P2WPKH)", coin_type);
-    println!("  WIF:     {wif}");
-    println!("  address: {}", key.p2wpkh_address().expect("compressed key"));
+    let c = args.coords;
+    for purpose in Purpose::ALL {
+        let leaf = bip32::derive_path(
+            &master,
+            &[
+                purpose.number() + h,
+                coin_type + h,
+                c.account() + h,
+                c.change() as u32,
+                c.index(),
+            ],
+        )?;
+        let private = PrivateKey::new(leaf.secret, args.network);
+        let key = LoadedKey::from_secret(leaf.secret.secret_bytes(), args.network)
+            .map_err(|e| anyhow!("{e}"))?;
+        let address = match purpose {
+            Purpose::Segwit => key.p2wpkh_address().unwrap(),
+            Purpose::Taproot => key.p2tr_address().unwrap(),
+            Purpose::LegacyPkh => key.p2pkh_address(),
+        };
+        println!(
+            "\nBIP{} {}  ({})",
+            purpose.number(),
+            c.path(args.network, purpose),
+            purpose.name()
+        );
+        println!("  WIF:     {}", private.to_wif());
+        println!("  address: {address}");
+        if purpose == Purpose::Taproot {
+            println!("  Public Key: {}", key.public.inner.x_only_public_key().0);
+            println!("  Tweaked Public Key: {}", key.p2tr_tweaked_pubkey());
+        } else {
+            println!("  Public Key: {}", key.public);
+        }
+    }
     Ok(())
 }
 
 fn print_help() {
     println!(
-        "hdaddr — derive the standard P2WPKH address + WIF from a BIP39 mnemonic
+        "hdaddr — derive BIP84, BIP86 and BIP44 addresses, public keys and WIFs offline
 
 Usage:
-  hdaddr <mnemonic words> [--salt <s>] [--network <mainnet|testnet4>]
+  hdaddr <mnemonic words> [--passphrase <s>] [--network mainnet|testnet4]
+         [--account <n>] [--change 0|1] [--index <n>]
 
-Derives BIP39 seed -> BIP32 master -> BIP84 m/84'/coin'/0'/0/0 (native segwit),
-the address format every modern wallet/exchange uses.
-
-Examples:
-  hdaddr \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\"
-  hdaddr \"<12 words>\" --salt my-passphrase --network testnet4
-"
+Defaults to mainnet and 0'/0/0. Prints secret material. For pre-HD Pico keys use seed2addr."
     );
 }

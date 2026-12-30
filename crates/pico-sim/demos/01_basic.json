@@ -8,7 +8,7 @@
       "sequence": 4294967293,
       "scriptSig": "",
       "witness": [],
-      "prevScriptPubKey": "0014b9434b7a15b91719361435d5e85a130b95c14248",
+      "prevScriptPubKey": "0014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e2",
       "prevAmount": 100000000
     }
   ],
@@ -19,7 +19,7 @@
     },
     {
       "amount": 39984760,
-      "scriptPubKey": "0014b9434b7a15b91719361435d5e85a130b95c14248"
+      "scriptPubKey": "0014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e2"
     },
     {
       "amount": 240,

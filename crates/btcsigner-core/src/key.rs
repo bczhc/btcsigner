@@ -22,6 +22,7 @@ pub struct LoadedKey {
     pub public: PublicKey,
     pub network: Network,
     pub compressed: bool,
+    pub(crate) purpose: Option<crate::derivation::Purpose>,
 }
 
 impl LoadedKey {
@@ -62,7 +63,14 @@ impl LoadedKey {
             public,
             network,
             compressed,
+            purpose: None,
         })
+    }
+
+    /// Scope automatic matching to the script family shown on the device.
+    pub fn with_purpose(mut self, purpose: crate::derivation::Purpose) -> Self {
+        self.purpose = Some(purpose);
+        self
     }
 
     pub fn secret(&self) -> SecretKey {

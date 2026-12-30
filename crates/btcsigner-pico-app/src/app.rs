@@ -76,8 +76,14 @@ const KEYGEN_WAVE_CAP: usize = 27;
 /// because P2A outputs are anyone-can-spend (miners can immediately sweep them).
 const P2A_WARN_SATS: u64 = 1_000;
 
-const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, options
-const KEY_OPTIONS: [&str; 4] = ["Edit memo", "Clear memo", "Show words 1+2", "Delete key"];
+const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, Coordinates, rekey, options
+const KEY_OPTIONS: [&str; 5] = [
+    "Edit memo",
+    "Clear memo",
+    "Show words 1+2",
+    "Derivation",
+    "Delete key",
+];
 const MEMO_WINDOW: usize = 12;
 const TOOLS_MENU_ITEMS: usize = 10; // Network, Key Generator, Morse Gap, Brightness, OLED Refresh, Screen Off, Auto Lock, About, Lock & Wipe, Arcade
 const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
@@ -158,7 +164,11 @@ pub enum Ui {
     EditMemo,
     ClearMemo,
     WordHint,
+    KeyFields,
     KeyInfo,
+    PathMenu,
+    PathEdit,
+    PathConfirm,
     UnlockKey,
     ComputingUnlock,
     KeyConfirm,
@@ -167,42 +177,13 @@ pub enum Ui {
     Restarting,
 }
 
-struct DerivedKey {
-    secret: [u8; 32],
-    p2wpkh: String<64>,
-    p2tr: String<64>,
-    p2pkh: String<40>,
-    pubkey: String<68>,
-}
-
-impl DerivedKey {
-    fn from_secret(secret: [u8; 32], network: Network) -> Result<Self> {
-        let lk = LoadedKey::from_secret(secret, network)?;
-        let mut p2wpkh = String::<64>::new();
-        let _ = write!(&mut p2wpkh, "{}", lk.p2wpkh_address().expect("compressed"));
-        let mut p2tr = String::<64>::new();
-        let _ = write!(&mut p2tr, "{}", lk.p2tr_address().expect("compressed"));
-        let mut p2pkh = String::<40>::new();
-        let _ = write!(&mut p2pkh, "{}", lk.p2pkh_address());
-        let mut pubkey = String::<68>::new();
-        let _ = pubkey.push_str(lk.compressed_pubkey_hex().as_str());
-        Ok(Self {
-            secret,
-            p2wpkh,
-            p2tr,
-            p2pkh,
-            pubkey,
-        })
-    }
-}
-
-impl Drop for DerivedKey {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.secret);
-    }
-}
+mod derived;
+mod paths;
+use btcsigner_core::derivation::{Coordinates, Purpose};
+use derived::{DerivedKey, SigningKeys};
 
 struct KeyEntry {
+    path: Coordinates,
     words: [u16; MNEMONIC_WORDS],
     memo: Memo,
     derived: Option<DerivedKey>,
@@ -221,6 +202,7 @@ impl KeyEntry {
     fn new_inner(words: [u16; MNEMONIC_WORDS], ephemeral: bool) -> Self {
         Self {
             words,
+            path: Coordinates::default(),
             memo: Memo::new(),
             derived: None,
             ephemeral,
@@ -326,7 +308,8 @@ pub struct App {
     pending_memo: Memo,
     memo_offset: usize,
     hint_start: Option<u64>,
-    key_info_kind: u8,
+    editor: paths::Editor,
+    key_info_kind: usize,
     key_info_qr: bool,
     confirm_count: u8,
     network: Network,
@@ -413,6 +396,12 @@ impl App {
     pub fn boot(network: Network, store: &mut dyn KeyStore) -> core::result::Result<Self, Fault> {
         let (keys, status) = store.load_keys(network)?;
         let mut app = Self::new(keys);
+        if store.paths().len() != app.keys.len() {
+            return Err(Fault::Damaged);
+        }
+        for (key, path) in app.keys.iter_mut().zip(store.paths()) {
+            key.path = *path;
+        }
         for (key, memo) in app.keys.iter_mut().zip(store.memos()) {
             key.memo = memo.clone();
         }
@@ -444,6 +433,7 @@ impl App {
             pending_memo: Memo::new(),
             memo_offset: 0,
             hint_start: None,
+            editor: paths::Editor::default(),
             key_info_kind: 0,
             key_info_qr: false,
             confirm_count: 0,
@@ -703,6 +693,7 @@ impl App {
             if !k.ephemeral {
                 let idx = out.len();
                 out.memos[idx] = k.memo.clone();
+                out.paths[idx] = k.path;
                 let _ = out.push(k.words);
             }
         }
@@ -903,9 +894,8 @@ impl App {
         let mut all_words = self.key_words();
         all_words.push(indices).map_err(|_| "key list full")?;
         store.save_record(self.network, &all_words).map_err(|_| "flash save failed")?;
-        self.keys
-            .push(KeyEntry::from_words(indices))
-            .map_err(|_| "key list full")?;
+        let entry = KeyEntry::from_words(indices);
+        self.keys.push(entry).map_err(|_| "key list full")?;
         Ok(())
     }
 
@@ -921,14 +911,10 @@ impl App {
         }
         let mut seed = bip39::mnemonic_to_seed(&mn, passphrase);
         zeroize_string(&mut mn);
-        let mut secret = [0u8; 32];
-        secret.copy_from_slice(&seed[..32]);
-        zeroize_bytes(&mut seed);
-        let derived = DerivedKey::from_secret(secret, self.network);
-        zeroize_bytes(&mut secret);
-        let derived = derived?;
         self.keys[index].clear_derived();
-        self.keys[index].derived = Some(derived);
+        let derived = DerivedKey::derive(&seed, self.network, self.keys[index].path);
+        zeroize_bytes(&mut seed);
+        self.keys[index].derived = Some(derived?);
         Ok(())
     }
 
@@ -979,7 +965,7 @@ impl App {
         }
         match self.ui {
             Ui::AddingKey => self.tick_morse_adding(pressed, now_us),
-            Ui::UnlockKey | Ui::EditMemo => self.tick_morse_text(pressed, now_us),
+            Ui::UnlockKey | Ui::EditMemo | Ui::PathEdit => self.tick_morse_text(pressed, now_us),
             Ui::KeyGenEntropy => self.tick_morse_keygen(pressed, now_us),
             Ui::ArcadeGame => {
                 let gs = self.arcade.on_morse(
@@ -1088,7 +1074,12 @@ impl App {
                     && now_us.wrapping_sub(self.btns.back_next_repeat) < (u64::MAX / 2)
                 {
                     self.btns.back_next_repeat = now_us.wrapping_add(REPEAT_INTERVAL_MICROS);
-                    res.merge(self.handle_back());
+                    if self.ui == Ui::PathEdit {
+                        self.path_move(false, held);
+                        res.redraw = true;
+                    } else {
+                        res.merge(self.handle_back());
+                    }
                 }
             }
         }
@@ -1159,7 +1150,12 @@ impl App {
                     && now_us.wrapping_sub(self.btns.next_next_repeat) < (u64::MAX / 2)
                 {
                     self.btns.next_next_repeat = now_us.wrapping_add(REPEAT_INTERVAL_MICROS);
-                    res.merge(self.handle_next(store));
+                    if self.ui == Ui::PathEdit {
+                        self.path_move(true, held);
+                        res.redraw = true;
+                    } else {
+                        res.merge(self.handle_next(store));
+                    }
                 }
             }
         }
@@ -1181,6 +1177,7 @@ impl App {
 
     fn can_repeat_back(&self) -> bool {
         match self.ui {
+            Ui::PathEdit => true,
             Ui::Tools => self.tools_cursor > 0,
             Ui::Arcade => self.arcade.cursor > 0,
             Ui::Keys => self.key_cursor > 0,
@@ -1202,6 +1199,7 @@ impl App {
 
     fn can_repeat_next(&self) -> bool {
         match self.ui {
+            Ui::PathEdit => true,
             Ui::Tools => self.tools_cursor + 1 < TOOLS_MENU_ITEMS,
             Ui::Arcade => self.arcade.cursor + 1 < ARCADE_ITEMS,
             Ui::Keys => self.key_cursor < self.keys.len(),
@@ -1387,17 +1385,13 @@ impl App {
             work.advance();
             return StepResult { redraw: true, pending_work: true, ..Default::default() };
         }
-        let mut secret = [0u8; 32];
-        secret.copy_from_slice(&work.seed()[..32]);
+        let key = &mut self.keys[self.key_cursor];
+        key.clear_derived();
+        let res = DerivedKey::derive(work.seed(), self.network, key.path);
         self.unlock = None;
-
-        let res = DerivedKey::from_secret(secret, self.network);
-        zeroize_bytes(&mut secret);
-
         match res {
             Ok(derived) => {
-                self.keys[self.key_cursor].clear_derived();
-                self.keys[self.key_cursor].derived = Some(derived);
+                key.derived = Some(derived);
                 self.key_menu_cursor = 0;
                 self.ui = Ui::KeyDetail;
             }
@@ -1443,6 +1437,14 @@ impl App {
         for &entry in words {
             let _ = self.keys.push(KeyEntry::from_words(entry));
         }
+        if store.paths().len() != self.keys.len() {
+            self.clear_key_list();
+            self.flash_error();
+            return;
+        }
+        for (key, path) in self.keys.iter_mut().zip(store.paths()) {
+            key.path = *path;
+        }
         for (key, memo) in self.keys.iter_mut().zip(store.memos()) {
             key.memo = memo.clone();
         }
@@ -1458,8 +1460,8 @@ impl App {
             }
             LoadStatus::Legacy => self.set_done(
                 "OLD KEY FORMAT",
-                "Reimport from backup",
-                "MAIN save erases old data",
+                "Old: use seed2addr",
+                "Save erases old list",
             ),
         }
     }
@@ -1935,10 +1937,13 @@ impl App {
                     res.redraw = true;
                 } else {
                     match self.key_menu_cursor {
-                        0..=3 => {
-                            self.key_info_kind = self.key_menu_cursor as u8;
-                            self.key_info_qr = false;
-                            self.ui = Ui::KeyInfo;
+                        0..=2 => {
+                            self.key_info_kind = 0;
+                            self.ui = Ui::KeyFields;
+                            res.redraw = true;
+                        }
+                        3 => {
+                            self.open_paths();
                             res.redraw = true;
                         }
                         4 => {
@@ -1968,6 +1973,7 @@ impl App {
                         self.hint_start = self.last_activity_us;
                         self.ui = Ui::WordHint;
                     }
+                    3 => self.open_paths(),
                     _ => {
                         self.confirm_count = 3;
                         self.ui = Ui::KeyConfirm;
@@ -1988,6 +1994,15 @@ impl App {
             }
             Ui::WordHint => {
                 self.ui = Ui::KeyOptions;
+                res.redraw = true;
+            }
+            Ui::PathMenu | Ui::PathEdit | Ui::PathConfirm => {
+                self.path_ok(store);
+                res.redraw = true;
+            }
+            Ui::KeyFields => {
+                self.key_info_qr = false;
+                self.ui = Ui::KeyInfo;
                 res.redraw = true;
             }
             Ui::KeyInfo => {
@@ -2218,8 +2233,20 @@ impl App {
                 self.ui = Ui::KeyOptions;
                 res.redraw = true;
             }
+            Ui::PathMenu | Ui::PathEdit | Ui::PathConfirm => {
+                self.path_move(false, 0);
+                res.redraw = true;
+            }
+            Ui::KeyFields => {
+                if self.key_info_kind == 0 {
+                    self.ui = Ui::KeyDetail;
+                } else {
+                    self.key_info_kind -= 1;
+                }
+                res.redraw = true;
+            }
             Ui::KeyInfo => {
-                self.ui = Ui::KeyDetail;
+                self.ui = Ui::KeyFields;
                 res.redraw = true;
             }
             Ui::UnlockKey => {
@@ -2417,9 +2444,16 @@ impl App {
                     res.redraw = true;
                 }
             }
+            Ui::PathMenu | Ui::PathEdit | Ui::PathConfirm => {
+                self.path_move(true, 0);
+                res.redraw = true;
+            }
+            Ui::KeyFields => {
+                self.key_info_kind = (self.key_info_kind + 1).min(self.key_fields().len() - 1);
+                res.redraw = true;
+            }
             Ui::KeyInfo => {
-                self.key_info_kind = (self.key_info_kind + 1) % 4;
-                self.key_menu_cursor = self.key_info_kind as usize;
+                self.key_info_kind = (self.key_info_kind + 1) % self.key_fields().len();
                 res.redraw = true;
             }
             Ui::KeyConfirm => {
@@ -2432,6 +2466,7 @@ impl App {
                             if i != self.key_cursor && !k.ephemeral {
                                 let idx = all_words.len();
                                 all_words.memos[idx] = k.memo.clone();
+                                all_words.paths[idx] = k.path;
                                 let _ = all_words.push(k.words);
                             }
                         }
@@ -2578,7 +2613,13 @@ impl App {
     // A short NEXT can arrive before Morse Gap elapses. Commit the preceding
     // character first. The keyer's later space events then see an empty sequence.
     fn finish_text_char(&mut self) {
-        if !self.seq_overflow && !self.seq.is_empty() {
+        if self.ui == Ui::PathEdit && !self.seq.is_empty() {
+            self.editor.morse(if self.seq_overflow {
+                "?"
+            } else {
+                self.seq.as_str()
+            });
+        } else if !self.seq_overflow && !self.seq.is_empty() {
             if self.ui == Ui::EditMemo {
                 self.text_case.apply(&mut self.pending_memo, self.seq.as_str());
             } else {
@@ -2733,7 +2774,9 @@ impl App {
                 }
                 ui::draw_footer_cta(display, "<BACK", "HIDE", "");
             }
+            Ui::KeyFields => self.render_key_fields(display),
             Ui::KeyInfo => self.render_key_info(display),
+            Ui::PathMenu | Ui::PathEdit | Ui::PathConfirm => self.render_paths(display),
             Ui::UnlockKey => self.render_unlock(display),
             Ui::ComputingUnlock => {
                 ui::begin_frame(display, "UNLOCKING", "PBKDF2");
@@ -3649,13 +3692,14 @@ impl App {
 
     fn render_key_detail<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         let entry = &self.keys[self.key_cursor];
-        let mut title = String::<16>::new();
+        let mut title = String::<20>::new();
         if entry.ephemeral {
             let _ = write!(&mut title, "RAM KEY {}/{}", self.key_cursor + 1, self.keys.len());
         } else {
             let _ = write!(&mut title, "KEY {}/{}", self.key_cursor + 1, self.keys.len());
         }
 
+        let _ = title.push_str(paths::badge(entry.path));
         match &entry.derived {
             Some(d) => {
                 ui::begin_frame(display, title.as_str(), self.net_badge());
@@ -3667,8 +3711,8 @@ impl App {
                     }
                     let y = 14 + (slot as i32) * 13;
                     let selected = idx == self.key_menu_cursor;
-                    let (left, right) = key_menu_parts(idx, d);
-                    ui::draw_menu_row(display, y, left.as_str(), right.as_str(), selected);
+                    let (left, right) = key_menu_parts(idx, d, entry.path);
+                    ui::draw_menu_row(display, y, left, right, selected);
                 }
                 let left_nav = if self.key_menu_cursor == 0 {
                     "<BACK"
@@ -3744,55 +3788,134 @@ impl App {
         ui::draw_footer_cta(display, "<CANCEL", save, "SPC/ABC*");
     }
 
-    fn render_key_info<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
-        let Some(d) = self.keys[self.key_cursor].derived.as_ref() else {
-            return;
-        };
-        let (title, val): (&str, &str) = match self.key_info_kind {
-            0 => ("P2WPKH", d.p2wpkh.as_str()),
-            1 => ("P2TR", d.p2tr.as_str()),
-            2 => ("P2PKH", d.p2pkh.as_str()),
-            _ => ("PUBKEY", d.pubkey.as_str()),
-        };
+    fn key_fields(&self) -> &'static [&'static str] {
+        if self.key_menu_cursor == 1 {
+            &[
+                "Address",
+                "Public Key",
+                "Tweaked Public Key",
+                "Derivation Path",
+            ]
+        } else {
+            &["Address", "Public Key", "Derivation Path"]
+        }
+    }
 
+    fn render_key_fields<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let mut title = String::<20>::new();
+        let _ = write!(
+            title,
+            "KEY {} {}{}",
+            self.key_cursor + 1,
+            Purpose::ALL[self.key_menu_cursor].name(),
+            paths::badge(self.keys[self.key_cursor].path)
+        );
+        ui::begin_frame(display, &title, self.net_badge());
+        let start = self.key_info_kind.saturating_sub(2);
+        let fields = self.key_fields();
+        for (i, label) in fields.iter().enumerate().skip(start).take(3) {
+            ui::draw_menu_row(
+                display,
+                14 + (i - start) as i32 * 13,
+                label,
+                "",
+                i == self.key_info_kind,
+            );
+        }
+        ui::draw_footer(
+            display,
+            if self.key_info_kind == 0 {
+                "<BACK"
+            } else {
+                "<UP"
+            },
+            "OPEN",
+            if self.key_info_kind + 1 < fields.len() {
+                "DOWN>"
+            } else {
+                ""
+            },
+        );
+    }
+
+    fn render_key_info<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
+        let entry = &self.keys[self.key_cursor];
+        let Some(d) = &entry.derived else { return };
+        let i = self.key_menu_cursor;
+        let purpose = Purpose::ALL[i];
+        let field = self.key_fields()[self.key_info_kind];
+        let mut path = String::<40>::new();
+        let val = match self.key_info_kind {
+            0 => d.addresses[i].as_str(),
+            1 => d.public[i].as_str(),
+            2 if purpose == Purpose::Taproot => d.tweaked.as_str(),
+            _ => {
+                let _ = write!(path, "{}", entry.path.path(self.network, purpose));
+                path.as_str()
+            }
+        };
         if self.key_info_qr {
-            let mut r0 = String::<16>::new();
-            let _ = write!(&mut r0, "KEY {}/{}", self.key_cursor + 1, self.keys.len());
-            let mut r2 = String::<16>::new();
-            let _ = write!(&mut r2, "{}/4", self.key_info_kind + 1);
+            let mut key = String::<10>::new();
+            let _ = write!(key, "K{} {}", self.key_cursor + 1, self.net_badge());
+            let (a, b) = match field {
+                "Tweaked Public Key" => ("Tweaked", "Public Key"),
+                "Derivation Path" => ("Derivation", "Path"),
+                _ => (field, ""),
+            };
             if let Err(e) = qr::render_lines_low(
                 display,
                 val,
-                &[r0.as_str(), title, r2.as_str(), "OK=text", "<BACK NXT>"],
+                &[&key, purpose.name(), a, b, "OK=text", "<BACK NXT>"],
             ) {
                 ui::begin_frame(display, "QR ERROR", "");
-                ui::text_body_center(display, e.as_str(), 26);
-                ui::draw_footer(display, "<BACK", "", "");
+                ui::text_small_center(display, e.as_str(), 26);
+                ui::draw_footer(display, "<BACK", "TEXT", "");
             }
             return;
         }
-
-        let mut hdr = String::<16>::new();
-        let _ = write!(&mut hdr, "{} {}/4", title, self.key_info_kind + 1);
-        ui::begin_frame(display, hdr.as_str(), self.net_badge());
-
-        if val.len() > 63 {
-            // 66-char PubKey fits cleanly across 4 lines of FONT_6X10 (y=13, 23, 33, 43).
-            ui::text_body(display, &val[..21], 1, 13);
-            ui::text_body(display, &val[21..42], 1, 23);
-            ui::text_body(display, &val[42..63], 1, 33);
-            ui::text_body(display, &val[63..], 1, 43);
-        } else if val.len() > 42 {
-            ui::text_body(display, &val[..21], 1, 16);
-            ui::text_body(display, &val[21..42], 1, 27);
-            ui::text_body(display, &val[42..], 1, 38);
+        if self.key_info_kind == 0 {
+            let mut title = String::<20>::new();
+            let _ = write!(
+                title,
+                "KEY {} {}{}",
+                self.key_cursor + 1,
+                purpose.name(),
+                paths::badge(entry.path)
+            );
+            ui::begin_frame(display, &title, self.net_badge());
         } else {
-            ui::text_body(display, &val[..21.min(val.len())], 1, 20);
-            if val.len() > 21 {
-                ui::text_body(display, &val[21..], 1, 33);
+            ui::begin_frame(display, field, purpose.name());
+        }
+        if val.len() >= 64 {
+            // Four even rows of hex, with the optional SEC prefix on the first row.
+            let (prefix, hex) = val.split_at(val.len() - 64);
+            for row in 0..4 {
+                let mut line = String::<21>::new();
+                if row == 0 {
+                    let _ = line.push_str(prefix);
+                }
+                for group in 0..4 {
+                    if group != 0 {
+                        let _ = line.push(' ');
+                    }
+                    let start = row * 16 + group * 4;
+                    let _ = line.push_str(&hex[start..start + 4]);
+                }
+                ui::text_body_right(display, &line, 126, 13 + row as i32 * 10);
+            }
+        } else {
+            let lines = val.len().div_ceil(21);
+            let y = 13 + ((4 - lines) * 5) as i32;
+            for (row, chunk) in val.as_bytes().chunks(21).enumerate() {
+                ui::text_body(
+                    display,
+                    core::str::from_utf8(chunk).unwrap(),
+                    1,
+                    y + row as i32 * 10,
+                );
             }
         }
-        ui::draw_footer(display, "<BACK", "QR", "TYPE>");
+        ui::draw_footer(display, "<BACK", "QR", "NEXT>");
     }
 
     fn render_unlock<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -4011,41 +4134,20 @@ fn draw_wrapped_3lines<D: DrawTarget<Color = BinaryColor>>(display: &mut D, s: &
     }
 }
 
-fn key_menu_parts(idx: usize, d: &DerivedKey) -> (String<16>, String<16>) {
-    let mut left = String::<16>::new();
-    let mut right = String::<16>::new();
+fn key_menu_parts(idx: usize, d: &DerivedKey, path: Coordinates) -> (&'static str, &str) {
     match idx {
-        0 => {
-            let _ = left.push_str("P2WPKH");
-            let v = d.p2wpkh.as_str();
-            let _ = right.push_str(&v[..10.min(v.len())]);
-        }
-        1 => {
-            let _ = left.push_str("P2TR");
-            let v = d.p2tr.as_str();
-            let _ = right.push_str(&v[..10.min(v.len())]);
-        }
-        2 => {
-            let _ = left.push_str("P2PKH");
-            let v = d.p2pkh.as_str();
-            let _ = right.push_str(&v[..10.min(v.len())]);
-        }
-        3 => {
-            let _ = left.push_str("PubKey");
-            let v = d.pubkey.as_str();
-            let _ = right.push_str(&v[..10.min(v.len())]);
-        }
-        4 => {
-            let _ = left.push_str("Rekey");
-            let _ = right.push_str("passphrase");
-        }
-        5 => {
-            let _ = left.push_str("Key options");
-            let _ = right.push_str("memo...");
-        }
-        _ => {}
+        0..=2 => (Purpose::ALL[idx].name(), &d.addresses[idx][..10]),
+        3 => (
+            "Derivation",
+            if path == Coordinates::default() {
+                "Default"
+            } else {
+                "Custom"
+            },
+        ),
+        4 => ("Rekey", "passphrase"),
+        _ => ("Key options", "memo..."),
     }
-    (left, right)
 }
 
 fn render_receiving<D: DrawTarget<Color = BinaryColor>>(display: &mut D, rx: &FrameRx) {
@@ -4112,12 +4214,7 @@ struct SignedOutput {
 fn do_sign(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<SignedOutput> {
     let json = core::str::from_utf8(rx.message()).map_err(|_| Error::msg("tx not UTF-8"))?;
     let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
-    let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
-    for k in keys {
-        if let Some(d) = k.derived.as_ref() {
-            let _ = loaded.push(LoadedKey::from_secret(d.secret, network)?);
-        }
-    }
+    let loaded = SigningKeys::load(keys, network)?;
     if loaded.is_empty() {
         return Err(Error::msg("no unlocked key"));
     }
@@ -4212,12 +4309,7 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
 
     let in_count = tx_json.input.len();
     let out_count = tx_json.out.len();
-    let mut loaded = Vec::<LoadedKey, MAX_KEYS>::new();
-    for k in keys {
-        if let Some(d) = k.derived.as_ref() {
-            let _ = loaded.push(LoadedKey::from_secret(d.secret, network)?);
-        }
-    }
+    let loaded = SigningKeys::load(keys, network)?;
 
     let mut outputs = AVec::with_capacity(tx_json.out.len());
     for o in &tx_json.out {
@@ -4331,6 +4423,7 @@ fn zeroize_string<const N: usize>(s: &mut String<N>) {
 #[cfg(test)]
 mod tests {
     mod display;
+    mod hd;
 
     use super::*;
     use alloc::vec;
@@ -4379,12 +4472,22 @@ mod tests {
             Ok((self.list(network), LoadStatus::Normal))
         }
 
+        fn paths(&self) -> &[Coordinates] {
+            let keys = if self.selected_test {
+                &self.test
+            } else {
+                &self.main
+            };
+            &keys.paths[..keys.len()]
+        }
+
         fn memos(&self) -> &[Memo] {
             if self.selected_test { &self.test.memos } else { &self.main.memos }
         }
 
         fn save_record(&mut self, network: Network, keys: &Keys) -> core::result::Result<(), Fault> {
             let mut saved = Keys::default();
+            saved.paths = keys.paths;
             saved.memos.clone_from(&keys.memos);
             for &key in keys.iter() {
                 saved.push(key)?;
@@ -4423,7 +4526,9 @@ mod tests {
         assert!(store.main.memos[2].is_empty());
         app.key_cursor = 0;
         app.handle_next(&mut store);
-        for _ in 0..3 { app.handle_next(&mut store); }
+        for _ in 1..KEY_OPTIONS.len() {
+            app.handle_next(&mut store);
+        }
         app.handle_ok(&mut store);
         for _ in 0..2 { app.handle_next(&mut store); }
         assert_eq!(app.key_count(), 3);
@@ -4519,9 +4624,8 @@ mod tests {
             "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             "",
         );
-        let mut sk = [0u8; 32];
-        sk.copy_from_slice(&seed[..32]);
-        let own_key = LoadedKey::from_secret(sk, Network::Bitcoin).unwrap();
+        let d = DerivedKey::derive(&seed, Network::Bitcoin, Coordinates::default()).unwrap();
+        let own_key = LoadedKey::from_secret(d.secrets[0], Network::Bitcoin).unwrap();
         let ext_key = LoadedKey::from_secret([0x42; 32], Network::Bitcoin).unwrap();
 
         let tx_json = TxJson {
@@ -4702,10 +4806,16 @@ mod tests {
         assert_eq!(shown.as_str(), "e T__");
         assert!(app.handle_ok(&mut store).pending_work);
         while app.run_pending_work().pending_work {}
-        // Independent hashlib.pbkdf2_hmac + OpenSSL secp256k1 vector for "e T  ".
+        // Independent host BIP84 vector for "e T  ".
         let key = app.keys[0].derived.as_ref().unwrap();
-        assert_eq!(key.pubkey.as_str(), "02eb916b71d0b08dcc9c21aa6e749831949a29a7c9eea4c367310af2deb4df662c");
-        assert_eq!(key.p2wpkh.as_str(), "bc1qxum5ktenxjljtm5h48yd90kww5gdsj5d3ttrfe");
+        assert_eq!(
+            key.public[0].as_str(),
+            "023f3bb9fcf0fe65b7b11e71174c0c42c1cf856dd67a33c1fa0b654a1399baca1f"
+        );
+        assert_eq!(
+            key.addresses[0].as_str(),
+            "bc1qpvh094666dut3a6k53fnx6agmfqvn7flvqag7k"
+        );
         assert!(app.passphrase.is_empty());
         assert_eq!(app.text_case, TextCase::Lower);
         assert_eq!(TextCase::Lower.next(false), TextCase::Upper);
@@ -5284,7 +5394,7 @@ mod tests {
 
         // Unlock ephemeral key and test High-Fee warning flow
         app.unlock_key_direct(0, "").unwrap();
-        let sk = app.keys[0].derived.as_ref().unwrap().secret;
+        let sk = app.keys[0].derived.as_ref().unwrap().secrets[0];
         let own_key = LoadedKey::from_secret(sk, Network::Bitcoin).unwrap();
         let ext_key = LoadedKey::from_secret([0x42; 32], Network::Bitcoin).unwrap();
 
@@ -5353,12 +5463,12 @@ mod tests {
         pico_b.unlock_key_direct(0, "").unwrap();
 
         let key_a = LoadedKey::from_secret(
-            pico_a.keys[0].derived.as_ref().unwrap().secret,
+            pico_a.keys[0].derived.as_ref().unwrap().secrets[0],
             Network::Bitcoin,
         )
         .unwrap();
         let key_b = LoadedKey::from_secret(
-            pico_b.keys[0].derived.as_ref().unwrap().secret,
+            pico_b.keys[0].derived.as_ref().unwrap().secrets[0],
             Network::Bitcoin,
         )
         .unwrap();
@@ -5507,9 +5617,8 @@ mod tests {
             "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             "",
         );
-        let mut sk = [0u8; 32];
-        sk.copy_from_slice(&seed[..32]);
-        let own_key = LoadedKey::from_secret(sk, Network::Bitcoin).unwrap();
+        let d = DerivedKey::derive(&seed, Network::Bitcoin, Coordinates::default()).unwrap();
+        let own_key = LoadedKey::from_secret(d.secrets[0], Network::Bitcoin).unwrap();
         let ext_key = LoadedKey::from_secret([0x42; 32], Network::Bitcoin).unwrap();
 
         let tx_json = TxJson {

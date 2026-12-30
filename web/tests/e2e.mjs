@@ -14,11 +14,12 @@ import { buildTools, cliHex, fixture, signOnPico, wifs } from './pico.mjs'
 const GENESIS_MAINNET = '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f'
 const GENESIS_TESTNET4 = '00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043'
 
-// Fixed non-witness txids from python-bitcoinlib, independent of the Web/CLI signing core.
-const basicTxid = 'acf8399394782e0f9842715c9e57413c129319d7a90ff0df14ba98c8657bee6f'
-const parentTxid = 'cb157355486385755c256ff9779a100ef457043de772558e0103c37255ab45a3'
+const hotA = [wifs[0], wifs[2], wifs[3]].join('\n')
+// Fixed txids computed from non-witness serialization independently of the signing core.
+const basicTxid = '548132c0f372c0cf271014a9d732a04fd37c4f3f21a556b46a076ec006ef21b3'
+const parentTxid = '5cdde0782aa7ca4c2b4acb15a5e56157ac261c28bc875103abbb86e2256c9617'
 const parentHex = '0200000001' + '11'.repeat(32) +
-  '0000000000fdffffff0100e1f50500000000160014b9434b7a15b91719361435d5e85a130b95c1424800000000'
+  '0000000000fdffffff0100e1f50500000000160014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e200000000'
 
 const scratch = mkdtempSync(join(tmpdir(), 'btcsigner-test-'))
 const errors = []
@@ -145,7 +146,7 @@ test('WASM hot signs P2WPKH, P2TR and P2PKH, detects mismatched hex', async () =
   const tx = fixture('04_multi_in')
   await load(tx)
   await button('网页热签').click()
-  const wif = wifs[0]
+  const wif = hotA
   await page.locator('textarea[autocomplete="off"]').fill(wif)
   await button('一键热签所有可签输入').click()
   await page.getByText(/与草稿一致/).waitFor()
@@ -184,7 +185,7 @@ async function checkFinal(expected, network = 'mainnet') {
 }
 
 async function fullRoundTrip(original, options = {}) {
-  const expected = cliHex(original)
+  const expected = cliHex(original, options.network)
   const network = options.network ?? 'mainnet'
   const tx = await load(original, network === 'testnet4' ? 'Testnet4' : 'Mainnet')
   const hex = signOnPico(scratch, tx, {
@@ -195,7 +196,9 @@ async function fullRoundTrip(original, options = {}) {
 }
 
 test('Testnet4 P2WPKH → four outputs including P2A and OP_RETURN → multi-page BTC1', async () => {
-  await fullRoundTrip(fixture('01_basic'), { network: 'testnet4', resend: true })
+  const tx = fixture('01_basic')
+  tx.in[0].prevScriptPubKey = tx.out[1].scriptPubKey = '0014d0c4a3ef09e997b6e99e397e518fe3e41a118ca1'
+  await fullRoundTrip(tx, { network: 'testnet4', resend: true })
 })
 
 test('one key fills two P2WSH slots and switches FULL to PATCH on the device', async () => {
@@ -273,7 +276,7 @@ test('deleting an input rolls back a hot partial by input identity and preserves
   tx.in.unshift(passthrough)
   tx.in.push({ ...passthrough, outpointIndex: 1 })
   const original = await load(tx)
-  await hotKey(0)
+  await hotKey()
   await button('导出半签名 JSON').click()
   await button('载入编辑器').click()
   await button('冷签导出').click()
@@ -318,7 +321,15 @@ test('two Picos, NEC retry, rejected corrupt patch, reverse merge and replay', a
   await checkFinal(cliHex(tx))
 })
 
-test('P2WPKH + P2TR DEFAULT + legacy P2PKH, full signatures via BTCP1', async () => {
+test('Only a locally selected BIP84 path can sign the corresponding input', async () => {
+  const tx = fixture('01_basic')
+  const pub = '03f7029cbadc9b9046dff4ad75c92d52050f628507c4011324ce7742ee6910c07d'
+  tx.in[0].prevScriptPubKey = tx.out[1].scriptPubKey = '0014' + hash('ripemd160', hash('sha256', pub))
+  signOnPico(scratch, tx, { mode: 'unmatched' })
+  await fullRoundTrip(tx, { customPath: true })
+})
+
+test('One Pico slot, BIP84 + BIP86 DEFAULT + BIP44, full signatures via BTCP1', async () => {
   const tx = await load(fixture('04_multi_in'))
   await merge(signOnPico(scratch, tx, { mode: 'switch-to-patch', pages: 4 }))
   await checkFinal(cliHex(tx))
@@ -377,7 +388,7 @@ const slots = fixture('03_multisig_partial').in[0].witness
 const pubkeys = {
   A: slots[1].slice(5),
   B: slots[2].slice(5),
-  C: '03857ccdf8a26aa0ea206ec6b37c31b29e99a9f03cf8de2367a74fd085578b4146',
+  C: '02e1e839f771a9af60554e043de9a2c5af6dabc5bd1d32f33197097dca548e8957',
 }
 
 function multisig(signers) {
@@ -460,14 +471,14 @@ test('Taproot ANYONECANPAY alongside empty and explicit passthrough data', async
   await fullRoundTrip(tx, { sighashWarn: true })
 })
 
-async function hotKey(index) {
+async function hotKey() {
   await button('网页热签').click()
-  await page.locator('textarea[autocomplete="off"]').fill(wifs[index])
+  await page.locator('textarea[autocomplete="off"]').fill(hotA)
 }
 
 test('mixed transaction, hot A exports partial JSON → cold B completes via BTC1', async () => {
   const tx = await load(fixture('05_mixed_partial'))
-  await hotKey(0)
+  await hotKey()
   assert.ok(await button('一键热签所有可签输入').isDisabled())
   await button('导出半签名 JSON').click()
   await button('载入编辑器').click()
@@ -485,7 +496,7 @@ test('mixed transaction, cold B patch → hot A finishes remaining inputs', asyn
   const tx = await load(fixture('05_mixed_partial'))
   await merge(signOnPico(scratch, tx, { keys: 'B', pages: 3 }))
   await page.getByText(/多签合并进度/).waitFor()
-  await hotKey(0)
+  await hotKey()
   await button('一键热签所有可签输入').click()
   await checkFinal(cliHex(tx))
 })
@@ -540,7 +551,7 @@ test('seven input types, three Picos, ten signatures, bad final entry rolls back
 
 test('unfinished draft survives reload, networks stay separate, WIF stays in memory', async () => {
   const tx = await load(fixture('04_multi_in'))
-  await hotKey(0)
+  await hotKey()
   const amount = page.locator('.field').filter({ hasText: '金额 (sat)' }).locator('input').first()
   await amount.fill('42+')
   assert.equal(await page.evaluate(w => JSON.stringify([sessionStorage, localStorage]).includes(w), wifs[0]), false)
@@ -795,7 +806,7 @@ test('Esplora single fetch, txid mismatch guard, batch dedup and address UTXO lo
   assert.equal(await page.locator('#sec-inputs .item-card').count(), 2)
 
   // The address has a genuine 1 BTC output. Neither a P2A nor a false amount may sneak in.
-  const targetAddr = 'bc1qh9p5k7s4hyt3jds5xh27sksnpw2uzsjgwm8ckv'
+  const targetAddr = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'
   const valid = { txid: parentTxid, vout: 0, value: 100000000, status: { confirmed: true, block_height: 800000 } }
   mockEsplora.txHex.set(parentTxid, parentHex)
   await button('按地址查 UTXO').click()
@@ -821,7 +832,7 @@ test('Esplora single fetch, txid mismatch guard, batch dedup and address UTXO lo
   assert.equal(await value('Outpoint TXID'), parentTxid)
   assert.equal(await value('Vout'), '0')
   assert.equal(await value('PrevAmount'), '100000000')
-  assert.equal(await value('PrevScriptPubKey'), '0014b9434b7a15b91719361435d5e85a130b95c14248')
+  assert.equal(await value('PrevScriptPubKey'), '0014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e2')
   await added.locator('.field').filter({ hasText: 'Vout' }).locator('input').fill('1')
   assert.equal(await value('PrevAmount'), '')
   assert.equal(await value('PrevScriptPubKey'), '')
@@ -847,7 +858,7 @@ test('ImportModal supports raw hex and TXID fetch with or without prevouts for R
   const txid = (await page.locator('.col-right .kv-val-hash').innerText()).trim()
 
   mockEsplora.txHex.set(txid, signedHex)
-  assert.equal(txid, 'ebb4fcd401dc6e226c36daeafeeb8c4229b14cdbce55977e651e887f9908359f')
+  assert.equal(txid, 'ae3b62869141dfc4128205845c689b5788fd155ca95e2972bd9c70c400f97de8')
   mockEsplora.txHex.set(parentTxid, signedHex) // deliberately wrong parent
   const wrong = 'cd'.repeat(32)
   mockEsplora.txHex.set(wrong, signedHex)

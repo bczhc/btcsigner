@@ -94,7 +94,7 @@ fn run() -> Result<()> {
 
 fn print_help() {
     println!(
-        "seed2addr — minimal mnemonic -> one private key -> address
+        "seed2addr — recover pre-HD Pico keys (for current Pico use hdaddr)
 
 Usage:
   seed2addr <mnemonic words> [--salt <s>] [--network <mainnet|testnet4>]

@@ -8,7 +8,7 @@
       "sequence": 4294967293,
       "scriptSig": "",
       "witness": [],
-      "prevScriptPubKey": "0014b9434b7a15b91719361435d5e85a130b95c14248",
+      "prevScriptPubKey": "0014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e2",
       "prevAmount": 3000000
     },
     {
@@ -17,7 +17,7 @@
       "sequence": 4294967293,
       "scriptSig": "",
       "witness": [],
-      "prevScriptPubKey": "5120806c7c1c99c0423285d2505b9db646d857f3fd4f6f49301e0ea30e5c98022ac8",
+      "prevScriptPubKey": "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c",
       "prevAmount": 4000000
     },
     {
@@ -26,7 +26,7 @@
       "sequence": 4294967293,
       "scriptSig": "",
       "witness": [],
-      "prevScriptPubKey": "76a914b9434b7a15b91719361435d5e85a130b95c1424888ac",
+      "prevScriptPubKey": "76a914d986ed01b7a22225a70edbf2ba7cfb63a15cb3aa88ac",
       "prevAmount": 3000000
     }
   ],
@@ -37,7 +37,7 @@
     },
     {
       "amount": 2480000,
-      "scriptPubKey": "5120806c7c1c99c0423285d2505b9db646d857f3fd4f6f49301e0ea30e5c98022ac8"
+      "scriptPubKey": "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c"
     }
   ]
 }

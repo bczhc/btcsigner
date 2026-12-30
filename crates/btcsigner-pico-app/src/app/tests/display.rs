@@ -64,10 +64,11 @@ fn generated_paper_backup_recovers_the_displayed_address_after_reboot() {
     assert!(app.handle_ok(&mut store).pending_work);
     while app.run_pending_work().pending_work {}
     app.handle_ok(&mut store);
-    // Independent PBKDF2-HMAC-SHA512, seed[:32], OpenSSL secp256k1 and python-bitcoinlib.
-    let address = "bc1qqy7zv8kzqkr4w39tfqvmc029pv8nmct38pfd8h";
-    expect_display(&app, "P2WPKH 1/4", "MAIN", |fb| {
-        ui::text_body(fb, &address[..21], 1, 20);
+    app.handle_ok(&mut store);
+    // Independent BIP32 implementation in src/bip32.rs, m/84'/0'/0'/0/0.
+    let address = "bc1ql5te6t8ahkhfem6k83umtymd4gtz5hvt32we59";
+    expect_display(&app, "KEY 1 P2WPKH", "MAIN", |fb| {
+        ui::text_body(fb, &address[..21], 1, 23);
         ui::text_body(fb, &address[21..], 1, 33);
     });
 }
@@ -95,14 +96,14 @@ fn displayed_recipients_amounts_and_fee_match_the_signed_payment() {
             Network::Bitcoin,
             "MAIN",
             "bc1p8s5s272f00t406adq60d740al8fhwe3ycdx68vh4ee7u8knx0lsqn8qjka",
-            "bc1qh9p5k7s4hyt3jds5xh27sksnpw2uzsjgwm8ckv",
+            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
             "bc1pfeessrawgf",
         ),
         (
             Network::Testnet4,
             "TEST4",
             "tb1p8s5s272f00t406adq60d740al8fhwe3ycdx68vh4ee7u8knx0lsqy0kavj",
-            "tb1qh9p5k7s4hyt3jds5xh27sksnpw2uzsjgyautdl",
+            "tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pqcpvkl",
             "tb1pfees9rn5nz",
         ),
     ] {
@@ -111,7 +112,13 @@ fn displayed_recipients_amounts_and_fee_match_the_signed_payment() {
         app.add_mnemonic_indices(abandon_indices(), &mut store)
             .unwrap();
         app.unlock_key_direct(0, "").unwrap();
-        app.inject_tx_bytes(BASIC);
+        let mut draft: TxJson = serde_json::from_slice(BASIC).unwrap();
+        if net == Network::Testnet4 {
+            let test_spk = "0014d0c4a3ef09e997b6e99e397e518fe3e41a118ca1";
+            draft.input[0].prev_script_pub_key = Some(test_spk.into());
+            draft.out[1].script_pub_key = test_spk.into();
+        }
+        app.inject_tx_bytes(draft.to_minified_json().unwrap().as_bytes());
         app.handle_ok(&mut store);
         app.handle_next(&mut store);
         app.handle_next(&mut store);
@@ -149,7 +156,11 @@ fn displayed_recipients_amounts_and_fee_match_the_signed_payment() {
         let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&app.signed_raw).unwrap();
         assert_eq!(
             tx.compute_txid().to_string(),
-            "acf8399394782e0f9842715c9e57413c129319d7a90ff0df14ba98c8657bee6f"
+            if net == Network::Bitcoin {
+                "548132c0f372c0cf271014a9d732a04fd37c4f3f21a556b46a076ec006ef21b3"
+            } else {
+                "476a7425b0a945aa41558e581b2bfcb6d1b8abdb850a16c83ae7ded93a692ca8"
+            }
         );
         assert_eq!(tx.input[0].witness.len(), 2);
         assert_eq!(

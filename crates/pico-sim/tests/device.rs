@@ -366,3 +366,48 @@ fn idle_animation_sleeps_locks_and_restarts_on_wake() {
     assert_ne!(shot("off"), shot("wake"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn hd_morse_coordinates_apply_lock_and_restore_after_process_restart() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("btcsigner-hd-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let flash = dir.join("flash.bin");
+    let args = ["--flash", flash.to_str().unwrap()];
+    let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let before = dir.join("before.png");
+    let after = dir.join("after.png");
+    let again = dir.join("again.png");
+    let (s, _) = simulate_with(
+        &[args[0], args[1], "--mnemonic", words, "--passphrase", ""],
+        &format!(
+            "press next\npress ok 3\nshot {}\npress back 2\npress next 3\npress ok\nstate\n\
+             press ok\nmorse 12\npress ok\npress next\npress ok\npress next\npress ok\n\
+             press next\npress ok\nmorse 345\npress ok\npress next\npress ok\nstate\n\
+             press ok\nstate\npress ok 4\nstate\nshot {}\n",
+            before.display(),
+            after.display()
+        ),
+    );
+    assert_eq!(s[0]["ui"], "PathMenu");
+    assert_eq!(s[1]["ui"], "PathConfirm");
+    assert_eq!(s[1]["unlocked"], 1);
+    assert_eq!(s[2]["unlocked"], 0);
+    assert_eq!(s[3]["ui"], "KeyInfo");
+    assert_ne!(fs::read(&before).unwrap(), fs::read(&after).unwrap());
+    let bytes = fs::read(&flash).unwrap();
+    let slot = bytes[8192..16384]
+        .chunks_exact(4096)
+        .max_by_key(|s| u64::from_le_bytes(s[4..12].try_into().unwrap()))
+        .unwrap();
+    assert_eq!(&slot[..4], b"BT4M");
+    assert_eq!(slot[30..34], 12u32.to_le_bytes());
+    assert_eq!(slot[34..38], (0x8000_0000u32 | 345).to_le_bytes());
+    simulate_with(
+        &args,
+        &format!("press next\npress ok 5\nshot {}\n", again.display()),
+    );
+    assert_eq!(fs::read(&after).unwrap(), fs::read(&again).unwrap());
+    assert_eq!(fs::read(&flash).unwrap(), bytes);
+    fs::remove_dir_all(dir).unwrap();
+}

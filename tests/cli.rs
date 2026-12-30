@@ -111,19 +111,23 @@ fn recover_demo_wallet_from_entropy_and_compare_all_three_scripts() {
             env!("CARGO_BIN_EXE_seed2addr"),
             &[phrase, "--passphrase", "e T  ", "--network", net],
         );
-        assert!(recovered.lines().any(|l| l == format!("P2WPKH:  {address}")));
+        assert!(
+            recovered
+                .lines()
+                .any(|l| l == format!("P2WPKH:  {address}"))
+        );
     }
-    let wallet = run(env!("CARGO_BIN_EXE_seed2addr"), &[phrase]);
-    let wif = wallet
+    let wallet = run(env!("CARGO_BIN_EXE_hdaddr"), &[phrase]);
+    let wifs: Vec<_> = wallet
         .lines()
-        .find_map(|s| s.strip_prefix("WIF:"))
-        .unwrap()
-        .trim();
-    assert!(include_str!("../crates/pico-sim/demos/README.md").contains(wif));
-    let addresses = run(env!("CARGO_BIN_EXE_wif2addr"), &[wif]);
+        .filter_map(|s| s.trim().strip_prefix("WIF:").map(str::trim))
+        .collect();
     let draft: btcsigner_core::model::TxJson =
         serde_json::from_str(include_str!("../crates/pico-sim/demos/04_multi_in.json")).unwrap();
-    for input in draft.input {
+    assert_eq!(wifs.len(), draft.input.len());
+    for (input, wif) in draft.input.iter().zip(wifs) {
+        assert!(include_str!("../crates/pico-sim/demos/README.md").contains(wif));
+        let addresses = run(env!("CARGO_BIN_EXE_wif2addr"), &[wif]);
         assert!(addresses.contains(input.prev_script_pub_key.as_deref().unwrap()));
     }
 }
@@ -214,6 +218,32 @@ fn cli_key_file_sighash_out_abort_and_warnings() {
 }
 
 #[test]
+fn hdaddr_handles_pico_coordinates_and_rejects_out_of_range_values() {
+    let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hdaddr"))
+            .arg(phrase)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--account", "12", "--change", "1", "--index", "345"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for purpose in [84, 86, 44] {
+        assert!(text.contains(&format!("m/{purpose}'/0'/12'/1/345")));
+    }
+    assert!(text.contains("bc1qd3q4sqhfyx0phjtsn5y2lfdynyxhu5fns0jjca"));
+    for args in [
+        ["--change", "2"],
+        ["--account", "2147483648"],
+        ["--index", "2147483648"],
+    ] {
+        assert!(!run(&args).status.success());
+    }
+}
+
+#[test]
 fn hdaddr_bip39_and_keygen_binaries() {
     // 1. hdaddr mainnet vector + testnet4 + --salt divergence
     let mnemonic =
@@ -281,7 +311,7 @@ fn hdaddr_bip39_and_keygen_binaries() {
         .unwrap();
     assert!(!bad_chk.status.success());
 
-    // 3. keygen produces a valid 12-word mnemonic whose addresses match seed2addr
+    // 3. keygen produces a valid 12-word mnemonic whose addresses match the independent host HD implementation
     let mut kg = Command::new(env!("CARGO_BIN_EXE_keygen"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -312,7 +342,7 @@ fn hdaddr_bip39_and_keygen_binaries() {
         .unwrap()
         .trim();
 
-    let s2a = Command::new(env!("CARGO_BIN_EXE_seed2addr"))
+    let s2a = Command::new(env!("CARGO_BIN_EXE_hdaddr"))
         .arg(kg_mnemonic)
         .output()
         .unwrap();
@@ -320,6 +350,15 @@ fn hdaddr_bip39_and_keygen_binaries() {
     let s2a_txt = String::from_utf8(s2a.stdout).unwrap();
     assert!(s2a_txt.contains(kg_p2wpkh));
     assert!(s2a_txt.contains(kg_p2tr));
+    assert!(
+        s2a_txt.contains(
+            kg_txt
+                .lines()
+                .find_map(|l| l.strip_prefix("P2PKH:"))
+                .unwrap()
+                .trim()
+        )
+    );
 }
 
 #[test]

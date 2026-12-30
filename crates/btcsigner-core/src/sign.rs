@@ -21,6 +21,7 @@ use bitcoin::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::derivation::Purpose;
 use crate::error::{Error, Result};
 use crate::hex_util::{encode_hex, parse_hex};
 use crate::key::{p2tr_tweaked_keypair_from_secret, LoadedKey};
@@ -707,23 +708,30 @@ pub(crate) fn derive_p2sh_segwit_redeem(
 
 fn find_key_for_pubkey(pubkey_bytes: &[u8], keys: &[LoadedKey]) -> Option<usize> {
     keys.iter()
-        .position(|k| k.matches_pubkey_bytes(pubkey_bytes))
+        .position(|k| k.purpose != Some(Purpose::Taproot) && k.matches_pubkey_bytes(pubkey_bytes))
 }
 
 /// Determine whether `key` controls `prev_script` and how to sign it automatically.
 pub fn classify(prev_script: &Script, key: &LoadedKey) -> Option<InputType> {
-    if key.compressed {
-        let p2wpkh = key.p2wpkh_script();
-        if prev_script.as_bytes() == p2wpkh.as_bytes() {
-            return Some(InputType::P2wpkh);
-        }
-        let p2tr = key.p2tr_script();
-        if prev_script.as_bytes() == p2tr.as_bytes() {
-            return Some(InputType::P2tr);
-        }
+    let allows = |p| key.purpose.is_none_or(|bound| bound == p);
+    if prev_script.is_p2wpkh()
+        && key.compressed
+        && allows(Purpose::Segwit)
+        && prev_script == key.p2wpkh_script().as_script()
+    {
+        return Some(InputType::P2wpkh);
     }
-    let p2pkh = key.p2pkh_script();
-    if prev_script.as_bytes() == p2pkh.as_bytes() {
+    if prev_script.is_p2tr()
+        && key.compressed
+        && allows(Purpose::Taproot)
+        && prev_script == key.p2tr_script().as_script()
+    {
+        return Some(InputType::P2tr);
+    }
+    if prev_script.is_p2pkh()
+        && allows(Purpose::LegacyPkh)
+        && prev_script == key.p2pkh_script().as_script()
+    {
         return Some(InputType::P2pkh);
     }
     None

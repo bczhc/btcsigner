@@ -6,14 +6,14 @@
 
 use std::io::Write;
 
-use bitcoin::secp256k1::SecretKey;
-use bitcoin::{Network, PrivateKey};
-use qrcode::render::unicode;
+use bitcoin::Network;
+use btcsigner_core::derivation::Coordinates;
 use qrcode::QrCode;
+use qrcode::render::unicode;
 use sha2::{Digest, Sha256};
 
 use btcsigner::key::LoadedKey;
-use btcsigner::{anyhow, bip39, Result};
+use btcsigner::{Result, anyhow, bip39};
 
 fn main() {
     if let Err(e) = run() {
@@ -23,6 +23,7 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    let path = Coordinates::default();
     // 16 bytes (128 bits) from the OS RNG.
     let mut os = [0u8; 16];
     getrandom::fill(&mut os).map_err(|e| anyhow!("OS RNG failed: {e}"))?;
@@ -49,19 +50,17 @@ fn run() -> Result<()> {
     println!("mnemonic: {mnemonic}");
     println!();
 
-    // Non-standard key mapping (matches seed2addr and the Pico signer):
-    // mnemonic + "" -> seed -> first 32 bytes -> private key.
     let seed = bip39::mnemonic_to_seed(&mnemonic, "");
-    let key_bytes: [u8; 32] = seed[..32].try_into().expect("32 bytes");
-    let secret = SecretKey::from_slice(&key_bytes)
-        .map_err(|_| anyhow!("seed's first half is not a valid ECC scalar"))?;
-    let private = PrivateKey::new(secret, Network::Bitcoin);
-    let key = LoadedKey::from_wif_network(&private.to_wif(), Network::Bitcoin)?;
+    let mut leaves = [[0u8; 32]; 3];
+    path.derive(&seed, Network::Bitcoin, &mut leaves)
+        .map_err(|e| anyhow!("{e}"))?;
+    let load =
+        |secret| LoadedKey::from_secret(secret, Network::Bitcoin).map_err(|e| anyhow!("{e}"));
+    let p2wpkh = load(leaves[0])?.p2wpkh_address().unwrap().to_string();
+    let p2tr = load(leaves[1])?.p2tr_address().unwrap().to_string();
+    let p2pkh = load(leaves[2])?.p2pkh_address().to_string();
 
-    let p2wpkh = key.p2wpkh_address().expect("compressed key").to_string();
-    let p2tr = key.p2tr_address().expect("compressed key").to_string();
-    let p2pkh = key.p2pkh_address().to_string();
-
+    println!("Derivation: BIP84/86/44 mainnet 0'/0/0 (hdaddr)");
     println!("P2WPKH: {p2wpkh}");
     println!("{}", qr(&p2wpkh)?);
     println!();

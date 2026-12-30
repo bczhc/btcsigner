@@ -9,14 +9,11 @@ fn json(s: String) -> Value {
 fn estimate_sign_decode_audit_and_extract_prevout() {
     let net = "mainnet";
     let draft = include_str!("../../pico-sim/demos/04_multi_in.json");
-    let wif = include_str!("../../pico-sim/demos/README.md")
-        .split("WIF: `")
-        .nth(1)
-        .unwrap()
-        .split('`')
-        .next()
-        .unwrap();
-    let keys = serde_json::to_string(&[wif]).unwrap();
+    let wifs: Vec<_> = include_str!("../../pico-sim/demos/README.md")
+        .lines()
+        .filter_map(|s| s.split_once("WIF: `").map(|(_, w)| w.trim_end_matches('`')))
+        .collect();
+    let keys = serde_json::to_string(&[wifs[0], wifs[2], wifs[3]]).unwrap();
     let estimate = json(estimate_tx_json(draft, net).unwrap());
     assert_eq!(
         estimate["canonicalMinified"],

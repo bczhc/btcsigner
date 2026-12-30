@@ -6,12 +6,17 @@ Standalone unsigned `TxJson` fixtures that can be imported directly into the Web
 
 - **Key A** (`demo-config.json` / `--demo`):
   - Mnemonic: `abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about`
-  - WIF: `KzPmh6XnD57tLQ7pwjPA3VcqiJd5GxEvLqJiEGLUyeuFnL1HH9LG`
-  - PubKey: `029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24`
+  - BIP84 WIF: `KyZpNDKnfs94vbrwhJneDi77V6jF64PWPF8x5cdJb8ifgg2DUc9d`
+  - PubKey: `0330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c`
 - **Key B** (`cosigner-b-config.json`):
   - Mnemonic: `zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong`
-  - WIF: `L3Lm9d1U6oew4LPByrDHSyZMUC5JHXgZcd8kYnahmCeQ2mhLoazh`
-  - PubKey: `033776e8d6dcbd04490544ad4779d5273401ddc1075aa615a39a6e32fec4cc0af8`
+  - BIP84 WIF: `L1ypUvV7SHhvuC4FgueiGLhCf8JSpUhtQ5ojN824KdA88pGcykm9`
+  - PubKey: `030756317ceec8a038de22a93abac5ea45b6cf496a9a32fb19008c460f468da4ed`
+
+- A BIP86 WIF: `KyRv5iFPHG7iB5E4CqvMzH3WFJVhbfYK4VY7XAedd9Ys69mEsPLQ`
+- A BIP44 WIF: `L4p2b9VAf8k5aUahF1JCJUzZkgNEAqLfq8DDdQiyAprQAKSbu8hf`
+
+The first two WIFs and compressed public keys use BIP84. All paths use account 0, receive branch 0, index 0. These are public test vectors. Never fund them.
 
 ## Demo Transactions
 

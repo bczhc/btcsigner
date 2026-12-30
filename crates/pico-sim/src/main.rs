@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitcoin::Network;
+use btcsigner_core::derivation::Coordinates;
 use btcsigner_core::hex_util::encode_hex;
 use btcsigner_core::key::LoadedKey;
 use btcsigner_core::model::{TxInJson, TxJson, TxOutJson};
@@ -313,9 +314,11 @@ fn parse_mnemonic_12(s: &str) -> Result<[u16; MNEMONIC_WORDS], String> {
 fn build_demo_tx(network: Network) -> Vec<u8> {
     let demo_mn = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let seed = bip39::mnemonic_to_seed(demo_mn, "");
-    let mut sk = [0u8; 32];
-    sk.copy_from_slice(&seed[..32]);
-    let own = LoadedKey::from_secret(sk, network).expect("valid demo key");
+    let mut leaves = [[0; 32]; 3];
+    Coordinates::default()
+        .derive(&seed, network, &mut leaves)
+        .unwrap();
+    let own = LoadedKey::from_secret(leaves[0], network).expect("valid demo key");
     let ext = LoadedKey::from_secret([0x42; 32], network).expect("valid ext key");
 
     let tx = TxJson {
@@ -401,10 +404,25 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
 
     // 4. Key Info (P2WPKH text) & 5. Key Info (QR)
     app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "64_fields.png");
+    app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "04_key_info_text.png");
     app.handle_ok(&mut store);
     save_screen(&app, &mut display, settings, dir, "05_key_info_qr.png");
+    app.handle_back();
     app.handle_back(); // -> KeyDetail
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    app.handle_next(&mut store);
+    app.handle_next(&mut store);
+    save_screen(&app, &mut display, settings, dir, "65_taproot_fields.png");
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "66_tweaked_public.png");
+    app.handle_next(&mut store);
+    save_screen(&app, &mut display, settings, dir, "67_path.png");
+    for _ in 0..6 {
+        app.handle_back();
+    }
 
     // 6. UnlockKey (Passphrase) via Rekey menu item (idx 4)
     for _ in 0..4 {
@@ -428,9 +446,11 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     // Fee = 100,000,000 - (50M + 49,479,760 + 240 + 500,000 + 0 + 10,000) = 10,000 sat (normal).
     let demo_mn = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let seed = bip39::mnemonic_to_seed(demo_mn, "");
-    let mut sk = [0u8; 32];
-    sk.copy_from_slice(&seed[..32]);
-    let own = LoadedKey::from_secret(sk, Network::Bitcoin).unwrap();
+    let mut leaves = [[0; 32]; 3];
+    Coordinates::default()
+        .derive(&seed, Network::Bitcoin, &mut leaves)
+        .unwrap();
+    let own = LoadedKey::from_secret(leaves[0], Network::Bitcoin).unwrap();
     let ext = LoadedKey::from_secret([0x42; 32], Network::Bitcoin).unwrap();
 
     let tx = TxJson {
@@ -535,6 +555,24 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     save_screen(&app, &mut display, settings, dir, "46_word_hint.png");
     app.handle_back();
     app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "68_derivation.png");
+    app.handle_ok(&mut store);
+    app.handle_next(&mut store);
+    save_screen(&app, &mut display, settings, dir, "69_edit_account.png");
+    app.handle_ok(&mut store);
+    for _ in 0..3 {
+        app.handle_next(&mut store);
+    }
+    app.handle_ok(&mut store);
+    save_screen(&app, &mut display, settings, dir, "70_confirm_path.png");
+    for _ in 0..5 {
+        app.handle_back();
+    }
+    app.handle_ok(&mut store); // Key options
+    for _ in 0..4 {
+        app.handle_next(&mut store);
+    }
     app.handle_ok(&mut store); // -> KeyConfirm
     save_screen(&app, &mut display, settings, dir, "19_confirm_delete.png");
 
@@ -1373,11 +1411,13 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&cfg_b_path).unwrap()).unwrap();
         assert_eq!(cfg_b.keys.len(), 1);
 
-        let load_key = |k: &SimKeyConfig| -> LoadedKey {
+        let load_key = |k: &SimKeyConfig| {
             let seed = bip39::mnemonic_to_seed(&k.mnemonic, &k.passphrase);
-            let mut sk = [0u8; 32];
-            sk.copy_from_slice(&seed[..32]);
-            LoadedKey::from_secret(sk, Network::Bitcoin).unwrap()
+            let mut leaves = [[0; 32]; 3];
+            Coordinates::default()
+                .derive(&seed, Network::Bitcoin, &mut leaves)
+                .unwrap();
+            leaves.map(|secret| LoadedKey::from_secret(secret, Network::Bitcoin).unwrap())
         };
         let key_a = load_key(&cfg_a.keys[0]);
         let key_b = load_key(&cfg_b.keys[0]);
@@ -1388,10 +1428,10 @@ mod tests {
 
         for item in &txs {
             let tx_json: TxJson = serde_json::from_str(&item.minified_json).unwrap();
-            let out_a = sign_to_patch(&tx_json, core::slice::from_ref(&key_a), &[]).unwrap();
+            let out_a = sign_to_patch(&tx_json, &key_a, &[]).unwrap();
             if item.label.contains("partial") {
                 assert!(!out_a.complete, "{} should be partial for Key A", item.label);
-                let out_b = sign_to_patch(&tx_json, core::slice::from_ref(&key_b), &[]).unwrap();
+                let out_b = sign_to_patch(&tx_json, &key_b, &[]).unwrap();
                 assert!(!out_b.complete, "{} should be partial for Key B", item.label);
                 // Parallel merge: B first, then A -> complete!
                 let m1 = apply_sig_patch(&tx_json, &out_b.patch).unwrap();

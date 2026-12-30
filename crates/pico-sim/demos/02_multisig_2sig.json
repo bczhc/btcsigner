@@ -8,18 +8,18 @@
       "sequence": 4294967293,
       "scriptSig": "",
       "witness": [
-        "@sig:029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24",
-        "@sig:029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24",
-        "21029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24ad21029058af2e7b6f0dc54d96925b80868515bf87f3158e95afce81927b3b772d5b24ac"
+        "@sig:0330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c",
+        "@sig:0330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c",
+        "210330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3cad210330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3cac"
       ],
-      "prevScriptPubKey": "002072edc06bc5ca6eae787ef12b47198ddb6f775de3095806a66ca158c6347e1546",
+      "prevScriptPubKey": "0020dc83f746a4ebfbe07446d008a3b06b65d6c5399a809c6198e51dca243b0d5a72",
       "prevAmount": 5000000
     }
   ],
   "out": [
     {
       "amount": 4990000,
-      "scriptPubKey": "5120806c7c1c99c0423285d2505b9db646d857f3fd4f6f49301e0ea30e5c98022ac8"
+      "scriptPubKey": "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c"
     }
   ]
 }

@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod decode;
+pub mod derivation;
 pub mod error;
 pub mod fee;
 pub mod hex_util;

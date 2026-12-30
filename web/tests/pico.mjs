@@ -8,8 +8,10 @@ import { join, resolve } from 'node:path'
 const demos = resolve('../crates/pico-sim/demos')
 export const fixture = name => JSON.parse(readFileSync(join(demos, name + '.json'), 'utf8'))
 export const wifs = [...readFileSync(join(demos, 'README.md'), 'utf8').matchAll(/WIF: `([^`]+)`/g)].map(m => m[1])
-// A third public BIP39 test vector, using the Pico's seed[0..32] convention.
-wifs.push('L1m8cA3krUpFrk5Ewym9qVpsKwyYS6XVUDLt9wJu4DLUWU2ChvGV')
+// A third public BIP39 test vector, using the default BIP84 path.
+wifs.push('L5H8k3AWz1uWMJAucxquWRZFfkkG69q4AHEf9AWpwzW1PYhLzmBP')
+// Public demo A at m/84'/0'/12'/1/345, also tested through simulated controls.
+wifs.push('L4RtTt27xiSZw8p7azQLHPbGDyHYAyA9Nn7GBLCLVa1jsxa8RRtH')
 const wallets = {
   A: fixture('demo-config').keys[0],
   B: fixture('cosigner-b-config').keys[0],
@@ -28,8 +30,9 @@ export function buildTools() {
 
 // Same signing core, different front end. Compare the whole wire transaction,
 // including witness data (which a txid comparison would miss).
-export function cliHex(tx) {
-  const log = execFileSync(binaries.btcsigner, ['-', '--yes', ...wifs.flatMap(w => ['--key', w])],
+export function cliHex(tx, network = 'mainnet') {
+  const keys = network === 'testnet4' ? ['cTGhosGriPpuGA586jemcuH9pE9spwUmneMBmYYzrQEbY92DJrbo'] : wifs
+  const log = execFileSync(binaries.btcsigner, ['-', '--yes', '--network', network, ...keys.flatMap(w => ['--key', w])],
     { input: JSON.stringify(tx), encoding: 'utf8' })
   return log.match(/--- signed transaction \(hex\) ---\n([a-f0-9]+)/)[1]
 }
@@ -60,7 +63,7 @@ function readQr(dir, magic, pages) {
 
 export function signOnPico(scratch, tx, {
   keys = 'A', network = 'mainnet', mode = 'partial', pages = 1, sighashWarn = false,
-  highFee = false, resend = false,
+  highFee = false, resend = false, customPath = false,
 } = {}) {
   const dir = mkdtempSync(join(scratch, 'pico-'))
   const config = { network, ephemeral: true, keys: [...keys].map(k => wallets[k]) }
@@ -71,6 +74,16 @@ export function signOnPico(scratch, tx, {
   function step(command, ui) {
     script.push(command, 'state')
     expected.push(ui)
+  }
+  if (customPath) {
+    // Change A's coordinates on the simulated device. IR never carries them.
+    step('press next\npress ok\npress next 3\npress ok', 'PathMenu')
+    step('press ok\nmorse 12\npress ok', 'PathMenu')
+    step('press next\npress ok\npress next\npress ok', 'PathMenu')
+    step('press next\npress ok\nmorse 345\npress ok', 'PathMenu')
+    step('press next\npress ok', 'PathConfirm')
+    step('press ok', 'KeyDetail')
+    step('press ok 2\npress back 2', 'Idle')
   }
   if (resend) {
     step('ir-send draft.json drop=1 corrupt=3\npress ok', 'Receiving')

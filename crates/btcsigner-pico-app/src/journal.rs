@@ -5,6 +5,7 @@ use crate::{
     bip39,
 };
 use bitcoin::Network;
+use btcsigner_core::derivation::{Coordinates, MAX_CHILD};
 use heapless::Vec;
 use sha2::{Digest, Sha256};
 
@@ -20,6 +21,7 @@ pub type Memo = heapless::String<MEMO_LEN>;
 #[derive(Default)]
 pub struct Keys {
     words: Vec<Words, MAX_KEYS>,
+    pub(crate) paths: [Coordinates; MAX_KEYS],
     pub(crate) memos: [Memo; MAX_KEYS],
 }
 
@@ -72,7 +74,7 @@ fn first_slot(network: Network) -> Result<usize, Fault> {
     }
 }
 
-fn tag(slot: usize) -> &'static [u8; 4] {
+fn old_tag(slot: usize) -> &'static [u8; 4] {
     if slot < 2 { b"BT3T" } else { b"BT3M" }
 }
 
@@ -84,6 +86,7 @@ pub enum LoadStatus {
 }
 
 pub trait KeyStore {
+    fn paths(&self) -> &[Coordinates];
     /// A failed selection leaves the previously selected network unchanged.
     fn load_keys(&mut self, network: Network) -> Result<(&[Words], LoadStatus), Fault>;
     fn memos(&self) -> &[Memo];
@@ -118,20 +121,25 @@ struct Record {
     purge_previous: bool,
 }
 
-fn decode_keys(payload: &[u8]) -> Option<Keys> {
+// BT4 keeps the same 24 bytes per key as BT3. Store the original BIP39
+// entropy (the four checksum bits are deterministic), then two LE u32s.
+// The high index bit selects change.
+fn tag(slot: usize) -> &'static [u8; 4] {
+    if slot < 2 { b"BT4T" } else { b"BT4M" }
+}
+
+fn decode_bt4(payload: &[u8]) -> Option<Keys> {
     let count = payload[0] as usize;
     if count > MAX_KEYS {
         return None;
     }
     let mut keys = Keys::default();
-    for item in payload[1..].chunks_exact(24).take(count) {
-        let words = keys.push_blank()?;
-        for (word, bytes) in words.iter_mut().zip(item.chunks_exact(2)) {
-            *word = u16::from_le_bytes([bytes[0], bytes[1]]);
-        }
-        if !bip39::verify_checksum_12(words) {
-            return None;
-        }
+    for (i, item) in payload[1..].chunks_exact(24).take(count).enumerate() {
+        let account = u32::from_le_bytes(item[16..20].try_into().ok()?);
+        let index = u32::from_le_bytes(item[20..].try_into().ok()?);
+        keys.paths[i] = Coordinates::new(account, index > MAX_CHILD, index & MAX_CHILD)?;
+        keys.push(bip39::entropy_to_indices_12(item[..16].try_into().ok()?))
+            .ok()?;
     }
     (keys.len() == count).then_some(keys)
 }
@@ -141,21 +149,22 @@ fn encode(
     slot: usize,
     generation: u64,
     purge: bool,
-    keys: &[Words],
+    keys: &Keys,
 ) -> Result<(), Fault> {
-    if keys.len() > MAX_KEYS || keys.iter().any(|w| !bip39::verify_checksum_12(w)) {
-        return Err(Fault::InvalidKeys);
-    }
     data.fill(0xff);
     data[..4].copy_from_slice(tag(slot));
     data[4..12].copy_from_slice(&generation.to_le_bytes());
     data[12] = purge as u8;
     data[13] = keys.len() as u8;
-    for (dst, word) in data[14..CHECKSUM]
-        .chunks_exact_mut(2)
-        .zip(keys.iter().flatten())
-    {
-        dst.copy_from_slice(&word.to_le_bytes());
+    for (i, words) in keys.iter().enumerate() {
+        let dst = &mut data[14 + i * 24..][..24];
+        if !bip39::write_entropy(words, (&mut dst[..16]).try_into().unwrap()) {
+            return Err(Fault::InvalidKeys);
+        }
+        let path = keys.paths[i];
+        dst[16..20].copy_from_slice(&path.account().to_le_bytes());
+        let index = path.index() | ((path.change() as u32) << 31);
+        dst[20..].copy_from_slice(&index.to_le_bytes());
     }
     let hash = Sha256::digest(&data[..CHECKSUM]);
     data[CHECKSUM..].copy_from_slice(&hash);
@@ -227,7 +236,7 @@ fn scan(store: &mut impl Sectors, slot: usize) -> Result<Slot, Fault> {
             Slot::Invalid
         });
     }
-    // Neither legacy format identifies the network. Signal manual reimport
+    // Recognize obsolete headers only. Signal manual reimport
     // without exposing any of those words to the application.
     if slot == 3 && &data[..4] == b"BTCM" && marker == BLANK {
         return Ok(Slot::Legacy(0));
@@ -236,13 +245,16 @@ fn scan(store: &mut impl Sectors, slot: usize) -> Result<Slot, Fault> {
         return Ok(Slot::Invalid);
     }
     let generation = u64::from_le_bytes(data[4..12].try_into().unwrap());
-    if slot >= 2 && &data[..4] == b"BTS2" {
+    if &data[..4] == old_tag(slot) || (slot >= 2 && &data[..4] == b"BTS2") {
         return Ok(Slot::Legacy(generation));
     }
-    if &data[..4] != tag(slot) {
-        return Ok(Slot::Invalid);
-    }
-    Ok(match decode_keys(&data[13..CHECKSUM]) {
+    let payload = &data[13..CHECKSUM];
+    let decoded = if &data[..4] == tag(slot) {
+        decode_bt4(payload)
+    } else {
+        None
+    };
+    Ok(match decoded {
         Some(mut keys) => {
             store.read(slot, 3, &mut marker)?;
             read_memos(data, &marker, &mut keys);
@@ -331,7 +343,7 @@ impl<S: Sectors> KeyStore for Journal<S> {
         let a = scan(&mut self.store, start)?;
         let b = scan(&mut self.store, start + 1)?;
         use LoadStatus::*;
-        // Keep the most recent unscoped record intact until a new MAIN
+        // Keep the newest obsolete record intact until a new network
         // record commits. Never decode its keys into either network.
         let legacy_slot = match (&a, &b) {
             (Slot::Legacy(x), Slot::Legacy(y)) => Some(if x > y { start } else { start + 1 }),
@@ -368,6 +380,12 @@ impl<S: Sectors> KeyStore for Journal<S> {
         self.current = current;
         self.legacy_slot = legacy_slot;
         Ok((self.keys(), status))
+    }
+
+    fn paths(&self) -> &[Coordinates] {
+        self.current
+            .as_ref()
+            .map_or(&[], |r| &r.keys.paths[..r.keys.len()])
     }
 
     fn memos(&self) -> &[Memo] {
@@ -428,6 +446,7 @@ impl<S: Sectors> KeyStore for Journal<S> {
         };
         if record.generation != generation
             || record.keys.as_slice() != keys.as_slice()
+            || record.keys.paths != keys.paths
             || record.keys.memos != keys.memos
         {
             return Err(Fault::Io);
@@ -445,6 +464,20 @@ impl<S: Sectors> KeyStore for Journal<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn old_page(slot: usize, generation: u64, words: Words) -> [u8; PAGE] {
+        let mut page = BLANK;
+        page[..4].copy_from_slice(old_tag(slot));
+        page[4..12].copy_from_slice(&generation.to_le_bytes());
+        page[12] = 0;
+        page[13] = 1;
+        for (dst, word) in page[14..].chunks_exact_mut(2).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        let hash = Sha256::digest(&page[..CHECKSUM]);
+        page[CHECKSUM..].copy_from_slice(&hash);
+        page
+    }
 
     impl Journal<Flash> {
         fn save_keys(&mut self, network: Network, words: &[Words]) -> Result<(), Fault> {
@@ -565,6 +598,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bt3_is_not_loaded_and_bt4_path_edits_are_atomic() {
+        for net in [MAIN, TEST] {
+            let slot = first_slot(net).unwrap();
+            let mut flash = Flash::blank();
+            flash.slots[slot][0] = old_page(slot, 7, words(37));
+            flash.slots[slot][1] = COMMIT;
+            let mut j = Journal::new(flash);
+            assert_eq!(j.load_keys(net).unwrap(), (&[][..], LoadStatus::Legacy));
+            assert!(j.paths().is_empty());
+            let mut keys = Keys::default();
+            keys.push(words(37)).unwrap();
+            keys.memos[0].push_str("old").unwrap();
+            j.save_record(net, &keys).unwrap();
+            assert_eq!(j.store.slots[slot], [BLANK; 4]);
+            let flash = j.store;
+            keys.push(words(37)).unwrap();
+            keys.paths[1] = Coordinates::new(1, true, 7).unwrap();
+            keys.memos[1].push_str("new").unwrap();
+            // Erase, data, memo, then commit. No partially written record can
+            // change an existing key's derivation or reorder the new metadata.
+            for op in 0..4 {
+                for cut in [0, 16, 38, 128, 224, 255, 256] {
+                    let mut j = open(flash.clone(), net);
+                    j.store.cut = Some((op, cut));
+                    assert!(j.save_record(net, &keys).is_err());
+                    assert!(j.needs_reopen());
+                    let reboot = open(j.store, net);
+                    let n = if op == 3 && cut == PAGE { 2 } else { 1 };
+                    assert_eq!(reboot.keys(), &keys[..n]);
+                    assert_eq!(reboot.paths(), &keys.paths[..n]);
+                    assert_eq!(reboot.memos(), &keys.memos[..n]);
+                }
+            }
+            let mut j = open(flash, net);
+            j.save_record(net, &keys).unwrap();
+            let mut reboot = open(j.store, net);
+            assert_eq!(reboot.paths(), &keys.paths[..2]);
+            assert_eq!(reboot.memos(), &keys.memos[..2]);
+            keys.paths[1] = Coordinates::default();
+            reboot.save_record(net, &keys).unwrap();
+            assert_eq!(open(reboot.store, net).paths(), &keys.paths[..2]);
+        }
+    }
+
+    #[test]
+    fn all_eight_paths_roundtrip_and_invalid_coordinates_rejected() {
+        let mut j = open(Flash::blank(), TEST);
+        let mut keys = Keys::default();
+        for i in 0..MAX_KEYS {
+            keys.push(words(i as u8)).unwrap();
+            keys.paths[i] = Coordinates::new(MAX_CHILD - i as u32, i % 2 == 0, MAX_CHILD).unwrap();
+        }
+        j.save_record(TEST, &keys).unwrap();
+        let j = open(j.store, TEST);
+        assert_eq!(j.paths(), &keys.paths);
+        assert_eq!(j.keys(), keys.as_slice());
+        let mut flash = j.store;
+        let page = &mut flash.slots[0][0];
+        page[30..34].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        let hash = Sha256::digest(&page[..CHECKSUM]);
+        page[CHECKSUM..].copy_from_slice(&hash);
+        assert!(matches!(
+            Journal::new(flash).load_keys(TEST),
+            Err(Fault::Damaged)
+        ));
     }
 
     #[test]
@@ -789,7 +890,7 @@ mod tests {
                     dst.copy_from_slice(&word.to_le_bytes());
                 }
             } else {
-                encode(page, 3, 1, false, &[words(1)]).unwrap();
+                *page = old_page(3, 1, words(1));
                 page[..4].copy_from_slice(old);
                 let hash = Sha256::digest(&page[..CHECKSUM]);
                 page[CHECKSUM..].copy_from_slice(&hash);
@@ -844,8 +945,7 @@ mod tests {
             let mut flash = Flash::blank();
             for slot in [2, 3] {
                 let generation = if latest == slot { 5 } else { 4 };
-                let mut page = BLANK;
-                encode(&mut page, slot, generation, false, &[words(1)]).unwrap();
+                let mut page = old_page(slot, generation, words(1));
                 page[..4].copy_from_slice(b"BTS2");
                 let hash = Sha256::digest(&page[..CHECKSUM]);
                 page[CHECKSUM..].copy_from_slice(&hash);

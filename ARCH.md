@@ -54,10 +54,20 @@ bip39 new [--words 12|15|18|21|24] [--entropy <hex>]
 bip39 check <words>
 bip39 seed <words> [--passphrase <p>]
 keygen
-hdaddr <words> [--salt <s>] [--network mainnet|testnet4]
+hdaddr <words> [--passphrase <p>] [--network mainnet|testnet4] [--account <a>] [--change 0|1] [--index <i>]
 seed2addr <words> [--passphrase <p>] [--network mainnet|testnet4]
 ```
 
 签名器支持多次传入 `--key` 或 `--key-file`。`--partial` 输出保留未填槽的 JSON。注意命令行参数、终端输出和历史记录可能暴露密钥，恢复操作应在可信离线环境中进行。
 
-**Pico 的派生约定与普通 HD 钱包不同。** 使用 12 个英文 BIP39 单词和原始口令，按 BIP39 以 PBKDF2-HMAC-SHA512 派生 64 字节 seed（2048 轮，盐为 `mnemonic` 加口令），直接使用 `seed[0..32]` 作为 secp256k1 私钥。用 `seed2addr` 恢复并核对 P2WPKH、P2TR 或 P2PKH 地址。`hdaddr` 走 BIP84 路径，不能代替此流程。空口令和不同口令会得到不同的地址。
+Pico 采用 12 个英文 BIP39 单词，口令按输入的 ASCII 原文使用，大小写和每一个空格都参与派生。PBKDF2-HMAC-SHA512 以 `mnemonic` 加口令为盐，运行 2048 轮。完整的 64 字节 seed 用于 BIP32。每个槽位只选择一组账户、分支和索引，三者默认都是 0。
+
+| 类型 | 主网默认路径 | Testnet4 默认路径 |
+|---|---|---|
+| P2WPKH | `m/84'/0'/0'/0/0` | `m/84'/1'/0'/0/0` |
+| P2TR（仅 key-path） | `m/86'/0'/0'/0/0` | `m/86'/1'/0'/0/0` |
+| P2PKH | `m/44'/0'/0'/0/0` | `m/44'/1'/0'/0/0` |
+
+设备用 rust-bitcoin 派生三把独立子钥，按对应类型匹配标准输入和识别 `SELF`。自定义脚本的 ECDSA `@sig:` 可指定 BIP84 或 BIP44 压缩公钥。BIP86 的 `Public Key` 为内部 x-only 公钥，`Tweaked Public Key` 为输出 x-only 公钥。网页、红外交易和补丁不指定路径，设备不探测其他地址。切换路径后需重新解锁。参见[设备操作](pico/MANUAL.md)。
+
+用 `hdaddr` 离线核对新地址和路径，例如 `--account 2 --change 1 --index 7`。旧版 Pico 直接以 `seed[0..32]` 为私钥，仅用 `seed2addr` 恢复这种旧格式。两个命令都会输出秘密材料，参数也可能被 shell 历史或进程列表记录。请只在可信的离线环境中使用。

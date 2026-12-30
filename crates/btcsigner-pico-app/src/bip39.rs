@@ -45,6 +45,14 @@ pub fn entropy_to_indices_12(entropy: &[u8; 16]) -> [u16; 12] {
 /// Verify the 4-bit BIP39 checksum of a 12-word mnemonic (given as 11-bit word indices).
 pub fn verify_checksum_12(indices: &[u16; 12]) -> bool {
     let mut entropy = [0u8; 16];
+    let valid = write_entropy(indices, &mut entropy);
+    zeroize_bytes(&mut entropy);
+    valid
+}
+
+/// Repack the 128 entropy bits of a mnemonic. Caller owns and wipes the output.
+pub(crate) fn write_entropy(indices: &[u16; 12], entropy: &mut [u8; 16]) -> bool {
+    entropy.fill(0);
     let mut bit_pos = 0usize;
     for &idx in indices {
         if idx >= 2048 {
@@ -58,10 +66,9 @@ pub fn verify_checksum_12(indices: &[u16; 12]) -> bool {
             bit_pos += 1;
         }
     }
-    let hash = Sha256::digest(&entropy);
+    let hash = Sha256::digest(&*entropy);
     let expected = hash[0] >> 4;
     let actual = (indices[11] & 0x0F) as u8;
-    zeroize_bytes(&mut entropy);
     expected == actual
 }
 
