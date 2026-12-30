@@ -382,7 +382,8 @@ fn hd_morse_coordinates_apply_lock_and_restore_after_process_restart() {
         &[args[0], args[1], "--mnemonic", words, "--passphrase", ""],
         &format!(
             "press next\npress ok 3\nshot {}\npress back 2\npress next 3\npress ok\nstate\n\
-             press ok\nmorse 1a\nmorse-raw ..................\nmorse 2\nmorse-raw ------\npress ok\npress next\npress ok\npress next\npress ok\n\
+             press ok\nmorse ab\nmorse-raw ..................\nmorse u\nmorse-raw ------\npress ok\n\
+             press next\npress ok\nmorse a\npress ok\n\
              press next\npress ok\nmorse 345\npress ok\npress next\npress ok\nstate\n\
              press ok\nstate\npress ok 4\nstate\nshot {}\n",
             before.display(),

@@ -30,6 +30,18 @@ pub fn lookup(seq: &str) -> Option<char> {
     None
 }
 
+/// Accept cut numbers only in numeric fields. Text input keeps the letters.
+pub(crate) fn lookup_digit(seq: &str) -> Option<u32> {
+    match lookup(seq)? {
+        'a' => Some(1),
+        'u' => Some(2),
+        'd' => Some(8),
+        'n' => Some(9),
+        't' => Some(0),
+        ch => ch.to_digit(10),
+    }
+}
+
 pub fn encode(ch: char) -> Option<&'static str> {
     let lower = ch.to_ascii_lowercase();
     for &(pat, c) in MORSE {

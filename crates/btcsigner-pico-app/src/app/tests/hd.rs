@@ -118,6 +118,20 @@ fn editing_is_staged_slot_local_and_survives_reboot_and_network_switch() {
 }
 
 #[test]
+fn numeric_morse_accepts_cut_numbers_without_changing_text() {
+    for (cut, digit) in "au34567dnt".chars().zip("1234567890".chars()) {
+        let seq = morse::encode(cut).unwrap();
+        assert_eq!(morse::lookup_digit(seq), digit.to_digit(10));
+        assert_eq!(
+            morse::lookup_digit(morse::encode(digit).unwrap()),
+            digit.to_digit(10)
+        );
+        assert_eq!(morse::lookup(seq), Some(cut));
+    }
+    assert_eq!(morse::lookup_digit("-..."), None);
+}
+
+#[test]
 fn numerical_limits_never_roll_over_or_set_the_hardened_bit() {
     assert!(Coordinates::new(MAX_CHILD + 1, false, 0).is_none());
     assert!(Coordinates::new(0, false, MAX_CHILD + 1).is_none());

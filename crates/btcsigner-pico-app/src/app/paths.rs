@@ -35,7 +35,7 @@ impl Editor {
                 self.typing = false;
                 return;
             }
-            _ => morse::lookup(seq).and_then(|c| c.to_digit(10)),
+            _ => morse::lookup_digit(seq),
         };
         let base = if self.typing { self.number } else { 0 };
         let n = digit.and_then(|d| base.checked_mul(10)?.checked_add(d));
