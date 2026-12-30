@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import type { NetworkId, TxJson } from '../types'
 import { decodeRawTxHex, validateTxJson } from '../wasmClient'
-import { fetchTxHex, fetchTxInfo } from '../mempoolApi'
+import { fetchVerifiedTx, fetchVerifiedPrevouts } from '../mempoolApi'
 
 const props = defineProps<{
   open: boolean
@@ -84,52 +84,32 @@ function parseTxid(): string | null {
   return txid
 }
 
-async function submitTxidToVerify() {
+async function submitTxid(toEditor: boolean) {
+  if (loading.value || props.offlineMode) return
   error.value = ''
   const txid = parseTxid()
   if (!txid) return
+  const { apiBaseUrl, network } = props
+  const stillCurrent = () => props.open && !props.offlineMode && network === props.network &&
+    apiBaseUrl === props.apiBaseUrl && txid === txidInput.value.trim().toLowerCase()
   loading.value = true
   try {
-    const rawHex = await fetchTxHex(props.apiBaseUrl, txid)
-    decodeRawTxHex(rawHex, props.network)
-    emit('importSignedHexForVerify', rawHex)
-    txidInput.value = ''
-    emit('close')
-  } catch (e: unknown) {
-    error.value = `拉取失败：${String(e)}`
-  } finally {
-    loading.value = false
-  }
-}
-
-async function submitTxidToEditor() {
-  error.value = ''
-  const txid = parseTxid()
-  if (!txid) return
-  loading.value = true
-  try {
-    const [rawHex, txInfo] = await Promise.all([
-      fetchTxHex(props.apiBaseUrl, txid),
-      fetchPrevouts.value ? fetchTxInfo(props.apiBaseUrl, txid).catch(() => null) : Promise.resolve(null),
-    ])
-    const res = decodeRawTxHex(rawHex, props.network)
-    const txJson: TxJson = {
-      ...res.txJson,
-      in: res.txJson.in.map((inp, idx) => {
-        const prev = txInfo?.vin?.[idx]?.prevout
-        if (fetchPrevouts.value && prev && prev.scriptpubkey) {
-          return {
-            ...inp,
-            scriptSig: '',
-            witness: [],
-            prevScriptPubKey: prev.scriptpubkey,
-            prevAmount: typeof prev.value === 'number' ? prev.value : undefined,
-          }
-        }
-        return inp
-      }),
+    const { rawHex, txJson } = await fetchVerifiedTx(apiBaseUrl, network, txid)
+    if (!stillCurrent()) return
+    if (toEditor && fetchPrevouts.value) {
+      const entries = txJson.in.map(inp => ({ txid: inp.outpointTxId, vout: inp.outpointIndex }))
+      const prevouts = await fetchVerifiedPrevouts(apiBaseUrl, network, entries)
+      if (!stillCurrent()) return
+      txJson.in = txJson.in.map((inp, idx) => ({
+        ...inp,
+        scriptSig: '',
+        witness: [],
+        prevScriptPubKey: prevouts[idx].scriptPubKey,
+        prevAmount: prevouts[idx].amount,
+      }))
     }
-    emit('importJson', { txJson, append: false })
+    if (toEditor) emit('importJson', { txJson, append: false })
+    else emit('importSignedHexForVerify', rawHex)
     txidInput.value = ''
     emit('close')
   } catch (e: unknown) {
@@ -176,10 +156,10 @@ async function submitTxidToEditor() {
           </div>
           <div class="field">
             <label class="field-label">TXID（{{ network }}）</label>
-            <input v-model="txidInput" class="input mono" :disabled="offlineMode" @keyup.enter="!offlineMode && submitTxidToEditor()" />
+            <input v-model="txidInput" class="input mono" :disabled="offlineMode || loading" @keyup.enter="submitTxid(true)" />
           </div>
           <label class="row" style="gap: 6px; font-size: 13px; cursor: pointer">
-            <input v-model="fetchPrevouts" type="checkbox" />
+            <input v-model="fetchPrevouts" :disabled="loading" type="checkbox" />
             <span>载入编辑器时同时拉取 prevout（便于重签 / RBF；取消勾选则保留原 scriptSig / witness）</span>
           </label>
         </template>
@@ -205,13 +185,13 @@ async function submitTxidToEditor() {
           </button>
         </template>
         <template v-else>
-          <button class="btn" :disabled="offlineMode || loading || !txidInput.trim()" @click="submitTxidToVerify">
+          <button class="btn" :disabled="offlineMode || loading || !txidInput.trim()" @click="submitTxid(false)">
             {{ loading ? '拉取中...' : '解码核对' }}
           </button>
           <button
             class="btn btn-primary"
             :disabled="offlineMode || loading || !txidInput.trim()"
-            @click="submitTxidToEditor"
+            @click="submitTxid(true)"
           >
             {{ loading ? '拉取中...' : '载入编辑器' }}
           </button>

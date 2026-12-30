@@ -312,11 +312,13 @@ fn utxo2json_fetches_from_mock_esplora_and_rejects_bad_inputs() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let expected_path = format!("/tx/{txid}/hex");
+    let wrong_txid = "ab".repeat(32);
+    let wrong_path = format!("/tx/{wrong_txid}/hex");
     let served_hex = tx_hex.clone();
 
     let handle = thread::spawn(move || {
-        // Serve up to 3 requests (2 valid UTXOs + 1 out-of-range vout check)
-        for _ in 0..3 {
+        // Two valid requests, an invalid vout and a mismatched txid.
+        for _ in 0..4 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -324,7 +326,7 @@ fn utxo2json_fetches_from_mock_esplora_and_rejects_bad_inputs() {
             let n = stream.read(&mut req).unwrap_or(0);
             let head = String::from_utf8_lossy(&req[..n]);
             let path = head.split_whitespace().nth(1).unwrap_or("");
-            let resp = if path == expected_path {
+            let resp = if path == expected_path || path == wrong_path {
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     served_hex.len(),
@@ -385,6 +387,13 @@ fn utxo2json_fetches_from_mock_esplora_and_rejects_bad_inputs() {
     let err = run_u2j(&bad_vout, &[]);
     assert!(!err.status.success());
     assert!(String::from_utf8_lossy(&err.stderr).contains("vout out of range"));
+
+    let wrong = dir.join("wrong.txt");
+    fs::write(&wrong, format!("{wrong_txid}:0\n")).unwrap();
+    let err = run_u2j(&wrong, &[]);
+    assert!(!err.status.success());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("txid mismatch"));
+    assert!(err.stdout.is_empty());
 
     // Malformed line fails before network call.
     let bad_fmt = dir.join("bad_fmt.txt");

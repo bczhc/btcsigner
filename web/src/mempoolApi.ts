@@ -1,4 +1,6 @@
 import type { EsploraUtxo, NetworkId } from './types'
+import type { ParsedOutpoint } from './utils/format'
+import { decodeRawTxHex, extractPrevoutFromTxHex } from './wasmClient'
 
 export const DEFAULT_API_URLS: Record<NetworkId, string> = {
   mainnet: 'https://mempool.space/api',
@@ -44,27 +46,35 @@ export async function verifyApiNetwork(
   }
 }
 
-export interface EsploraTxInfo {
-  txid: string
-  vin: Array<{
-    txid?: string
-    vout?: number
-    prevout?: {
-      scriptpubkey?: string
-      value?: number
-    } | null
-  }>
+async function fetchTxHex(baseUrl: string, txid: string): Promise<string> {
+  if (!/^[0-9a-f]{64}$/.test(txid)) throw new Error('无效的 txid')
+  return fetchText(`${normalizeBaseUrl(baseUrl)}/tx/${txid}/hex`)
 }
 
-export async function fetchTxHex(baseUrl: string, txid: string): Promise<string> {
-  const base = normalizeBaseUrl(baseUrl)
-  return fetchText(`${base}/tx/${txid.trim()}/hex`)
+function checkTxid(expected: string, actual: string) {
+  if (actual !== expected) throw new Error(`API 返回的交易 txid 不匹配 (${actual})`)
 }
 
-export async function fetchTxInfo(baseUrl: string, txid: string): Promise<EsploraTxInfo> {
-  const base = normalizeBaseUrl(baseUrl)
-  const text = await fetchText(`${base}/tx/${txid.trim()}`)
-  return JSON.parse(text) as EsploraTxInfo
+export async function fetchVerifiedTx(baseUrl: string, network: NetworkId, txid: string) {
+  const rawHex = await fetchTxHex(baseUrl, txid)
+  const { decoded, txJson } = decodeRawTxHex(rawHex, network)
+  checkTxid(txid, decoded.txid)
+  return { rawHex, txJson }
+}
+
+// Only the raw parent transaction binds the amount and script to the requested outpoint.
+// Fetch each parent once per operation and preserve the caller's input order.
+export async function fetchVerifiedPrevouts(baseUrl: string, network: NetworkId, entries: ParsedOutpoint[]) {
+  const parents = new Map<string, Promise<string>>()
+  return Promise.all(entries.map(async ({ txid, vout }) => {
+    if (!Number.isInteger(vout) || vout < 0 || vout > 0xffffffff) throw new Error('无效的 vout')
+    const hex = parents.get(txid) ?? fetchTxHex(baseUrl, txid)
+    parents.set(txid, hex)
+    const prev = extractPrevoutFromTxHex(await hex, vout, network)
+    checkTxid(txid, prev.txid)
+    if (!Number.isSafeInteger(prev.amount)) throw new Error('无效的前序输出金额')
+    return prev
+  }))
 }
 
 export async function fetchAddressUtxos(baseUrl: string, address: string): Promise<EsploraUtxo[]> {

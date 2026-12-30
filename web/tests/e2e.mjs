@@ -14,12 +14,18 @@ import { buildTools, cliHex, fixture, signOnPico, wifs } from './pico.mjs'
 const GENESIS_MAINNET = '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f'
 const GENESIS_TESTNET4 = '00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043'
 
+// Fixed non-witness txids from python-bitcoinlib, independent of the Web/CLI signing core.
+const basicTxid = 'acf8399394782e0f9842715c9e57413c129319d7a90ff0df14ba98c8657bee6f'
+const parentTxid = 'cb157355486385755c256ff9779a100ef457043de772558e0103c37255ab45a3'
+const parentHex = '0200000001' + '11'.repeat(32) +
+  '0000000000fdffffff0100e1f50500000000160014b9434b7a15b91719361435d5e85a130b95c1424800000000'
+
 const scratch = mkdtempSync(join(tmpdir(), 'btcsigner-test-'))
 const errors = []
 const mockEsplora = {
   genesis: GENESIS_MAINNET,
   txHex: new Map(),
-  txInfo: new Map(),
+  broadcastReply: basicTxid,
   addressUtxos: new Map(),
   broadcasts: [],
   broadcastError: '',
@@ -52,18 +58,6 @@ before(async () => {
       }
       return
     }
-    const txInfoMatch = url.match(/^\/tx\/([0-9a-f]{64})$/)
-    if (req.method === 'GET' && txInfoMatch) {
-      const info = mockEsplora.txInfo.get(txInfoMatch[1])
-      if (info) {
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(info))
-      } else {
-        res.writeHead(404, { 'Content-Type': 'text/plain' })
-        res.end('tx not found')
-      }
-      return
-    }
     const utxoMatch = url.match(/^\/address\/([^/]+)\/utxo$/)
     if (req.method === 'GET' && utxoMatch) {
       const list = mockEsplora.addressUtxos.get(decodeURIComponent(utxoMatch[1])) ?? []
@@ -81,9 +75,8 @@ before(async () => {
           return
         }
         mockEsplora.broadcasts.push(body.trim())
-        const txid = createHash('sha256').update(Buffer.from(body.trim(), 'hex')).digest('hex')
         res.writeHead(200, { 'Content-Type': 'text/plain' })
-        res.end(txid)
+        res.end(mockEsplora.broadcastReply)
       })
       return
     }
@@ -750,13 +743,14 @@ test('API network verification detects genesis mismatch and offline mode disable
 test('Esplora single fetch, txid mismatch guard, batch dedup and address UTXO lookup', async () => {
   const baseTx = fixture('01_basic')
   const signedHex = cliHex(baseTx)
-  // Load signed hex via verify panel to read its canonical txid.
+  // Cross-check the locally decoded txid against the independent fixture.
   await page.goto(origin)
   await button('Mainnet').click()
   await setApiUrl(mockOrigin)
   await clearDraft()
   await raw().fill(signedHex)
   const txid = (await page.locator('.col-right .kv-val-hash').innerText()).trim()
+  assert.equal(txid, basicTxid)
   await raw().fill('')
 
   mockEsplora.txHex.set(txid, signedHex)
@@ -781,34 +775,62 @@ test('Esplora single fetch, txid mismatch guard, batch dedup and address UTXO lo
   await card.getByRole('button', { name: '拉取链上数据' }).click()
   await card.locator('.alert-danger').filter({ hasText: 'txid 不匹配' }).waitFor()
 
+  const prevField = label => card.locator('.field').filter({ hasText: label }).locator('input')
+  assert.equal(await prevField('PrevAmount').inputValue(), '')
+  assert.equal(await prevField('PrevScriptPubKey').inputValue(), '')
+
   // Restore valid txid on input #0 for dedup test.
   await card.locator('.field').filter({ hasText: 'Outpoint TXID' }).locator('input').fill(txid)
 
   // 3. Batch append skips duplicate (vout 0) and appends new vout 1.
   await button('批量追加 txid:vout').click()
+  const batch = page.locator('.modal-card textarea')
+  await batch.fill(`${txid}:1\n${wrongTxid}:2`)
+  await button('拉取并追加').click()
+  await page.locator('.modal-card .alert-danger').filter({ hasText: 'txid 不匹配' }).waitFor()
+  assert.equal(await page.locator('#sec-inputs .item-card').count(), 1)
   await page.locator('.modal-card textarea').fill(`# comment\n${txid}:0\n${txid}:1\n`)
   await button('拉取并追加').click()
   await page.locator('.modal-card').waitFor({ state: 'hidden' })
   assert.equal(await page.locator('#sec-inputs .item-card').count(), 2)
 
-  // 4. Address UTXO lookup modal appends selected UTXO (vout 2).
-  const targetAddr = 'bc1qs7jj09npckj66wmmae5rl6davptpe6tuyjzkf5'
-  mockEsplora.addressUtxos.set(targetAddr, [
-    { txid, vout: 1, value: baseTx.out[1].amount, status: { confirmed: true, block_height: 800000 } },
-    { txid, vout: 2, value: baseTx.out[2].amount, status: { confirmed: false } },
-  ])
+  // The address has a genuine 1 BTC output. Neither a P2A nor a false amount may sneak in.
+  const targetAddr = 'bc1qh9p5k7s4hyt3jds5xh27sksnpw2uzsjgwm8ckv'
+  const valid = { txid: parentTxid, vout: 0, value: 100000000, status: { confirmed: true, block_height: 800000 } }
+  mockEsplora.txHex.set(parentTxid, parentHex)
   await button('按地址查 UTXO').click()
   await page.locator('.modal-card input.input').fill(targetAddr)
+  for (const invalid of [
+    { ...valid, txid, vout: 2, value: 240 },
+    { ...valid, value: 99999999 },
+  ]) {
+    const rows = invalid.txid === txid ? [valid, invalid] : [invalid]
+    mockEsplora.addressUtxos.set(targetAddr, rows)
+    await button('查询').click()
+    await page.locator('.modal-card').getByText(`共 ${rows.length} 个 UTXO`).waitFor()
+    await button('追加已选 UTXO').click()
+    await page.locator('.modal-card .alert-danger').filter({ hasText: '脚本或金额' }).waitFor()
+    assert.equal(await page.locator('#sec-inputs .item-card').count(), 2)
+  }
+  mockEsplora.addressUtxos.set(targetAddr, [valid])
   await button('查询').click()
-  await page.locator('.modal-card').getByText('共 2 个 UTXO').waitFor()
   await button('追加已选 UTXO').click()
   await page.locator('.modal-card').waitFor({ state: 'hidden' })
-  assert.equal(await page.locator('#sec-inputs .item-card').count(), 3)
+  const added = page.locator('#sec-inputs .item-card').nth(2)
+  const value = label => added.locator('.field').filter({ hasText: label }).locator('input').inputValue()
+  assert.equal(await value('Outpoint TXID'), parentTxid)
+  assert.equal(await value('Vout'), '0')
+  assert.equal(await value('PrevAmount'), '100000000')
+  assert.equal(await value('PrevScriptPubKey'), '0014b9434b7a15b91719361435d5e85a130b95c14248')
+  await added.locator('.field').filter({ hasText: 'Vout' }).locator('input').fill('1')
+  assert.equal(await value('PrevAmount'), '')
+  assert.equal(await value('PrevScriptPubKey'), '')
   await button('默认').click()
 })
 
 test('ImportModal supports raw hex and TXID fetch with or without prevouts for RBF', async () => {
   const baseTx = fixture('01_basic')
+  baseTx.in[0].outpointTxId = parentTxid
   const signedHex = cliHex(baseTx)
   await page.goto(origin)
   await button('Mainnet').click()
@@ -825,21 +847,25 @@ test('ImportModal supports raw hex and TXID fetch with or without prevouts for R
   const txid = (await page.locator('.col-right .kv-val-hash').innerText()).trim()
 
   mockEsplora.txHex.set(txid, signedHex)
-  mockEsplora.txInfo.set(txid, {
-    txid,
-    vin: [{
-      txid: baseTx.in[0].outpointTxId,
-      vout: baseTx.in[0].outpointIndex,
-      prevout: {
-        scriptpubkey: baseTx.in[0].prevScriptPubKey,
-        value: baseTx.in[0].prevAmount,
-      },
-    }],
-  })
+  assert.equal(txid, 'ebb4fcd401dc6e226c36daeafeeb8c4229b14cdbce55977e651e887f9908359f')
+  mockEsplora.txHex.set(parentTxid, signedHex) // deliberately wrong parent
+  const wrong = 'cd'.repeat(32)
+  mockEsplora.txHex.set(wrong, signedHex)
 
   // 2. Import from TXID with fetchPrevouts=true -> strips witness & populates prevout for RBF.
   await button('导入').click()
   await page.locator('.modal-card .tabs button', { hasText: '从 TXID 拉取' }).click()
+  const importButtons = page.locator('.modal-card .modal-footer')
+  await page.locator('.modal-card input.input').fill(wrong)
+  for (const name of ['解码核对', '载入编辑器']) {
+    await importButtons.getByRole('button', { name }).click()
+    await page.locator('.modal-card .alert-danger').filter({ hasText: 'txid 不匹配' }).waitFor()
+  }
+  await page.locator('.modal-card input.input').fill(txid)
+  await importButtons.getByRole('button', { name: '载入编辑器' }).click()
+  await page.locator('.modal-card .alert-danger').filter({ hasText: 'txid 不匹配' }).waitFor()
+  assert.equal(await page.locator('#sec-inputs .item-card').count(), 0)
+  mockEsplora.txHex.set(parentTxid, parentHex)
   await page.locator('.modal-card input.input').fill(txid)
   await page.locator('.modal-card .modal-footer').getByRole('button', { name: '载入编辑器' }).click()
   await page.locator('.modal-card').waitFor({ state: 'hidden' })
@@ -875,6 +901,16 @@ test('Broadcast honors mainnet confirmation, handles HTTP errors and allows empt
   page.once('dialog', d => d.dismiss())
   await button('一键广播到 mainnet').click()
   assert.equal(mockEsplora.broadcasts.length, 0)
+
+  // Even a 200 with a plausible but unrelated txid cannot count as success.
+  mockEsplora.broadcastReply = 'ab'.repeat(32)
+  page.once('dialog', d => d.accept())
+  await button('一键广播到 mainnet').click()
+  await page.locator('.col-right .alert-danger').filter({ hasText: 'TXID 不匹配' }).waitFor()
+  assert.equal(await page.locator('.col-right .alert-success').filter({ hasText: '广播成功' }).count(), 0)
+  assert.deepEqual(mockEsplora.broadcasts, [signedHex])
+  mockEsplora.broadcasts.length = 0
+  mockEsplora.broadcastReply = basicTxid
 
   // Accepting mainnet confirm POSTs the exact signed hex.
   page.once('dialog', d => d.accept())

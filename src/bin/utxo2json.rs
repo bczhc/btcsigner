@@ -82,6 +82,10 @@ fn run() -> Result<()> {
         eprintln!("fetching {txid}:{vout} ...");
         let hex = fetch_tx_hex(&base_url, txid)?;
         let tx: Transaction = deserialize(&parse_hex(&hex)?)?;
+        let actual = tx.compute_txid().to_string();
+        if actual != *txid {
+            return Err(anyhow!("txid mismatch: requested {txid}, received {actual}"));
+        }
         let out = tx
             .output
             .get(*vout as usize)

@@ -4,11 +4,12 @@ import type {
   EsploraUtxo,
   LoadedPubkeyOption,
   NetworkId,
+  PrevoutResult,
   ScriptInspectResult,
   UiInput,
 } from '../types'
-import { addressToScript, extractPrevoutFromTxHex, inspectScriptHex } from '../wasmClient'
-import { fetchAddressUtxos, fetchTxHex } from '../mempoolApi'
+import { addressToScript, inspectScriptHex } from '../wasmClient'
+import { fetchAddressUtxos, fetchVerifiedPrevouts } from '../mempoolApi'
 import {
   defaultSighashForKind,
   describeSequence,
@@ -136,7 +137,22 @@ function removeInput(id: string) {
 function updateField<K extends keyof UiInput>(id: string, key: K, val: UiInput[K]) {
   emit(
     'update:inputs',
-    props.inputs.map((i) => (i.id === id ? { ...i, [key]: val } : i)),
+    props.inputs.map(i => {
+      if (i.id !== id) return i
+      const next = { ...i, [key]: val }
+      if (key === 'outpointTxId' || key === 'outpointIndex') {
+        const txid = i.outpointTxId.trim().toLowerCase()
+        const vout = parseUInt(i.outpointIndex)
+        if (/^[0-9a-f]{64}$/.test(txid) && vout !== null &&
+            (next.outpointTxId.trim().toLowerCase() !== txid || parseUInt(next.outpointIndex) !== vout)) {
+          // These fields belong to the old output, even when the next fetch fails.
+          next.prevAmount = ''
+          next.prevScriptPubKey = ''
+          next.fetchError = ''
+        }
+      }
+      return next
+    }),
   )
 }
 
@@ -255,10 +271,12 @@ async function fetchSingleInput(inp: UiInput) {
     props.inputs.map((i) => (i.id === inp.id ? { ...i, fetching: true, fetchError: '' } : i)),
   )
   try {
-    const rawHex = await fetchTxHex(props.apiBaseUrl, txid)
-    const prev = extractPrevoutFromTxHex(rawHex, vout, props.network)
-    if (prev.txid.toLowerCase() !== txid) {
-      throw new Error(`API 返回的交易 txid 不匹配 (${prev.txid})`)
+    const { apiBaseUrl, network } = props
+    const [prev] = await fetchVerifiedPrevouts(apiBaseUrl, network, [{ txid, vout }])
+    const current = props.inputs.find(i => i.id === inp.id)
+    if (network !== props.network || apiBaseUrl !== props.apiBaseUrl || props.offlineMode ||
+        current?.outpointTxId.trim().toLowerCase() !== txid || parseUInt(current.outpointIndex) !== vout) {
+      throw new Error('拉取期间输入已改变，请重新拉取')
     }
     emit(
       'update:inputs',
@@ -286,6 +304,24 @@ async function fetchSingleInput(inp: UiInput) {
   }
 }
 
+function inputFromPrevout(prev: PrevoutResult): UiInput {
+  return {
+    id: newId(),
+    mode: 'sign',
+    outpointTxId: prev.txid,
+    outpointIndex: String(prev.vout),
+    sequence: defaultSequence(),
+    prevScriptPubKey: prev.scriptPubKey,
+    prevAmount: String(prev.amount),
+    sighash: null,
+    scriptSig: '',
+    scriptSigItems: [],
+    scriptSigMode: 'items',
+    witness: [],
+    showAdvanced: false,
+  }
+}
+
 async function runBatchAppend() {
   batchError.value = ''
   let entries
@@ -302,45 +338,18 @@ async function runBatchAppend() {
 
   batchLoading.value = true
   try {
-    const txHexCache = new Map<string, string>()
-    const uniqueTxids = Array.from(new Set(entries.map((e) => e.txid)))
-    await Promise.all(
-      uniqueTxids.map(async (txid) => {
-        const hex = await fetchTxHex(props.apiBaseUrl, txid)
-        txHexCache.set(txid, hex)
-      }),
-    )
-
+    const network = props.network
+    const prevouts = await fetchVerifiedPrevouts(props.apiBaseUrl, network, entries)
+    if (!showBatchBox.value || network !== props.network || props.offlineMode) return
     const existing = existingOutpointSet()
     const appended: UiInput[] = []
-    let skippedDup = 0
-
-    for (const entry of entries) {
-      const key = `${entry.txid}:${entry.vout}`
-      if (existing.has(key)) {
-        skippedDup += 1
-        continue
-      }
-      const rawHex = txHexCache.get(entry.txid)!
-      const prev = extractPrevoutFromTxHex(rawHex, entry.vout, props.network)
+    for (const prev of prevouts) {
+      const key = `${prev.txid}:${prev.vout}`
+      if (existing.has(key)) continue
       existing.add(key)
-      appended.push({
-        id: newId(),
-        mode: 'sign',
-        outpointTxId: prev.txid,
-        outpointIndex: String(prev.vout),
-        sequence: defaultSequence(),
-        prevScriptPubKey: prev.scriptPubKey,
-        prevAmount: String(prev.amount),
-        sighash: null,
-        scriptSig: '',
-        scriptSigItems: [],
-        scriptSigMode: 'items',
-        witness: [],
-        showAdvanced: false,
-      })
+      appended.push(inputFromPrevout(prev))
     }
-
+    const skippedDup = entries.length - appended.length
     if (appended.length > 0) {
       emit('update:inputs', [...props.inputs, ...appended])
     }
@@ -358,6 +367,7 @@ async function runBatchAppend() {
 }
 
 async function runAddressLookup() {
+  if (lookupLoading.value || props.offlineMode) return
   lookupError.value = ''
   lookupUtxos.value = []
   selectedUtxoKeys.value = {}
@@ -399,34 +409,36 @@ async function runAddressLookup() {
   }
 }
 
-function appendSelectedAddressUtxos() {
-  const existing = existingOutpointSet()
-  const appended: UiInput[] = []
-  for (const u of lookupUtxos.value) {
-    const k = utxoKey(u)
-    if (!selectedUtxoKeys.value[k] || existing.has(k)) continue
-    existing.add(k)
-    appended.push({
-      id: newId(),
-      mode: 'sign',
-      outpointTxId: u.txid,
-      outpointIndex: String(u.vout),
-      sequence: defaultSequence(),
-      prevScriptPubKey: lookupScriptPubKey.value,
-      prevAmount: String(u.value),
-      sighash: null,
-      scriptSig: '',
-      scriptSigItems: [],
-      scriptSigMode: 'items',
-      witness: [],
-      showAdvanced: false,
-    })
+async function appendSelectedAddressUtxos() {
+  if (lookupLoading.value || props.offlineMode) return
+  const selected = lookupUtxos.value.filter(u => selectedUtxoKeys.value[utxoKey(u)])
+  const network = props.network
+  lookupLoading.value = true
+  lookupError.value = ''
+  try {
+    const prevouts = await fetchVerifiedPrevouts(props.apiBaseUrl, network, selected)
+    if (!showAddrModal.value || network !== props.network || props.offlineMode) return
+    const existing = existingOutpointSet()
+    const appended: UiInput[] = []
+    for (const [i, prev] of prevouts.entries()) {
+      const key = utxoKey(selected[i])
+      if (prev.scriptPubKey !== lookupScriptPubKey.value || prev.amount !== selected[i].value) {
+        throw new Error(`${key} 的脚本或金额与查询结果不匹配`)
+      }
+      if (existing.has(key)) continue
+      existing.add(key)
+      appended.push(inputFromPrevout(prev))
+    }
+    if (appended.length > 0) {
+      emit('update:inputs', [...props.inputs, ...appended])
+      emit('notify', `已追加 ${appended.length} 条 UTXO`)
+    }
+    showAddrModal.value = false
+  } catch (e: unknown) {
+    lookupError.value = String(e)
+  } finally {
+    lookupLoading.value = false
   }
-  if (appended.length > 0) {
-    emit('update:inputs', [...props.inputs, ...appended])
-    emit('notify', `已追加 ${appended.length} 条 UTXO`)
-  }
-  showAddrModal.value = false
 }
 
 function commitPrevAmountExpr(inp: UiInput) {
@@ -1065,7 +1077,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
         </div>
         <div class="modal-body">
           <div class="row" style="flex-wrap: nowrap">
-            <input v-model="lookupAddress" class="input mono" @keyup.enter="runAddressLookup" />
+            <input v-model="lookupAddress" :disabled="lookupLoading" @input="lookupUtxos = []" class="input mono" @keyup.enter="runAddressLookup" />
             <button class="btn btn-primary" :disabled="lookupLoading" @click="runAddressLookup">
               {{ lookupLoading ? '查询中...' : '查询' }}
             </button>
@@ -1081,7 +1093,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
               class="mini-row"
               style="cursor: pointer; flex-direction: row; align-items: center; gap: 10px"
             >
-              <input v-model="selectedUtxoKeys[utxoKey(u)]" type="checkbox" />
+              <input v-model="selectedUtxoKeys[utxoKey(u)]" :disabled="lookupLoading" type="checkbox" />
               <div style="flex: 1; min-width: 0">
                 <div class="row" style="justify-content: space-between">
                   <strong class="mono">{{ formatSats(u.value) }}</strong>
@@ -1098,7 +1110,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           <button class="btn" @click="showAddrModal = false">取消</button>
           <button
             class="btn btn-primary"
-            :disabled="lookupUtxos.length === 0"
+            :disabled="lookupLoading || lookupUtxos.length === 0"
             @click="appendSelectedAddressUtxos"
           >
             追加已选 UTXO

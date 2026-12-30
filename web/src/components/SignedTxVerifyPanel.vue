@@ -160,15 +160,22 @@ async function onBroadcast() {
     if (!ok) return
   }
 
+  const expected = decodeResult.value.decoded.txid
+  const network = props.network
+  const isCurrent = () => props.network === network && props.modelValue.replace(/\s+/g, '') === clean
   broadcasting.value = true
   broadcastError.value = ''
   broadcastTxid.value = ''
   try {
     const txid = await broadcastTxHex(props.apiBaseUrl, clean)
-    broadcastTxid.value = txid
+    if (!isCurrent()) return
+    if (txid.toLowerCase() !== expected) {
+      throw new Error('广播返回的 TXID 不匹配，交易可能已发出，请按本地 TXID 查询')
+    }
+    broadcastTxid.value = expected
     emit('notify', '交易广播成功')
   } catch (e: unknown) {
-    broadcastError.value = String(e)
+    if (isCurrent()) broadcastError.value = String(e)
   } finally {
     broadcasting.value = false
   }
@@ -348,7 +355,7 @@ async function onBroadcast() {
         </button>
 
         <div v-if="broadcastError" class="alert alert-danger">
-          广播失败：{{ broadcastError }}
+          广播未确认：{{ broadcastError }}
         </div>
         <div v-if="broadcastTxid" class="alert alert-success">
           <strong>广播成功</strong>
