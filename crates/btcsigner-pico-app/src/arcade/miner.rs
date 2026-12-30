@@ -1,6 +1,10 @@
 //! **Tiny Miner** — Real double-SHA-256 Bitcoin block-header solo miner toy!
-//! Runs actual `SHA256(SHA256(80-byte header))` nonces on the RP2040/PC CPU,
-//! tracks live hashrate and Best Leading Zero Bits, and animates a pixel pickaxe!
+//!
+//! Uses genuine Bitcoin miner **SHA-256 Midstate caching** (pre-hashing the first
+//! 64 bytes of the 80-byte block header once, cutting per-nonce compressions from
+//! 3 down to 2 for a +50% speedup) plus **adaptive real-time slice budgeting** so
+//! both RP2040 hardware and the desktop simulator run near full single-core CPU
+//! throughput without stalling button polling or OLED refreshes.
 //! (`no_std`, zero alloc).
 
 use core::fmt::Write as _;
@@ -17,50 +21,67 @@ use sha2::{Digest, Sha256};
 
 use crate::arcade::{draw_bitmap, draw_pixel, GameStep, SCREEN_W};
 
-const FRAME_MICROS: u64 = 50_000; // ~20 FPS
-/// Hashes computed per regular frame tick (fast enough to keep RP2040 UI snappy!).
-const HASHES_PER_TICK: u32 = 24;
-/// Extra hashes computed when player swings pickaxe with OK / Morse key.
-const BOOST_HASHES: u32 = 72;
+/// Redraw OLED every 120 ms (~8.3 FPS) so ~85% of RP2040 CPU stays in SHA-256d.
+const REDRAW_INTERVAL_US: u64 = 120_000;
+/// Adaptive slice bounds (hashes computed per `tick()` call).
+const MIN_SLICE: u32 = 16;
+const MAX_SLICE: u32 = 65_536;
+/// Target loop-slice wall time (`8..14 ms`) keeps buttons responsive (~100 Hz) while saturating CPU.
+const TARGET_SLICE_LO_US: u64 = 8_000;
+const TARGET_SLICE_HI_US: u64 = 14_000;
+/// Refresh rate window for live H/s readout.
+const RATE_WINDOW_US: u64 = 350_000;
 
 pub struct TinyMiner {
     header: [u8; 80],
+    /// Pre-hashed SHA-256 state of `header[0..64]` (standard Bitcoin miner midstate).
+    midstate: Sha256,
+    /// Constant tail bytes `header[64..80]` (bytes 12..16 overwritten with `nonce`).
+    tail: [u8; 16],
     nonce: u32,
     total_hashes: u64,
     last_hash: [u8; 32],
     best_bits: u32,
     best_hash: [u8; 32],
     best_nonce: u32,
-    /// Smoothed hashes-per-second estimate.
-    rate_hps: u32,
-    window_hashes: u32,
+    /// Adaptive hashes per `tick()` call.
+    slice_hashes: u32,
+    /// Smoothed hashes-per-second measurement.
+    rate_hps: u64,
+    window_hashes: u64,
     window_start_us: Option<u64>,
+    last_tick_us: Option<u64>,
+    last_redraw_us: Option<u64>,
+    just_redrew: bool,
     swing_ttl: u8,
     record_flash: u8,
-    tick_count: u32,
-    last_tick_us: Option<u64>,
+    anim_frame: u32,
 }
 
 impl TinyMiner {
     pub fn new(entropy: &[u8; 32], now_us: u64) -> Self {
         let mut m = Self {
             header: [0u8; 80],
+            midstate: Sha256::new(),
+            tail: [0u8; 16],
             nonce: 0,
             total_hashes: 0,
             last_hash: [0u8; 32],
             best_bits: 0,
             best_hash: [0u8; 32],
             best_nonce: 0,
+            slice_hashes: 32,
             rate_hps: 0,
             window_hashes: 0,
             window_start_us: None,
+            last_tick_us: None,
+            last_redraw_us: None,
+            just_redrew: false,
             swing_ttl: 0,
             record_flash: 0,
-            tick_count: 0,
-            last_tick_us: None,
+            anim_frame: 0,
         };
         m.seed_header(entropy, now_us);
-        // Compute one initial hash so the display starts populated
         m.mine_batch(4);
         m
     }
@@ -71,6 +92,10 @@ impl TinyMiner {
 
     pub fn total_hashes(&self) -> u64 {
         self.total_hashes
+    }
+
+    pub fn rate_hps(&self) -> u64 {
+        self.rate_hps
     }
 
     fn seed_header(&mut self, entropy: &[u8; 32], now_us: u64) {
@@ -89,34 +114,66 @@ impl TinyMiner {
         self.header[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
         self.nonce = 0;
         self.header[76..80].copy_from_slice(&0u32.to_le_bytes());
+
+        // Precompute midstate over the first 64-byte SHA-256 block!
+        self.midstate = Sha256::new();
+        self.midstate.update(&self.header[..64]);
+        self.tail.copy_from_slice(&self.header[64..80]);
     }
 
-    fn mine_batch(&mut self, count: u32) {
-        for _ in 0..count {
-            self.header[76..80].copy_from_slice(&self.nonce.to_le_bytes());
-            let first = Sha256::digest(self.header);
-            let second = Sha256::digest(first);
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&second);
+    #[inline]
+    fn hash_one_midstate(&self, nonce: u32) -> [u8; 32] {
+        let mut tail = self.tail;
+        tail[12..16].copy_from_slice(&nonce.to_le_bytes());
+        let mut h1 = self.midstate.clone();
+        h1.update(tail);
+        let first = h1.finalize();
+        let second = Sha256::digest(first);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&second);
+        out
+    }
 
+    fn mine_batch(&mut self, count: u32) -> bool {
+        let mut new_record = false;
+        let mut last = self.last_hash;
+        for _ in 0..count {
+            let hash = self.hash_one_midstate(self.nonce);
             // Bitcoin displays block hashes in reverse byte order (MSB is hash[31])
             let zbits = leading_zero_bits_be_rev(&hash);
             if zbits > self.best_bits {
                 self.best_bits = zbits;
                 self.best_hash = hash;
                 self.best_nonce = self.nonce;
-                self.record_flash = 16;
+                self.record_flash = 12;
+                new_record = true;
             }
-            self.last_hash = hash;
+            last = hash;
             self.nonce = self.nonce.wrapping_add(1);
-            self.total_hashes = self.total_hashes.saturating_add(1);
-            self.window_hashes = self.window_hashes.saturating_add(1);
+            if self.nonce == 0 {
+                // Nonce wrapped 2^32: bump header timestamp and refresh midstate tail
+                let ts = u32::from_le_bytes([
+                    self.tail[4],
+                    self.tail[5],
+                    self.tail[6],
+                    self.tail[7],
+                ])
+                .wrapping_add(1);
+                self.tail[4..8].copy_from_slice(&ts.to_le_bytes());
+                self.header[68..72].copy_from_slice(&ts.to_le_bytes());
+            }
         }
+        self.last_hash = last;
+        self.total_hashes = self.total_hashes.saturating_add(u64::from(count));
+        self.window_hashes = self.window_hashes.saturating_add(u64::from(count));
+        new_record
     }
 
+    /// Manual pickaxe swing (`OK` / Morse key): instant extra burst + sparks!
     pub fn on_boost(&mut self) -> GameStep {
-        self.swing_ttl = 6;
-        self.mine_batch(BOOST_HASHES);
+        self.swing_ttl = 5;
+        let burst = self.slice_hashes.clamp(64, 4_096);
+        self.mine_batch(burst);
         GameStep {
             redraw: true,
             exit: false,
@@ -130,8 +187,12 @@ impl TinyMiner {
         self.best_hash = [0u8; 32];
         self.best_nonce = 0;
         self.record_flash = 0;
+        self.rate_hps = 0;
         self.window_hashes = 0;
         self.window_start_us = Some(now_us);
+        self.last_tick_us = Some(now_us);
+        self.last_redraw_us = Some(now_us);
+        self.just_redrew = true;
         self.mine_batch(4);
         GameStep {
             redraw: true,
@@ -142,36 +203,67 @@ impl TinyMiner {
     pub fn tick(&mut self, now_us: u64) -> GameStep {
         let Some(last) = self.last_tick_us else {
             self.last_tick_us = Some(now_us);
+            self.last_redraw_us = Some(now_us);
             self.window_start_us = Some(now_us);
             return GameStep::default();
         };
-        if now_us.saturating_sub(last) < FRAME_MICROS {
-            return GameStep::default();
-        }
+        let dt = now_us.saturating_sub(last);
         self.last_tick_us = Some(now_us);
-        self.tick_count = self.tick_count.wrapping_add(1);
-        if self.swing_ttl > 0 {
-            self.swing_ttl -= 1;
-        }
-        if self.record_flash > 0 {
-            self.record_flash -= 1;
-        }
 
-        self.mine_batch(HASHES_PER_TICK);
+        // Adapt slice size to saturate CPU within an 8..14 ms budget per tick.
+        // Skip the single tick right after an OLED flush so I2C transfer time doesn't skew sizing.
+        if !self.just_redrew && dt > 0 {
+            if dt < TARGET_SLICE_LO_US {
+                // Ramp quickly when way below budget, gently when close
+                let next = if dt < TARGET_SLICE_LO_US / 2 {
+                    self.slice_hashes.saturating_mul(2)
+                } else {
+                    self.slice_hashes.saturating_add((self.slice_hashes / 4).max(8))
+                };
+                self.slice_hashes = next.min(MAX_SLICE);
+            } else if dt > TARGET_SLICE_HI_US {
+                let next = if dt > TARGET_SLICE_HI_US * 2 {
+                    self.slice_hashes / 2
+                } else {
+                    self.slice_hashes.saturating_sub((self.slice_hashes / 4).max(8))
+                };
+                self.slice_hashes = next.max(MIN_SLICE);
+            }
+        }
+        self.just_redrew = false;
+
+        let new_record = self.mine_batch(self.slice_hashes);
 
         if let Some(ws) = self.window_start_us {
-            let dt = now_us.saturating_sub(ws);
-            if dt >= 500_000 {
-                self.rate_hps = ((u64::from(self.window_hashes) * 1_000_000) / dt) as u32;
+            let wdt = now_us.saturating_sub(ws);
+            if wdt >= RATE_WINDOW_US {
+                self.rate_hps = self.window_hashes.saturating_mul(1_000_000) / wdt;
                 self.window_hashes = 0;
                 self.window_start_us = Some(now_us);
             }
         }
 
-        GameStep {
-            redraw: true,
-            exit: false,
+        let due_redraw = self
+            .last_redraw_us
+            .is_none_or(|r| now_us.saturating_sub(r) >= REDRAW_INTERVAL_US);
+
+        if due_redraw || new_record {
+            self.last_redraw_us = Some(now_us);
+            self.just_redrew = true;
+            self.anim_frame = self.anim_frame.wrapping_add(1);
+            if self.swing_ttl > 0 {
+                self.swing_ttl -= 1;
+            }
+            if self.record_flash > 0 {
+                self.record_flash -= 1;
+            }
+            return GameStep {
+                redraw: true,
+                exit: false,
+            };
         }
+
+        GameStep::default()
     }
 
     pub fn render<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
@@ -191,19 +283,19 @@ impl TinyMiner {
             .alignment(Alignment::Right)
             .build();
 
-        // Top inverted header
+        // Top inverted header with adaptive H/s / kH/s / MH/s readout
         let _ = Rectangle::new(Point::new(0, 0), Size::new(SCREEN_W as u32, 11))
             .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
             .draw(display);
         let _ = Text::with_text_style("TINY MINER", Point::new(2, 2), inv_small, left_ts)
             .draw(display);
         let mut hps = String::<14>::new();
-        let _ = write!(&mut hps, "{} H/s", self.rate_hps);
+        format_rate(&mut hps, self.rate_hps);
         let _ = Text::with_text_style(hps.as_str(), Point::new(SCREEN_W - 2, 2), inv_small, right_ts)
             .draw(display);
 
         // Left side: Animated pixel pickaxe striking a Bitcoin ore block!
-        let strike = self.swing_ttl > 0 || (self.tick_count / 6) % 2 == 1;
+        let strike = self.swing_ttl > 0 || (self.anim_frame % 2) == 1;
         if strike {
             draw_bitmap(display, 5, 16, 13, &SPRITE_PICK_DN, BinaryColor::On);
         } else {
@@ -216,9 +308,9 @@ impl TinyMiner {
             draw_pixel(display, 23, 27, BinaryColor::On);
         }
 
-        // Right side: Best Leading-Zero Bits + Hash Count + Live SHA256d Hex
+        // Right side: Best Leading-Zero Bits + Compact Hash Count + Live SHA256d Hex
         let mut best_s = String::<18>::new();
-        if self.record_flash > 0 && (self.record_flash / 2) % 2 == 0 {
+        if self.record_flash > 0 && (self.record_flash % 2) == 0 {
             let _ = write!(&mut best_s, "!NEW BEST {:02}b!", self.best_bits);
         } else {
             let _ = write!(&mut best_s, "BEST: {:02} zero-b", self.best_bits);
@@ -227,7 +319,7 @@ impl TinyMiner {
             .draw(display);
 
         let mut total_s = String::<18>::new();
-        let _ = write!(&mut total_s, "HASH: {}", self.total_hashes);
+        format_total(&mut total_s, self.total_hashes);
         let _ = Text::with_text_style(total_s.as_str(), Point::new(34, 24), small, left_ts)
             .draw(display);
 
@@ -259,6 +351,34 @@ impl TinyMiner {
             .draw(display);
         let _ = Text::with_text_style("NEW>", Point::new(SCREEN_W - 1, 56), small, right_ts)
             .draw(display);
+    }
+}
+
+fn format_rate(out: &mut String<14>, hps: u64) {
+    if hps >= 1_000_000 {
+        let whole = hps / 1_000_000;
+        let frac = (hps % 1_000_000) / 10_000;
+        let _ = write!(out, "{whole}.{frac:02} MH/s");
+    } else if hps >= 1_000 {
+        let whole = hps / 1_000;
+        let frac = (hps % 1_000) / 100;
+        let _ = write!(out, "{whole}.{frac} kH/s");
+    } else {
+        let _ = write!(out, "{hps} H/s");
+    }
+}
+
+fn format_total(out: &mut String<18>, total: u64) {
+    if total >= 10_000_000 {
+        let whole = total / 1_000_000;
+        let frac = (total % 1_000_000) / 10_000;
+        let _ = write!(out, "HASH: {whole}.{frac:02}M");
+    } else if total >= 100_000 {
+        let whole = total / 1_000;
+        let frac = (total % 1_000) / 100;
+        let _ = write!(out, "HASH: {whole}.{frac}k");
+    } else {
+        let _ = write!(out, "HASH: {total}");
     }
 }
 
@@ -332,17 +452,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiny_miner_hashes_real_sha256d_and_finds_leading_zeros() {
+    fn midstate_matches_full_double_sha256_bit_for_bit() {
+        let ent = [0x42u8; 32];
+        let m = TinyMiner::new(&ent, 999_000);
+        for nonce in [0u32, 1, 42, 0xDEAD_BEEF, u32::MAX] {
+            let mut full = m.header;
+            full[76..80].copy_from_slice(&nonce.to_le_bytes());
+            let expected = Sha256::digest(Sha256::digest(full));
+            let actual = m.hash_one_midstate(nonce);
+            assert_eq!(actual.as_slice(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn tiny_miner_adapts_slice_and_resets_cleanly() {
         let ent = [0x42u8; 32];
         let mut m = TinyMiner::new(&ent, 0);
         assert_eq!(m.total_hashes(), 4);
+        let init_slice = m.slice_hashes;
+
+        // Fast ticks (2 ms apart) should ramp up slice_hashes automatically
+        let mut t = 100_000u64;
+        m.tick(t);
+        t += 2_000;
+        m.tick(t);
+        t += 2_000;
+        m.tick(t);
+        assert!(m.slice_hashes > init_slice);
+
         m.on_boost();
-        assert_eq!(m.total_hashes(), 4 + u64::from(BOOST_HASHES));
-        // Over 76 hashes, probability of >= 3 leading zero bits is > 99.99%
         assert!(m.best_bits() >= 1);
         assert_eq!(leading_zero_bits_be_rev(&[0u8; 32]), 256);
 
-        // Re-entering or resetting starts fresh from 0
+        // Resetting clears best_bits & total_hashes cleanly
         m.best_bits = 99;
         m.on_reset_block(&ent, 12345);
         assert!(m.best_bits() < 99);
