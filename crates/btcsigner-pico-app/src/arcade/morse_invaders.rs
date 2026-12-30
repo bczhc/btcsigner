@@ -58,7 +58,6 @@ pub struct MorseInvaders {
     combo: u32,
     kills: u32,
     lives: u8,
-    show_hints: bool,
     spawn_ticks: u16,
     tick_count: u32,
     last_tick_us: Option<u64>,
@@ -81,7 +80,6 @@ impl MorseInvaders {
             combo: 0,
             kills: 0,
             lives: 3,
-            show_hints: true,
             spawn_ticks: 10,
             tick_count: 0,
             last_tick_us: None,
@@ -134,13 +132,7 @@ impl MorseInvaders {
                     exit: false,
                 }
             }
-            Phase::Playing => {
-                self.show_hints = !self.show_hints;
-                GameStep {
-                    redraw: true,
-                    exit: false,
-                }
-            }
+            Phase::Playing => GameStep::default(),
         }
     }
 
@@ -238,8 +230,7 @@ impl MorseInvaders {
             });
             self.kills += 1;
             self.combo += 1;
-            let mult = if self.show_hints { 1 } else { 2 };
-            let pts = (10 + self.combo.min(10) * 2) * mult;
+            let pts = 10 + self.combo.min(10) * 2;
             self.score = self.score.saturating_add(pts);
             if self.score > self.high_score {
                 self.high_score = self.score;
@@ -380,13 +371,6 @@ impl MorseInvaders {
         }
     }
 
-    fn lowest_invader(&self) -> Option<&Invader> {
-        self.invaders
-            .iter()
-            .flatten()
-            .max_by_key(|inv| inv.y_fp)
-    }
-
     pub fn render<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         let _ = display.clear(BinaryColor::Off);
         let small = MonoTextStyle::new(&FONT_5X8, BinaryColor::On);
@@ -399,10 +383,6 @@ impl MorseInvaders {
         let center_ts = TextStyleBuilder::new()
             .baseline(Baseline::Top)
             .alignment(Alignment::Center)
-            .build();
-        let right_ts = TextStyleBuilder::new()
-            .baseline(Baseline::Top)
-            .alignment(Alignment::Right)
             .build();
 
         // Top HUD bar (y=0..9)
@@ -440,7 +420,7 @@ impl MorseInvaders {
             draw_bitmap(display, 89, 28 - bob, 13, &SPRITE_UFO, BinaryColor::On);
             let _ = Text::with_text_style("Tap Morse to ZAP!", Point::new(64, 30), small, center_ts)
                 .draw(display);
-            let _ = Text::with_text_style("OK:Hint  NXT:Clr", Point::new(64, 41), small, center_ts)
+            let _ = Text::with_text_style("NXT:Clear seq", Point::new(64, 41), small, center_ts)
                 .draw(display);
             let _ = Line::new(Point::new(0, 54), Point::new(SCREEN_W - 1, 54))
                 .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
@@ -477,7 +457,7 @@ impl MorseInvaders {
             }
         }
 
-        // Bottom console bar (y=55..63): live Morse buffer + optional target hint
+        // Bottom console bar (y=55..63): live Morse buffer only (no spoilers!)
         if self.phase == Phase::Playing {
             let mut left_s = String::<12>::new();
             if self.miss_flash > 0 {
@@ -491,30 +471,6 @@ impl MorseInvaders {
             }
             let _ = Text::with_text_style(left_s.as_str(), Point::new(1, 55), small, left_ts)
                 .draw(display);
-
-            if self.show_hints {
-                if let Some(lowest) = self.lowest_invader() {
-                    if let Some(code) = morse::encode(lowest.ch) {
-                        let mut h = String::<12>::new();
-                        let _ = write!(&mut h, "{}:{}", lowest.ch, code);
-                        let _ = Text::with_text_style(
-                            h.as_str(),
-                            Point::new(SCREEN_W - 1, 55),
-                            small,
-                            right_ts,
-                        )
-                        .draw(display);
-                    }
-                }
-            } else {
-                let _ = Text::with_text_style(
-                    "2x PRO",
-                    Point::new(SCREEN_W - 1, 55),
-                    small,
-                    right_ts,
-                )
-                .draw(display);
-            }
         } else {
             // Game Over overlay
             let _ = Rectangle::new(Point::new(20, 14), Size::new(88, 32))
