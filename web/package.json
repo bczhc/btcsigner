@@ -6,7 +6,7 @@
   "scripts": {
     "build:wasm": "cargo build --manifest-path ../Cargo.toml -p btcsigner-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/wasm ../target/wasm32-unknown-unknown/release/btcsigner_wasm.wasm",
     "dev": "vite",
-    "test:e2e": "npm run build:wasm && npm run build && node --test tests/e2e.mjs",
+    "test:e2e": "npm run build:wasm && npm run build && node --test tests/utils.test.mjs tests/e2e.mjs",
     "build": "vue-tsc --noEmit && vite build",
     "build:all": "pnpm run build:wasm && pnpm run build",
     "preview": "vite preview"

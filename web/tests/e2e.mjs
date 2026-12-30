@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, before, after } from 'node:test'
@@ -10,11 +11,87 @@ import { preview } from 'vite'
 
 import { buildTools, cliHex, fixture, signOnPico, wifs } from './pico.mjs'
 
+const GENESIS_MAINNET = '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f'
+const GENESIS_TESTNET4 = '00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043'
+
 const scratch = mkdtempSync(join(tmpdir(), 'btcsigner-test-'))
 const errors = []
-let server, browser, page, origin
+const mockEsplora = {
+  genesis: GENESIS_MAINNET,
+  txHex: new Map(),
+  txInfo: new Map(),
+  addressUtxos: new Map(),
+  broadcasts: [],
+  broadcastError: '',
+  requestCount: 0,
+}
+let server, mockServer, browser, page, origin, mockOrigin
 before(async () => {
   buildTools()
+  mockServer = createServer((req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return }
+    mockEsplora.requestCount += 1
+    const url = req.url || ''
+    if (req.method === 'GET' && url === '/block-height/0') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end(mockEsplora.genesis)
+      return
+    }
+    const txHexMatch = url.match(/^\/tx\/([0-9a-f]{64})\/hex$/)
+    if (req.method === 'GET' && txHexMatch) {
+      const hex = mockEsplora.txHex.get(txHexMatch[1])
+      if (hex) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end(hex)
+      } else {
+        res.writeHead(404, { 'Content-Type': 'text/plain' })
+        res.end('tx not found')
+      }
+      return
+    }
+    const txInfoMatch = url.match(/^\/tx\/([0-9a-f]{64})$/)
+    if (req.method === 'GET' && txInfoMatch) {
+      const info = mockEsplora.txInfo.get(txInfoMatch[1])
+      if (info) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(info))
+      } else {
+        res.writeHead(404, { 'Content-Type': 'text/plain' })
+        res.end('tx not found')
+      }
+      return
+    }
+    const utxoMatch = url.match(/^\/address\/([^/]+)\/utxo$/)
+    if (req.method === 'GET' && utxoMatch) {
+      const list = mockEsplora.addressUtxos.get(decodeURIComponent(utxoMatch[1])) ?? []
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(list))
+      return
+    }
+    if (req.method === 'POST' && url === '/tx') {
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        if (mockEsplora.broadcastError) {
+          res.writeHead(400, { 'Content-Type': 'text/plain' })
+          res.end(mockEsplora.broadcastError)
+          return
+        }
+        mockEsplora.broadcasts.push(body.trim())
+        const txid = createHash('sha256').update(Buffer.from(body.trim(), 'hex')).digest('hex')
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end(txid)
+      })
+      return
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' })
+    res.end('not found')
+  })
+  await new Promise(resolve => mockServer.listen(0, '127.0.0.1', resolve))
+  mockOrigin = 'http://127.0.0.1:' + mockServer.address().port
   server = await preview({ preview: { host: '127.0.0.1', port: 0 } })
   origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const executablePath = process.env.CHROMIUM_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined)
@@ -24,7 +101,7 @@ before(async () => {
   page.on('pageerror', e => errors.push(e.message))
   await page.context().route('**/*', route => {
     const url = new URL(route.request().url())
-    if (url.origin === origin) return route.continue()
+    if (url.origin === origin || url.origin === mockOrigin) return route.continue()
     errors.push('unexpected external request: ' + url.origin)
     return route.abort()
   })
@@ -32,6 +109,7 @@ before(async () => {
 after(async () => {
   await browser?.close()
   await server?.close()
+  await new Promise(resolve => mockServer?.close(resolve))
   rmSync(scratch, { recursive: true, force: true })
   assert.deepEqual(errors, [])
 })
@@ -625,4 +703,230 @@ test('phone-sized touch drag and keyboard reorder warn about SINGLE pairing', as
     await cdp.detach()
     await page.setViewportSize(oldSize)
   }
+})
+
+async function setApiUrl(url) {
+  const input = page.locator('.api-box input')
+  await input.fill(url)
+  await input.dispatchEvent('change')
+}
+
+async function clearDraft() {
+  const onDialog = d => d.accept()
+  page.on('dialog', onDialog)
+  try {
+    await button('新建').click()
+  } finally {
+    page.off('dialog', onDialog)
+  }
+}
+
+test('API network verification detects genesis mismatch and offline mode disables online controls', async () => {
+  await page.goto(origin)
+  await button('Mainnet').click()
+  await setApiUrl(mockOrigin)
+  mockEsplora.genesis = GENESIS_MAINNET
+  await button('检测').click()
+  await page.locator('.desktop-api-badge', { hasText: 'API ✓' }).waitFor()
+
+  mockEsplora.genesis = GENESIS_TESTNET4
+  await button('检测').click()
+  await page.locator('.desktop-api-badge', { hasText: 'API 跨网' }).waitFor()
+
+  // Toggle offline mode on -> online actions disabled, zero requests made.
+  const reqsBefore = mockEsplora.requestCount
+  await button('离线模式').click()
+  assert.ok(await button('检测').isDisabled())
+  assert.ok(await button('按地址查 UTXO').isDisabled())
+  assert.ok(await button('批量追加 txid:vout').isDisabled())
+  assert.equal(mockEsplora.requestCount, reqsBefore)
+
+  // Restore online mode and default API URL.
+  await button('离线模式 ✓').click()
+  assert.ok(await button('检测').isEnabled())
+  await button('默认').click()
+})
+
+test('Esplora single fetch, txid mismatch guard, batch dedup and address UTXO lookup', async () => {
+  const baseTx = fixture('01_basic')
+  const signedHex = cliHex(baseTx)
+  // Load signed hex via verify panel to read its canonical txid.
+  await page.goto(origin)
+  await button('Mainnet').click()
+  await setApiUrl(mockOrigin)
+  await clearDraft()
+  await raw().fill(signedHex)
+  const txid = (await page.locator('.col-right .kv-val-hash').innerText()).trim()
+  await raw().fill('')
+
+  mockEsplora.txHex.set(txid, signedHex)
+  const wrongTxid = 'ab'.repeat(32)
+  mockEsplora.txHex.set(wrongTxid, signedHex)
+
+  // 1. Single input fetch populates prevAmount & prevScriptPubKey.
+  await button('+ 手动输入').click()
+  const card = page.locator('#sec-inputs .item-card').first()
+  await card.locator('.field').filter({ hasText: 'Outpoint TXID' }).locator('input').fill(txid)
+  await card.locator('.field').filter({ hasText: 'Vout' }).locator('input').fill('0')
+  await card.getByRole('button', { name: '拉取链上数据' }).click()
+  await assert.doesNotReject(() =>
+    page.waitForFunction(
+      expected => document.querySelector('#sec-inputs .item-card .grid-2 input')?.value === expected,
+      String(baseTx.out[0].amount),
+    ),
+  )
+
+  // 2. API returning a transaction with mismatched txid is rejected safely.
+  await card.locator('.field').filter({ hasText: 'Outpoint TXID' }).locator('input').fill(wrongTxid)
+  await card.getByRole('button', { name: '拉取链上数据' }).click()
+  await card.locator('.alert-danger').filter({ hasText: 'txid 不匹配' }).waitFor()
+
+  // Restore valid txid on input #0 for dedup test.
+  await card.locator('.field').filter({ hasText: 'Outpoint TXID' }).locator('input').fill(txid)
+
+  // 3. Batch append skips duplicate (vout 0) and appends new vout 1.
+  await button('批量追加 txid:vout').click()
+  await page.locator('.modal-card textarea').fill(`# comment\n${txid}:0\n${txid}:1\n`)
+  await button('拉取并追加').click()
+  await page.locator('.modal-card').waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#sec-inputs .item-card').count(), 2)
+
+  // 4. Address UTXO lookup modal appends selected UTXO (vout 2).
+  const targetAddr = 'bc1qs7jj09npckj66wmmae5rl6davptpe6tuyjzkf5'
+  mockEsplora.addressUtxos.set(targetAddr, [
+    { txid, vout: 1, value: baseTx.out[1].amount, status: { confirmed: true, block_height: 800000 } },
+    { txid, vout: 2, value: baseTx.out[2].amount, status: { confirmed: false } },
+  ])
+  await button('按地址查 UTXO').click()
+  await page.locator('.modal-card input.input').fill(targetAddr)
+  await button('查询').click()
+  await page.locator('.modal-card').getByText('共 2 个 UTXO').waitFor()
+  await button('追加已选 UTXO').click()
+  await page.locator('.modal-card').waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#sec-inputs .item-card').count(), 3)
+  await button('默认').click()
+})
+
+test('ImportModal supports raw hex and TXID fetch with or without prevouts for RBF', async () => {
+  const baseTx = fixture('01_basic')
+  const signedHex = cliHex(baseTx)
+  await page.goto(origin)
+  await button('Mainnet').click()
+  await setApiUrl(mockOrigin)
+  await clearDraft()
+
+  // 1. Import raw hex -> 解码核对
+  await button('导入').click()
+  await page.locator('.modal-card .tabs button', { hasText: '原始 Hex' }).click()
+  await page.locator('.modal-card textarea').fill(signedHex)
+  await page.locator('.modal-card .modal-footer').getByRole('button', { name: '解码核对' }).click()
+  await page.locator('.modal-card').waitFor({ state: 'hidden' })
+  await page.locator('.col-right .kv-val-hash').waitFor()
+  const txid = (await page.locator('.col-right .kv-val-hash').innerText()).trim()
+
+  mockEsplora.txHex.set(txid, signedHex)
+  mockEsplora.txInfo.set(txid, {
+    txid,
+    vin: [{
+      txid: baseTx.in[0].outpointTxId,
+      vout: baseTx.in[0].outpointIndex,
+      prevout: {
+        scriptpubkey: baseTx.in[0].prevScriptPubKey,
+        value: baseTx.in[0].prevAmount,
+      },
+    }],
+  })
+
+  // 2. Import from TXID with fetchPrevouts=true -> strips witness & populates prevout for RBF.
+  await button('导入').click()
+  await page.locator('.modal-card .tabs button', { hasText: '从 TXID 拉取' }).click()
+  await page.locator('.modal-card input.input').fill(txid)
+  await page.locator('.modal-card .modal-footer').getByRole('button', { name: '载入编辑器' }).click()
+  await page.locator('.modal-card').waitFor({ state: 'hidden' })
+  const rbfDraft = await exported()
+  assert.equal(rbfDraft.in[0].prevAmount, baseTx.in[0].prevAmount)
+  assert.equal(rbfDraft.in[0].prevScriptPubKey, baseTx.in[0].prevScriptPubKey)
+  assert.deepEqual(rbfDraft.in[0].witness, [])
+
+  // 3. Import from TXID with fetchPrevouts=false -> preserves signed witness.
+  await button('导入').click()
+  await page.locator('.modal-card .tabs button', { hasText: '从 TXID 拉取' }).click()
+  await page.locator('.modal-card input.input').fill(txid)
+  await page.locator('.modal-card input[type="checkbox"]').uncheck()
+  await page.locator('.modal-card .modal-footer').getByRole('button', { name: '载入编辑器' }).click()
+  await page.locator('.modal-card').waitFor({ state: 'hidden' })
+  const rawDraft = await exported()
+  assert.equal(rawDraft.in[0].witness.length, 2)
+  await button('默认').click()
+})
+
+test('Broadcast honors mainnet confirmation, handles HTTP errors and allows empty-draft broadcast', async () => {
+  const tx = fixture('01_basic')
+  const signedHex = cliHex(tx)
+  await load(tx, 'Mainnet')
+  await setApiUrl(mockOrigin)
+  await raw().fill(signedHex)
+  await page.getByText(/与草稿一致/).waitFor()
+
+  mockEsplora.broadcasts.length = 0
+  mockEsplora.broadcastError = ''
+
+  // Dismissing mainnet confirm must NOT POST.
+  page.once('dialog', d => d.dismiss())
+  await button('一键广播到 mainnet').click()
+  assert.equal(mockEsplora.broadcasts.length, 0)
+
+  // Accepting mainnet confirm POSTs the exact signed hex.
+  page.once('dialog', d => d.accept())
+  await button('一键广播到 mainnet').click()
+  await page.locator('.col-right .alert-success').filter({ hasText: '广播成功' }).waitFor()
+  assert.deepEqual(mockEsplora.broadcasts, [signedHex])
+
+  // Broadcast error surfaces clearly.
+  mockEsplora.broadcastError = 'min relay fee not met'
+  page.once('dialog', d => d.accept())
+  await button('一键广播到 mainnet').click()
+  await page.locator('.col-right .alert-danger').filter({ hasText: 'min relay fee not met' }).waitFor()
+
+  // Standalone empty-draft decode & direct broadcast on Testnet4 (no confirm dialog).
+  mockEsplora.broadcastError = ''
+  mockEsplora.broadcasts.length = 0
+  await button('Testnet4').click()
+  await setApiUrl(mockOrigin)
+  await clearDraft()
+  await raw().fill(signedHex)
+  await page.getByText(/没有可用草稿/).waitFor()
+  await button('一键广播到 testnet4').click()
+  await page.locator('.col-right .alert-success').filter({ hasText: '广播成功' }).waitFor()
+  assert.deepEqual(mockEsplora.broadcasts, [signedHex])
+  await button('默认').click()
+  await button('Mainnet').click()
+  await button('默认').click()
+})
+
+test('ScriptAddressModal list/text sync, cold QR SVG and arithmetic amount / auto-change', async () => {
+  await page.goto(origin)
+  await button('Mainnet').click()
+  await clearDraft()
+
+  // 1. Script builder text -> list bidirectional sync -> insert P2WSH output.
+  await button('脚本构造').click()
+  await page.locator('.modal-card .tabs button', { hasText: '脚本源码' }).click()
+  await page.locator('.modal-card textarea').fill('144\nOP_CHECKSEQUENCEVERIFY\nOP_DROP\nOP_TRUE')
+  await page.locator('.modal-card .tabs button', { hasText: '指令列表' }).click()
+  assert.equal(await page.locator('.modal-card .script-step-row').count(), 4)
+  await page.locator('.modal-card').getByRole('button', { name: '填入输出' }).last().click()
+  assert.equal(await page.locator('#sec-outputs .item-card').count(), 1)
+
+  // 2. Arithmetic amount expression evaluates & commits on blur, and cold QR renders SVG.
+  const tx = fixture('01_basic')
+  await load(tx, 'Mainnet')
+  const amtInput = page.locator('#sec-outputs .item-card').first()
+    .locator('.field').filter({ hasText: '金额 (sat)' }).locator('input')
+  await amtInput.fill('50000 - 1000')
+  await amtInput.blur()
+  assert.equal(await amtInput.inputValue(), '49000')
+
+  await button('二维码').click()
+  await page.locator('.qr-box svg').waitFor()
 })

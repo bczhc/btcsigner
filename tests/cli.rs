@@ -1,6 +1,9 @@
 use std::{
-    io::Write,
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
     process::{Command, Output, Stdio},
+    thread,
 };
 
 fn sign(json: &str, args: &[&str]) -> Output {
@@ -101,4 +104,294 @@ fn recover_demo_wallet_from_entropy_and_compare_all_three_scripts() {
     for input in draft.input {
         assert!(addresses.contains(input.prev_script_pub_key.as_deref().unwrap()));
     }
+}
+
+#[test]
+fn cli_key_file_sighash_out_abort_and_warnings() {
+    let dir = std::env::temp_dir().join(format!("btcsigner-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let wif = include_str!("../crates/pico-sim/demos/README.md")
+        .split("WIF: `")
+        .nth(1)
+        .unwrap()
+        .split('`')
+        .next()
+        .unwrap();
+    let key_file = dir.join("keys.txt");
+    fs::write(&key_file, format!("\n  {wif}  \n")).unwrap();
+
+    let mut warnings_draft: btcsigner_core::model::TxJson =
+        serde_json::from_str(include_str!("../crates/pico-sim/demos/06_warnings.json")).unwrap();
+    warnings_draft.lock_time = 850_000;
+    let draft_file = dir.join("warn.json");
+    fs::write(&draft_file, warnings_draft.to_pretty_json().unwrap()).unwrap();
+
+    // Without --yes, replying "n" aborts without signing.
+    let mut abort_child = Command::new(env!("CARGO_BIN_EXE_btcsigner"))
+        .arg(&draft_file)
+        .args(["--key-file", key_file.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    abort_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"n\n")
+        .unwrap();
+    let abort_out = abort_child.wait_with_output().unwrap();
+    assert!(abort_out.status.success());
+    let abort_text = String::from_utf8(abort_out.stdout).unwrap();
+    assert!(abort_text.contains("aborted."));
+    assert!(!abort_text.contains("--- signed transaction"));
+    assert!(abort_text.contains("High fee:"));
+    assert!(abort_text.contains("P2A"));
+    assert!(abort_text.contains("BURNS BTC"));
+    assert!(abort_text.contains("non-zero lockTime (850000)"));
+    assert!(abort_text.contains("non-SIGHASH_ALL"));
+
+    // --sighash allacp + --out writes signed tx hex to disk.
+    let out_file = dir.join("signed.hex");
+    let mut basic: btcsigner_core::model::TxJson =
+        serde_json::from_str(include_str!("../crates/pico-sim/demos/01_basic.json")).unwrap();
+    let basic_file = dir.join("basic.json");
+    fs::write(&basic_file, basic.to_minified_json().unwrap()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_btcsigner"))
+        .arg(&basic_file)
+        .args([
+            "--yes",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--sighash",
+            "allacp",
+            "--out",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hex = fs::read_to_string(&out_file).unwrap();
+    let tx: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&btcsigner_core::parse_hex(hex.trim()).unwrap()).unwrap();
+    basic.input[0].sighash = Some(0x81);
+    assert!(
+        btcsigner_core::verify::audit_transaction(&basic, &tx)
+            .unwrap()
+            .is_empty()
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hdaddr_bip39_and_keygen_binaries() {
+    // 1. hdaddr mainnet vector + testnet4 + --salt divergence
+    let mnemonic =
+        "surface weapon asthma number repeat organ sign human rebel combine wheel paper";
+    let main_out = Command::new(env!("CARGO_BIN_EXE_hdaddr"))
+        .arg(mnemonic)
+        .output()
+        .unwrap();
+    assert!(main_out.status.success());
+    let main_txt = String::from_utf8(main_out.stdout).unwrap();
+    assert!(main_txt.contains("KyPC9pbANsGGWpzuT2rESuX1KaKy2q7CgCdhvkKJaXhkuBmLZpUo"));
+    assert!(main_txt.contains("bc1qs7jj09npckj66wmmae5rl6davptpe6tuyjzkf5"));
+
+    let t4_out = Command::new(env!("CARGO_BIN_EXE_hdaddr"))
+        .args([mnemonic, "--network", "testnet4", "--salt", "my-pass"])
+        .output()
+        .unwrap();
+    assert!(t4_out.status.success());
+    let t4_txt = String::from_utf8(t4_out.stdout).unwrap();
+    assert!(t4_txt.contains("m/84'/1'/0'/0/0"));
+    assert!(t4_txt.contains("tb1q"));
+
+    // 2. bip39 seed official vector, 24-word generation, and invalid checksum rejection
+    let seed_out = Command::new(env!("CARGO_BIN_EXE_bip39"))
+        .args([
+            "seed",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "--passphrase",
+            "TREZOR",
+        ])
+        .output()
+        .unwrap();
+    assert!(seed_out.status.success());
+    assert!(
+        String::from_utf8(seed_out.stdout)
+            .unwrap()
+            .contains("c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04")
+    );
+
+    let new24 = Command::new(env!("CARGO_BIN_EXE_bip39"))
+        .args(["new", "--words", "24"])
+        .output()
+        .unwrap();
+    assert!(new24.status.success());
+    let phrase24 = String::from_utf8(new24.stdout)
+        .unwrap()
+        .split("mnemonic: ")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(phrase24.split_whitespace().count(), 24);
+    let chk24 = Command::new(env!("CARGO_BIN_EXE_bip39"))
+        .args(["check", &phrase24])
+        .output()
+        .unwrap();
+    assert!(chk24.status.success());
+
+    let bad_chk = Command::new(env!("CARGO_BIN_EXE_bip39"))
+        .args([
+            "check",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success());
+
+    // 3. keygen produces a valid 12-word mnemonic whose addresses match seed2addr
+    let mut kg = Command::new(env!("CARGO_BIN_EXE_keygen"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    kg.stdin
+        .take()
+        .unwrap()
+        .write_all(b"deterministic test keyboard entropy 12345\n")
+        .unwrap();
+    let kg_out = kg.wait_with_output().unwrap();
+    assert!(kg_out.status.success());
+    let kg_txt = String::from_utf8(kg_out.stdout).unwrap();
+    let kg_mnemonic = kg_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("mnemonic: "))
+        .unwrap()
+        .trim();
+    let kg_p2wpkh = kg_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("P2WPKH: "))
+        .unwrap()
+        .trim();
+    let kg_p2tr = kg_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("P2TR:"))
+        .unwrap()
+        .trim();
+
+    let s2a = Command::new(env!("CARGO_BIN_EXE_seed2addr"))
+        .arg(kg_mnemonic)
+        .output()
+        .unwrap();
+    assert!(s2a.status.success());
+    let s2a_txt = String::from_utf8(s2a.stdout).unwrap();
+    assert!(s2a_txt.contains(kg_p2wpkh));
+    assert!(s2a_txt.contains(kg_p2tr));
+}
+
+#[test]
+fn utxo2json_fetches_from_mock_esplora_and_rejects_bad_inputs() {
+    // Build a real transaction to serve from our mock Esplora server.
+    let draft: btcsigner_core::model::TxJson =
+        serde_json::from_str(include_str!("../crates/pico-sim/demos/01_basic.json")).unwrap();
+    let tx = draft.to_transaction().unwrap();
+    let txid = tx.compute_txid().to_string();
+    let tx_hex = btcsigner_core::encode_hex(&bitcoin::consensus::encode::serialize(&tx));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected_path = format!("/tx/{txid}/hex");
+    let served_hex = tx_hex.clone();
+
+    let handle = thread::spawn(move || {
+        // Serve up to 3 requests (2 valid UTXOs + 1 out-of-range vout check)
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 1024];
+            let n = stream.read(&mut req).unwrap_or(0);
+            let head = String::from_utf8_lossy(&req[..n]);
+            let path = head.split_whitespace().nth(1).unwrap_or("");
+            let resp = if path == expected_path {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    served_hex.len(),
+                    served_hex
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+                    .to_string()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("btcsigner-utxo2json-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let utxos_file = dir.join("utxos.txt");
+    let out_file = dir.join("unsigned.json");
+    fs::write(
+        &utxos_file,
+        format!("# comment line\n\n{txid}:0\n  {txid}:1  \n"),
+    )
+    .unwrap();
+
+    let base_url = format!("http://{addr}");
+    let run_u2j = |input: &std::path::Path, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_utxo2json"))
+            .arg(input)
+            .args(["--base-url", &base_url])
+            .args(extra)
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
+            .output()
+            .unwrap()
+    };
+
+    let ok = run_u2j(&utxos_file, &["--out", out_file.to_str().unwrap()]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    let built: btcsigner_core::model::TxJson =
+        serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(built.input.len(), 2);
+    assert_eq!(built.input[0].outpoint_tx_id, txid);
+    assert_eq!(built.input[0].prev_amount, Some(draft.out[0].amount));
+    assert_eq!(
+        built.input[0].prev_script_pub_key.as_deref(),
+        Some(draft.out[0].script_pub_key.as_str())
+    );
+    assert_eq!(built.input[1].outpoint_index, 1);
+    assert_eq!(built.input[1].prev_amount, Some(draft.out[1].amount));
+
+    // Out-of-range vout fails cleanly.
+    let bad_vout = dir.join("bad_vout.txt");
+    fs::write(&bad_vout, format!("{txid}:99\n")).unwrap();
+    let err = run_u2j(&bad_vout, &[]);
+    assert!(!err.status.success());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("vout out of range"));
+
+    // Malformed line fails before network call.
+    let bad_fmt = dir.join("bad_fmt.txt");
+    fs::write(&bad_fmt, "not-a-valid-outpoint\n").unwrap();
+    let err = run_u2j(&bad_fmt, &[]);
+    assert!(!err.status.success());
+
+    handle.join().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
 }
