@@ -24,6 +24,36 @@ fn expect_display(app: &App, title: &str, badge: &str, body: impl FnOnce(&mut Ol
 }
 
 #[test]
+fn path_review_aligns_types_and_preserves_the_full_shared_suffix() {
+    let mut store = MemStore::new();
+    let mut app = App::new(&[abandon_indices()]);
+    let review = |app: &mut App, store: &mut MemStore| {
+        app.open_paths();
+        for _ in 0..3 {
+            app.handle_next(store);
+        }
+        app.handle_ok(store);
+    };
+    review(&mut app, &mut store);
+    expect_display(&app, "KEY 1 APPLY?", "MAIN", |fb| {
+        ui::text_small(fb, "P2WPKH m/84'/0'/0'/0/0", 1, 14);
+        ui::text_small(fb, "P2TR   m/86'/0'/0'/0/0", 1, 27);
+        ui::text_small(fb, "P2PKH  m/44'/0'/0'/0/0", 1, 40);
+    });
+
+    app.network = Network::Testnet4;
+    app.keys[0].path = Coordinates::new(2147483647, true, 2147483647).unwrap();
+    review(&mut app, &mut store);
+    expect_display(&app, "KEY 1 APPLY?", "TEST4", |fb| {
+        ui::text_small(fb, "P2WPKH m/84'/1'", 1, 12);
+        ui::text_small(fb, "P2TR   m/86'/1'", 1, 20);
+        ui::text_small(fb, "P2PKH  m/44'/1'", 1, 28);
+        ui::text_small_center(fb, "+ shared suffix", 37);
+        ui::text_small_center(fb, "/2147483647'/1/2147483647", 45);
+    });
+}
+
+#[test]
 fn generated_paper_backup_recovers_the_displayed_address_after_reboot() {
     // Synthetic ROSC bytes 0..9, five ADC rounds, 32 timed edges. Independent Python
     // hashlib/struct calculation yields entropy 83c70435b691e6b754ae70b79ba7ba9e.

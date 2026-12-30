@@ -128,17 +128,21 @@ fn numerical_limits_never_roll_over_or_set_the_hardened_bit() {
     for ch in "2147483648".chars() {
         app.editor.morse(morse::encode(ch).unwrap());
     }
-    app.handle_ok(&mut store);
-    assert_eq!(app.ui(), Ui::PathEdit);
-    app.editor.morse("----");
+    // The over-limit 8 is ignored. The next 7 still completes the maximum value.
     app.editor.morse(morse::encode('7').unwrap());
-    app.handle_next(&mut store);
     app.handle_ok(&mut store);
     assert_eq!(app.ui(), Ui::PathMenu);
-    for _ in 0..3 {
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    for ch in "12".chars() {
+        app.editor.morse(morse::encode(ch).unwrap());
+    }
+    app.handle_ok(&mut store);
+    assert_eq!(app.ui(), Ui::PathMenu);
+    for _ in 0..2 {
         app.handle_next(&mut store);
     }
     app.handle_ok(&mut store);
     app.handle_ok(&mut store);
-    assert_eq!(app.keys[0].path, standard(MAX_CHILD, false, 0));
+    assert_eq!(app.keys[0].path, standard(MAX_CHILD, true, 0));
 }

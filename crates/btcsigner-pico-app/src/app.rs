@@ -1182,6 +1182,8 @@ impl App {
             Ui::Arcade => self.arcade.cursor > 0,
             Ui::Keys => self.key_cursor > 0,
             Ui::KeyOptions => self.option_cursor > 0,
+            Ui::PathMenu => self.editor.row > 0,
+            Ui::KeyFields => self.key_info_kind > 0,
             Ui::KeyDetail => {
                 self.keys
                     .get(self.key_cursor)
@@ -1204,6 +1206,8 @@ impl App {
             Ui::Arcade => self.arcade.cursor + 1 < ARCADE_ITEMS,
             Ui::Keys => self.key_cursor < self.keys.len(),
             Ui::KeyOptions => self.option_cursor + 1 < KEY_OPTIONS.len(),
+            Ui::PathMenu => self.editor.row < paths::REVIEW,
+            Ui::KeyFields => self.key_info_kind + 1 < self.key_fields().len(),
             Ui::KeyDetail => {
                 self.keys
                     .get(self.key_cursor)
@@ -2613,14 +2617,10 @@ impl App {
     // A short NEXT can arrive before Morse Gap elapses. Commit the preceding
     // character first. The keyer's later space events then see an empty sequence.
     fn finish_text_char(&mut self) {
-        if self.ui == Ui::PathEdit && !self.seq.is_empty() {
-            self.editor.morse(if self.seq_overflow {
-                "?"
-            } else {
-                self.seq.as_str()
-            });
-        } else if !self.seq_overflow && !self.seq.is_empty() {
-            if self.ui == Ui::EditMemo {
+        if !self.seq_overflow && !self.seq.is_empty() {
+            if self.ui == Ui::PathEdit {
+                self.editor.morse(self.seq.as_str());
+            } else if self.ui == Ui::EditMemo {
                 self.text_case.apply(&mut self.pending_memo, self.seq.as_str());
             } else {
                 self.text_case.apply(&mut self.passphrase, self.seq.as_str());
@@ -5071,7 +5071,30 @@ mod tests {
         assert_eq!(app.ui(), Ui::Tools);
         assert_eq!(app.tools_cursor, 5);
 
-        // 6. Hold NEXT on KeyConfirm (delete key) -> fires ONCE only, NEVER repeats to delete!
+        // Hold through both ends of each key submenu. BACK must stop before exiting.
+        app.unlock_key_direct(0, "").unwrap();
+        app.open_paths();
+        let t = hold_btn(&mut app, &mut store, false, true, t, 1_000);
+        assert_eq!(app.ui(), Ui::PathMenu);
+        assert_eq!(app.editor.row, paths::REVIEW);
+        let mut t = hold_btn(&mut app, &mut store, true, false, t, 1_000);
+        assert_eq!(app.ui(), Ui::PathMenu);
+        assert_eq!(app.editor.row, 0);
+        app.handle_back();
+        for kind in 0..3 {
+            app.key_menu_cursor = kind;
+            app.handle_ok(&mut store);
+            t = hold_btn(&mut app, &mut store, false, true, t, 1_000);
+            assert_eq!(app.ui(), Ui::KeyFields);
+            assert_eq!(app.key_info_kind, app.key_fields().len() - 1);
+            t = hold_btn(&mut app, &mut store, true, false, t, 1_000);
+            assert_eq!(app.ui(), Ui::KeyFields);
+            assert_eq!(app.key_info_kind, 0);
+            app.handle_back();
+            assert_eq!(app.ui(), Ui::KeyDetail);
+        }
+
+        // Hold NEXT on KeyConfirm (delete key) -> fires ONCE only, NEVER repeats to delete!
         app.key_cursor = 0;
         app.confirm_count = 3;
         app.ui = Ui::KeyConfirm;

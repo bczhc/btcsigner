@@ -3,14 +3,14 @@ use super::*;
 use btcsigner_core::derivation::{Coordinates, MAX_CHILD};
 
 const LABELS: [&str; 3] = ["Account", "Change", "Index"];
+pub(super) const REVIEW: usize = LABELS.len();
 
 #[derive(Default)]
 pub(super) struct Editor {
-    row: usize,
+    pub(super) row: usize,
     values: [u32; 3],
     number: u32,
     typing: bool,
-    invalid: bool,
 }
 
 impl Editor {
@@ -26,28 +26,22 @@ impl Editor {
     pub(super) fn morse(&mut self, seq: &str) {
         let digit = match seq {
             "----" => {
-                if !self.invalid {
-                    self.number /= 10;
-                }
-                self.invalid = false;
+                self.number /= 10;
                 self.typing = true;
                 return;
             }
             "........" => {
                 self.number = 0;
                 self.typing = false;
-                self.invalid = false;
                 return;
             }
             _ => morse::lookup(seq).and_then(|c| c.to_digit(10)),
         };
         let base = if self.typing { self.number } else { 0 };
         let n = digit.and_then(|d| base.checked_mul(10)?.checked_add(d));
-        if let Some(n) = n.filter(|&n| n <= self.limit() && !self.invalid) {
+        if let Some(n) = n.filter(|&n| n <= self.limit()) {
             self.number = n;
             self.typing = true;
-        } else {
-            self.invalid = true;
         }
     }
 }
@@ -75,7 +69,7 @@ impl App {
         match self.ui {
             Ui::PathMenu => {
                 if next {
-                    e.row = (e.row + 1).min(3);
+                    e.row = (e.row + 1).min(REVIEW);
                 } else if e.row == 0 {
                     self.ui = Ui::KeyDetail;
                 } else {
@@ -84,7 +78,6 @@ impl App {
             }
             Ui::PathEdit if self.seq.is_empty() && !self.morse_keyer.is_key_on() => {
                 e.typing = false;
-                e.invalid = false;
                 let step = match held_us {
                     0..=1_499_999 => 1,
                     1_500_000..=2_999_999 => 10,
@@ -104,16 +97,15 @@ impl App {
     pub(super) fn path_ok(&mut self, store: &mut dyn KeyStore) {
         match self.ui {
             Ui::PathMenu => match self.editor.row {
-                3 => self.ui = Ui::PathConfirm,
+                REVIEW => self.ui = Ui::PathConfirm,
                 i => {
                     self.reset_morse_decoder();
                     self.editor.number = self.editor.values[i];
                     self.editor.typing = false;
-                    self.editor.invalid = false;
                     self.ui = Ui::PathEdit;
                 }
             },
-            Ui::PathEdit if self.text_ready() && !self.editor.invalid => {
+            Ui::PathEdit if self.text_ready() => {
                 self.editor.values[self.editor.row] = self.editor.number;
                 self.reset_morse_decoder();
                 self.ui = Ui::PathMenu;
@@ -154,10 +146,10 @@ impl App {
             Ui::PathMenu => {
                 ui::begin_frame(d, &title, self.net_badge());
                 let start = e.row.saturating_sub(2);
-                for i in start..(start + 3).min(4) {
+                for i in start..(start + 3).min(REVIEW + 1) {
                     let mut num = String::<12>::new();
                     let (label, value) = match i {
-                        3 => ("Review", "Paths >"),
+                        REVIEW => ("Review", "Paths >"),
                         1 => (
                             "Change",
                             if e.values[1] == 0 {
@@ -177,8 +169,8 @@ impl App {
                 ui::draw_footer(
                     d,
                     back,
-                    if e.row == 3 { "REVIEW" } else { "EDIT" },
-                    if e.row < 3 { "DOWN>" } else { "" },
+                    if e.row == REVIEW { "REVIEW" } else { "EDIT" },
+                    if e.row < REVIEW { "DOWN>" } else { "" },
                 );
             }
             Ui::PathEdit => {
@@ -186,9 +178,7 @@ impl App {
                 let mut num = String::<12>::new();
                 let _ = write!(num, "{}", e.number);
                 ui::text_hero_center(d, &num, 16);
-                let hint = if e.invalid {
-                    "Invalid / ---- undo"
-                } else if !self.seq.is_empty() {
+                let hint = if !self.seq.is_empty() {
                     self.seq.as_str()
                 } else if e.row == 1 {
                     if e.number == 0 { "Receive" } else { "Change" }
@@ -204,29 +194,26 @@ impl App {
                 ui::begin_frame(d, &header, self.net_badge());
                 let c = e.path();
                 let mut path = String::<40>::new();
-                let _ = write!(path, "{}", c.path(self.network, Purpose::Segwit));
-                if path.len() <= 25 {
-                    for (i, p) in Purpose::ALL.into_iter().enumerate() {
-                        path.clear();
-                        let _ = write!(path, "{}", c.path(self.network, p));
-                        ui::text_small(d, &path, 1, 14 + i as i32 * 13);
-                    }
-                } else {
-                    // Show the shared suffix separately, never truncate long coordinates.
-                    ui::text_small_center(d, "m / 84' | 86' | 44'", 14);
+                for (i, purpose) in Purpose::ALL.into_iter().enumerate() {
                     path.clear();
-                    let _ = write!(
-                        path,
-                        "/{}'/{}'",
-                        u8::from(self.network != Network::Bitcoin),
-                        c.account()
-                    );
-                    ui::text_body_center(d, &path, 26);
-                    path.clear();
-                    let _ = write!(path, "/{}/{}", c.change() as u8, c.index());
-                    ui::text_body_center(d, &path, 39);
+                    let _ = write!(path, "{}", c.path(self.network, purpose));
+                    // 25 columns: six for the address type, a gap, then 18 for the path.
+                    let (y, shown) = if path.len() <= 18 {
+                        (14 + i as i32 * 13, path.as_str())
+                    } else {
+                        // Split after coin type. The common tail fits even at both maxima.
+                        let (prefix, tail) =
+                            path.split_at(path.match_indices('/').nth(2).unwrap().0);
+                        if i == 0 {
+                            ui::text_small_center(d, "+ shared suffix", 37);
+                            ui::text_small_center(d, tail, 45);
+                        }
+                        (12 + i as i32 * 8, prefix)
+                    };
+                    ui::text_small(d, purpose.name(), 1, y);
+                    ui::text_small(d, shown, 36, y);
                 }
-                let changed = self.keys[self.key_cursor].path != e.path();
+                let changed = self.keys[self.key_cursor].path != c;
                 ui::draw_footer(d, "<BACK", if changed { "APPLY" } else { "CLOSE" }, "");
             }
             _ => {}
