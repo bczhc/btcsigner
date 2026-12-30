@@ -72,7 +72,7 @@
 
 在 `KEY MANAGER` 选中密钥，锁定详情按右键 `MENU`，已解锁时选择 `Key options`。可编辑 24 字符的公开备注，选中长备注时自动滚动。输入备注或口令时，短按右键插入空格，长按切换大小写。末尾空格在编辑时显示为 `_`。`Show words 1+2` 可临时查看前两词以核对纸质备份。详见[钥匙管理说明](pico/MANUAL.md)。
 
-主页长按左键进入 `TOOLS`，可调节并持久化保存 `Morse Gap`（莫尔斯停顿间隔）、`Brightness`（OLED 亮度）、`OLED Refresh`（OLED 扫描刷新率）、`Screen Off`（息屏时长）与 `Auto Lock`（自动上锁时长）。按中键保存，两个网络共用，重启后保留。
+主页长按左键进入 `TOOLS`，可调节并持久化保存 `Morse Gap`（莫尔斯停顿间隔）、`Brightness`（OLED 亮度）、`OLED Refresh`（OLED 扫描刷新率）、`Screen Off`（息屏时长）与 `Auto Lock`（自动上锁时长）。按中键保存，两个网络共用，重启后保留。菜单底部另附 **`Arcade`** 子菜单，内置 10 款 128×64 像素小游戏与硬件玩具（小恐龙跑酷、莫尔斯太空侵略者、Flappy Bit、打砖块、贪吃蛇、康威生命游戏、3D 甜甜圈/立方体/星空、硬件真随机骰子与易经六十四卦、真 SHA-256d Midstate 玩具矿机、3D 峡谷飞行射击 `3D StarRun`），绝不写入 Flash 且严格遵守息屏与自动上锁，详见 [pico/MANUAL.md](pico/MANUAL.md)。
 
 简短使用流程：
 
@@ -133,7 +133,7 @@ cargo run -p pico-sim -- --config crates/pico-sim/demos/demo-config.json --scrip
 ### 测试边界
 
 - `scripts/coverage.py` 使用 Rust 插桩和 LLVM 统计根工作区 `src/` 与 `crates/*/src/` 的生产代码行，排除 tests 目录和文件末尾的内联测试模块。可用 `LLVM_PROFDATA` 和 `LLVM_COV` 指定工具路径。独立固件、Android、Vue 及浏览器中的 WASM 执行不计入这个百分比。
-- 无头模拟器测试通过按键、莫尔斯及红外事件驱动共享状态机，覆盖丢包、坏帧、补发、签名和自动锁定。46 张界面截图检查是否能生成不同的 PNG，不检查每个像素的视觉正确性。Flash 另用模拟 NOR 注入断电和数据损坏。
+- 无头模拟器测试通过按键、莫尔斯及红外事件驱动共享状态机，覆盖丢包、坏帧、补发、签名和自动锁定。63 张界面截图检查是否能生成不同的 PNG，不检查每个像素的视觉正确性。Flash 另用模拟 NOR 注入断电和数据损坏。
 - [Pico 回显测试](crates/btcsigner-pico-app/src/app/tests/display.rs)用固定的模拟采样和按键时序核对 12 个助记词的屏幕像素，保存、模拟重启、解锁后比对预期地址。另用公开样例在双网逐屏检查收款地址、金额、归属标签、P2A、数据预览和手续费，再解码签名结果核对 TXID 和输出。测试复用底层字形绘制，不测物理屏幕或真实熵质量。
 - [Bitcoin Core 测试](tests/regtest_consensus.rs)在临时 regtest 节点上创建 UTXO，覆盖 15 组场景。部分场景检查内存池接受或拒绝，其他场景还会挖块并检查确认数。节点验证交易规则，收款意图仍需本人核对。
 - [浏览器测试](web/tests/e2e.mjs)需要 SDL2、`zbarimg`、Chromium、Rust 的 `wasm32-unknown-unknown` 目标及与 Cargo.lock 对应的 wasm-bindgen CLI。可设置 `CHROMIUM_PATH`，或在 web 目录执行 `pnpm exec playwright install chromium`。测试使用公开演示密钥，浏览器仅访问本机服务。测试最多启动三个独立的 Pico 模拟器签名，由 `zbarimg` 从 OLED 截图逐页解码 `BTC1` 或 `BTCP1`。组装后回填网页，广播测试仅访问本机模拟服务。
