@@ -114,6 +114,10 @@ async fn main(_spawner: Spawner) {
     for _ in 0..32 {
         sample_hw_entropy_round(&mut adc, &mut adc_chs, &mut app);
     }
+    // Seed the Arcade entropy pool separately with independent hardware samples.
+    for _ in 0..8 {
+        sample_arcade_entropy_round(&mut adc, &mut adc_chs, &mut app);
+    }
 
     // Apply persisted OLED panel brightness and scan clock immediately after boot.
     pending_clock_div.set(Some(app.oled_clock_div()));
@@ -142,6 +146,8 @@ async fn main(_spawner: Spawner) {
         if app.needs_entropy() {
             sample_hw_entropy_round(&mut adc, &mut adc_chs, &mut app);
             step.merge(app.tick_keygen_vis(now));
+        } else if app.needs_arcade_entropy() {
+            sample_arcade_entropy_round(&mut adc, &mut adc_chs, &mut app);
         }
 
         // IR polling for the unsigned tx.
@@ -269,6 +275,23 @@ fn sample_hw_entropy_round(
     }
     app.feed_entropy(&rosc_vals);
     app.feed_adc_entropy(&adc_vals);
+}
+
+fn sample_arcade_entropy_round(
+    adc: &mut Adc<'_, Blocking>,
+    chs: &mut [Channel<'_>; 5],
+    app: &mut App,
+) {
+    let mut adc_vals = [0u16; 5];
+    let mut rosc_vals = [0u8; 5];
+    for i in 0..5 {
+        rosc_vals[i] = RoscRng::next_u8();
+        if let Ok(value) = adc.blocking_read(&mut chs[i]) {
+            adc_vals[i] = value;
+        }
+    }
+    app.feed_arcade_entropy(&rosc_vals);
+    app.feed_arcade_adc_entropy(&adc_vals);
 }
 
 fn enter_bootsel() -> ! {

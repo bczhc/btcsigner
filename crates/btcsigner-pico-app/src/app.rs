@@ -405,6 +405,7 @@ pub struct App {
     screen_off: bool,
     wake_swallow: bool,
     morse_wake_swallow: bool,
+    arcade_entropy: [u8; 32],
     arcade: Arcade,
 }
 
@@ -522,6 +523,7 @@ impl App {
             screen_off: false,
             wake_swallow: false,
             morse_wake_swallow: false,
+            arcade_entropy: [0u8; 32],
             arcade: Arcade::new(),
         }
     }
@@ -578,10 +580,45 @@ impl App {
         Some(s)
     }
 
-    /// Returns `true` when the offline Key Generator or Entropy Oracle wants live HW noise.
+    /// Returns `true` when the offline Key Generator is actively collecting entropy.
     pub fn needs_entropy(&self) -> bool {
         self.ui == Ui::KeyGenEntropy
-            || (self.ui == Ui::ArcadeGame && self.arcade.wants_entropy())
+    }
+
+    /// Returns `true` when an Arcade toy (e.g. Entropy Oracle) wants fresh hardware noise.
+    /// Completely isolated from the cryptographic Key Generator entropy pool.
+    pub fn needs_arcade_entropy(&self) -> bool {
+        self.ui == Ui::ArcadeGame && self.arcade.wants_entropy()
+    }
+
+    /// Mix external hardware ROSC / OS RNG noise into the dedicated Arcade entropy pool.
+    /// Never reads or modifies the Key Generator `entropy_pool` or its health counters.
+    pub fn feed_arcade_entropy(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update(self.arcade_entropy);
+        h.update(b"btcsigner-arcade-hw");
+        h.update(bytes);
+        let digest = h.finalize();
+        self.arcade_entropy.copy_from_slice(digest.as_slice());
+    }
+
+    /// Mix raw 12-bit ADC readings into the dedicated Arcade entropy pool.
+    /// Never reads or modifies the Key Generator `entropy_pool` or its health counters.
+    pub fn feed_arcade_adc_entropy(&mut self, samples: &[u16]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update(self.arcade_entropy);
+        h.update(b"btcsigner-arcade-adc");
+        for &val in samples {
+            h.update(val.to_le_bytes());
+        }
+        let digest = h.finalize();
+        self.arcade_entropy.copy_from_slice(digest.as_slice());
     }
 
     /// Returns `(rosc_healthy, adc_healthy)` status from hardware entropy health checks.
@@ -758,7 +795,7 @@ impl App {
             res.redraw = true;
         }
         if self.ui == Ui::ArcadeGame && !self.screen_off {
-            let gs = self.arcade.tick(now_us, &self.entropy_pool);
+            let gs = self.arcade.tick(now_us, &self.arcade_entropy);
             if gs.exit {
                 self.ui = Ui::Arcade;
             }
@@ -949,7 +986,7 @@ impl App {
                     pressed,
                     now_us,
                     self.settings.morse_gap_units,
-                    &self.entropy_pool,
+                    &self.arcade_entropy,
                 );
                 if gs.exit {
                     self.ui = Ui::Arcade;
@@ -1650,13 +1687,13 @@ impl App {
             }
             Ui::Arcade => {
                 let now = self.last_activity_us.unwrap_or(0);
-                self.arcade.open_selected(&self.entropy_pool, now);
+                self.arcade.open_selected(&self.arcade_entropy, now);
                 self.ui = Ui::ArcadeGame;
                 res.redraw = true;
             }
             Ui::ArcadeGame => {
                 let now = self.last_activity_us.unwrap_or(0);
-                let gs = self.arcade.on_ok_press(now, &self.entropy_pool);
+                let gs = self.arcade.on_ok_press(now, &self.arcade_entropy);
                 if gs.exit {
                     self.ui = Ui::Arcade;
                 }
@@ -2282,7 +2319,7 @@ impl App {
             }
             Ui::ArcadeGame => {
                 let now = self.last_activity_us.unwrap_or(0);
-                let gs = self.arcade.on_next_press(&self.entropy_pool, now);
+                let gs = self.arcade.on_next_press(&self.arcade_entropy, now);
                 if gs.exit {
                     self.ui = Ui::Arcade;
                 }
@@ -5529,7 +5566,17 @@ mod tests {
     fn arcade_submenu_launches_all_games_and_respects_auto_lock() {
         let mut store = MemStore::new();
         let mut app = App::new(&[]);
-        app.feed_entropy(b"arcade-test-entropy-seed-bytes-01");
+        app.feed_entropy(b"keygen-only-secret-entropy-seed-01");
+        let keygen_pool_snapshot = app.entropy_pool;
+        let health_snapshot = app.hw_entropy_health();
+
+        // Feed dedicated Arcade entropy pool and verify KeyGen pool & health stay untouched
+        app.feed_arcade_entropy(b"arcade-test-entropy-seed-bytes-01");
+        app.feed_arcade_adc_entropy(&[100, 200, 300, 400, 500]);
+        assert_eq!(app.entropy_pool, keygen_pool_snapshot);
+        assert_eq!(app.hw_entropy_health(), health_snapshot);
+        assert_ne!(app.arcade_entropy, [0u8; 32]);
+        assert_ne!(app.arcade_entropy, app.entropy_pool);
 
         // Enter Tools via long-press BACK on Idle
         app.poll_buttons(true, false, false, 100_000, &mut store);
@@ -5582,13 +5629,18 @@ mod tests {
         assert_eq!(app.ui(), Ui::Arcade);
         assert!(app.arcade.high_score(0) > 0);
 
-        // Re-enter Entropy Oracle (#7) -> needs_entropy() is true, and auto-lock still fires!
+        // Re-enter Entropy Oracle (#7) -> uses dedicated arcade entropy, NOT keygen needs_entropy()
         for _ in 0..7 {
             app.handle_next(&mut store);
         }
         app.handle_ok(&mut store);
         assert_eq!(app.ui(), Ui::ArcadeGame);
-        assert!(app.needs_entropy());
+        assert!(!app.needs_entropy());
+        assert!(app.needs_arcade_entropy());
+        app.handle_ok(&mut store); // trigger a roll
+        assert_eq!(app.entropy_pool, keygen_pool_snapshot);
+
+        // Auto-lock still fires and wipes keygen pool + closes arcade game!
         let lock_res = app.tick_idle(t + AUTO_LOCK_MICROS + 100_000);
         assert_eq!(app.ui(), Ui::Idle);
         assert!(app.is_screen_off());

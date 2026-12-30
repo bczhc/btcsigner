@@ -944,6 +944,12 @@ fn seed_device(app: &mut App) {
         sample_sim_adc_entropy(&mut init_adc);
         app.feed_adc_entropy(&init_adc);
     }
+    // Seed the dedicated Arcade entropy pool with independent OS samples.
+    let mut arcade_ent = [0u8; 32];
+    sample_os_entropy(&mut arcade_ent);
+    app.feed_arcade_entropy(&arcade_ent);
+    sample_sim_adc_entropy(&mut init_adc);
+    app.feed_arcade_adc_entropy(&init_adc);
 }
 
 fn reset_device(app: &mut App, store: &mut SimStore) {
@@ -1282,6 +1288,13 @@ fn main() {
             sample_sim_adc_entropy(&mut adc_sample);
             app.feed_adc_entropy(&adc_sample);
             step.merge(app.tick_keygen_vis(now_us));
+        } else if app.needs_arcade_entropy() {
+            let mut sample = [0u8; 5];
+            sample_os_entropy(&mut sample);
+            app.feed_arcade_entropy(&sample);
+            let mut adc_sample = [0u16; 5];
+            sample_sim_adc_entropy(&mut adc_sample);
+            app.feed_arcade_adc_entropy(&adc_sample);
         }
         step.merge(app.tick_morse(btn_morse, now_us));
         step.merge(app.poll_buttons(btn_back, btn_ok, btn_next, now_us, &mut store));

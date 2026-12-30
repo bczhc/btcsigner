@@ -108,6 +108,13 @@ impl<'a> Runner<'a> {
             let mut adc_sample = [0u16; 5];
             sample_sim_adc_entropy(&mut adc_sample);
             self.app.feed_adc_entropy(&adc_sample);
+        } else if self.app.needs_arcade_entropy() {
+            let mut sample = [0u8; 5];
+            sample_os_entropy(&mut sample);
+            self.app.feed_arcade_entropy(&sample);
+            let mut adc_sample = [0u16; 5];
+            sample_sim_adc_entropy(&mut adc_sample);
+            self.app.feed_arcade_adc_entropy(&adc_sample);
         }
     }
 
