@@ -77,7 +77,7 @@ pub fn build(
     tx: &Transaction,
     keys: &[LoadedKey],
     forced_sighash: Option<u32>,
-) -> Summary {
+) -> btcsigner_core::Result<Summary> {
     let network = keys.first().map(|k| k.network).unwrap_or(Network::Bitcoin);
     let inspections = sign::inspect_inputs(tx_json, keys, network);
 
@@ -174,13 +174,7 @@ pub fn build(
         })
         .collect();
 
-    let total_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
-    let (total_in, complete) = tx_json.input.iter().fold((0u64, true), |(acc, ok), x| {
-        match x.prev_amount {
-            Some(v) => (acc.saturating_add(v), ok),
-            None => (acc, false),
-        }
-    });
+    let (total_in, total_out, complete) = tx_json.checked_totals()?;
     let fee = if complete {
         match total_in.checked_sub(total_out) {
             Some(f) => FeeInfo::Known(f),
@@ -202,7 +196,7 @@ pub fn build(
         })
         .collect();
 
-    Summary {
+    Ok(Summary {
         network,
         lock_time: tx_json.lock_time,
         keys: key_infos,
@@ -211,7 +205,7 @@ pub fn build(
         total_in,
         total_out,
         fee,
-    }
+    })
 }
 
 impl Summary {

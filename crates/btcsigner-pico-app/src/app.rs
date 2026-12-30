@@ -2843,11 +2843,17 @@ impl App {
                 if addr.len() > 21 {
                     ui::text_body(display, &addr[21..], 1, 38);
                 }
+            } else if addr.len() > 63 {
+                // A 40-byte witness program has a 74-character bc1/tb1 address.
+                // Use 25 columns so the checksum is always visible.
+                ui::text_small(display, &addr[..25], 1, 24);
+                ui::text_small(display, &addr[25..50], 1, 33);
+                ui::text_small(display, &addr[50..], 1, 42);
             } else {
                 // Full 62-char P2TR / P2WSH across 3 crisp 9px-step lines (y=24, 33, 42).
                 ui::text_body(display, &addr[..21], 1, 24);
                 ui::text_body(display, &addr[21..42], 1, 33);
-                ui::text_body(display, &addr[42..63.min(addr.len())], 1, 42);
+                ui::text_body(display, &addr[42..], 1, 42);
             }
             ui::draw_footer(display, "<BACK", "", right_nav);
             return;
@@ -2997,7 +3003,11 @@ impl App {
         let _ = write!(&mut out_val, "{} BTC", out_s);
 
         ui::text_small(display, "IN", 2, 16);
-        draw_confirm_amount(display, in_val.as_str(), 14);
+        if self.review_fee_sats.is_some() {
+            draw_confirm_amount(display, in_val.as_str(), 14);
+        } else {
+            ui::text_body_right(display, "? UNKNOWN", 126, 14);
+        }
 
         ui::text_small(display, "OUT", 2, 29);
         draw_confirm_amount(display, out_val.as_str(), 27);
@@ -4065,24 +4075,7 @@ fn build_review(rx: &FrameRx, keys: &[KeyEntry], network: Network) -> Result<Rev
     let tx_json: TxJson = serde_json::from_str(json).map_err(|_| Error::msg("bad tx JSON"))?;
     sign::validate_tx_sighashes(&tx_json)?;
 
-    let mut total_in = 0u64;
-    let mut all_have_amount = true;
-    for input in &tx_json.input {
-        match input.prev_amount {
-            Some(a) => {
-                total_in = total_in
-                    .checked_add(a)
-                    .ok_or_else(|| Error::msg("in amount overflow"))?;
-            }
-            None => all_have_amount = false,
-        }
-    }
-    let mut total_out = 0u64;
-    for o in &tx_json.out {
-        total_out = total_out
-            .checked_add(o.amount)
-            .ok_or_else(|| Error::msg("out amount overflow"))?;
-    }
+    let (total_in, total_out, all_have_amount) = tx_json.checked_totals()?;
     let fee = if all_have_amount {
         let f = total_in
             .checked_sub(total_out)
@@ -4220,6 +4213,8 @@ fn zeroize_string<const N: usize>(s: &mut String<N>) {
 
 #[cfg(test)]
 mod tests {
+    mod display;
+
     use super::*;
     use alloc::vec;
     use btcsigner_core::hex_util::encode_hex;
@@ -4590,9 +4585,10 @@ mod tests {
         assert_eq!(shown.as_str(), "e T__");
         assert!(app.handle_ok(&mut store).pending_work);
         while app.run_pending_work().pending_work {}
-        let actual = app.keys[0].derived.as_ref().unwrap().pubkey.clone();
-        app.unlock_key_direct(0, "e T  ").unwrap();
-        assert_eq!(actual, app.keys[0].derived.as_ref().unwrap().pubkey);
+        // Independent hashlib.pbkdf2_hmac + OpenSSL secp256k1 vector for "e T  ".
+        let key = app.keys[0].derived.as_ref().unwrap();
+        assert_eq!(key.pubkey.as_str(), "02eb916b71d0b08dcc9c21aa6e749831949a29a7c9eea4c367310af2deb4df662c");
+        assert_eq!(key.p2wpkh.as_str(), "bc1qxum5ktenxjljtm5h48yd90kww5gdsj5d3ttrfe");
         assert!(app.passphrase.is_empty());
         assert_eq!(app.text_case, TextCase::Lower);
         assert_eq!(TextCase::Lower.next(false), TextCase::Upper);

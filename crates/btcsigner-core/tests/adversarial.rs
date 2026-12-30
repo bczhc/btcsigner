@@ -526,7 +526,7 @@ fn roundtrip_properties_and_parser_fuzz_never_panic() {
         assert_eq!(extract_op_return(spk.as_script()), None, "raw={raw_hex}");
     }
 
-    // 3. estimate_tx saturating arithmetic & extreme amounts.
+    // 3. estimate_tx rejects overflow & extreme amounts.
     let overflow_tx = TxJson {
         version: 2,
         lock_time: 0,
@@ -559,9 +559,11 @@ fn roundtrip_properties_and_parser_fuzz_never_panic() {
             script_pub_key: "0014".to_string() + &"44".repeat(20),
         }],
     };
-    let est = estimate_tx(&overflow_tx).unwrap();
-    assert_eq!(est.total_in, u64::MAX);
-    assert_eq!(est.fee, Some(0));
+    assert_eq!(estimate_tx(&overflow_tx).unwrap_err().as_str(), "in amount overflow");
+    let mut overflow_out = overflow_tx.clone();
+    overflow_out.input[0].prev_amount = None;
+    overflow_out.out.push(overflow_out.out[0].clone());
+    assert_eq!(estimate_tx(&overflow_out).unwrap_err().as_str(), "out amount overflow");
 
     let mut negative_fee = overflow_tx.clone();
     negative_fee.input[0].prev_amount = Some(1_000);

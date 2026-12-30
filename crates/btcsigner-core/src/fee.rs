@@ -97,15 +97,9 @@ pub fn estimate_tx(tx_json: &TxJson) -> Result<TxEstimate> {
     let mut witness_size: u64 = if is_segwit { 2 } else { 0 }; // marker + flag
 
     let mut input_weights = Vec::with_capacity(tx_json.input.len());
-    let mut total_in: u64 = 0;
-    let mut all_inputs_have_amount = true;
+    let (total_in, total_out, all_inputs_have_amount) = tx_json.checked_totals()?;
 
     for (inp, spk_opt) in tx_json.input.iter().zip(parsed_spks.iter()) {
-        match inp.prev_amount {
-            Some(v) => total_in = total_in.saturating_add(v),
-            None => all_inputs_have_amount = false,
-        }
-
         let (inp_base, inp_wit) = if inp.has_placeholders() || inp.has_explicit_unlock() {
             explicit_or_template_input_sizes(inp, spk_opt.as_ref(), is_segwit)?
         } else {
@@ -146,9 +140,7 @@ pub fn estimate_tx(tx_json: &TxJson) -> Result<TxEstimate> {
         input_weights.push(inp_base * 4 + inp_wit);
     }
 
-    let mut total_out: u64 = 0;
     for out in &tx_json.out {
-        total_out = total_out.saturating_add(out.amount);
         let spk_len = parse_hex(&out.script_pub_key)?.len();
         base_size += 8 + varint_len(spk_len) + spk_len as u64;
     }

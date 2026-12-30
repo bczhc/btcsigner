@@ -35,6 +35,12 @@
 - 「交易概览」中拖动 ⠿ 或聚焦手柄后按上下键，分别调整输入与输出顺序。找零跟随原输出。本次合并的签名会在确认后撤销，透传数据需自行核验。使用 `SIGHASH_SINGLE` 时尤其要复核相同序号的输入和输出。
 - 支持冷签紧凑 JSON / 二维码导出、内存热签，以及 `BTC1` 完整交易 Hex 与 `BTCP1:` 签名补丁的自动识别、并行合并、草稿输入/输出比对与一键广播。
 
+### 核对链上数据
+
+网页和 `utxo2json` 拉取交易时会重新计算 TXID。按地址追加输入时，网页还会逐笔核对所选输出的金额和锁定脚本。按 TXID 导入并勾选重签时，网页从每个输入指向的原交易读取金额与脚本。任一项拉取或核对失败，整批不写入草稿。修改已有输入的 TXID 或输出序号会清掉旧金额与脚本，需要重新拉取或填写。这些操作会向所选 API 请求相关交易，无法证明它们已确认或仍未花费。
+
+广播时网页会比对 API 回执与本地 TXID。若回执不匹配，交易仍可能已经发出，请按本地 TXID 查询。
+
 ### 网页草稿
 
 草稿自动长期保存在本机浏览器的 `localStorage`，刷新或重新打开网页时自动恢复。主网和测试网各存一份，「新建」清除当前网络的草稿。请避免多个标签页同时编辑同一网络的草稿。浏览器拒绝写入时，请及时导出。
@@ -60,6 +66,10 @@
 
 完整 Pico 使用说明书见：[pico/MANUAL.md](pico/MANUAL.md)
 
+**恢复约定**　Pico 取 BIP39 种子的前 32 字节 `seed[0..32]` 作为私钥。恢复用 `seed2addr`，`hdaddr` 走另一条派生路径。口令的大小写和每一个空格都参与派生。详见[派生规则](ARCH.md#命令行和密钥恢复)。
+
+可用以下公开样例在空设备上核对，切勿向样例地址转账。输入 11 个 `abandon` 和最后一个 `about`，口令依次为小写 e、空格、大写 T、两个空格。屏幕末尾应显示 `e T__`。主网 P2WPKH 地址应为 `bc1qxum5ktenxjljtm5h48yd90kww5gdsj5d3ttrfe`。
+
 在 `KEY MANAGER` 选中密钥，锁定详情按右键 `MENU`，已解锁时选择 `Key options`。可编辑 24 字符的公开备注，选中长备注时自动滚动。输入备注或口令时，短按右键插入空格，长按切换大小写。末尾空格在编辑时显示为 `_`。`Show words 1+2` 可临时查看前两词以核对纸质备份。详见[钥匙管理说明](pico/MANUAL.md)。
 
 主页长按左键进入 `TOOLS`，可调节并持久化保存 `Morse Gap`（莫尔斯停顿间隔）、`Brightness`（OLED 亮度）、`OLED Refresh`（OLED 扫描刷新率）、`Screen Off`（息屏时长）与 `Auto Lock`（自动上锁时长）。按中键保存，两个网络共用，重启后保留。
@@ -82,10 +92,11 @@
 ./scripts/test-all.sh
 ```
 
-脚本依次运行 Rust 工作区测试、编译全部 Pico 固件、构建网页并运行 Chromium 端到端测试、执行 Android Debug 和 Release 两套单元测试并构建 Debug APK，最后重新插桩运行宿主机测试以统计行覆盖率。任一步失败都会返回非零退出码。无需连接设备，不会刷机或广播交易。
+脚本依次运行 Rust 工作区测试、Bitcoin Core regtest、编译全部 Pico 固件、构建网页并运行 Chromium 端到端测试、执行 Android Debug 和 Release 两套单元测试并构建 Debug APK，最后重新插桩运行宿主机测试以统计行覆盖率。任一步失败都会返回非零退出码。无需连接设备，不会刷机。测试只向本机隔离的 regtest 节点和模拟 API 提交交易。
 
 首次运行前，准备好以下依赖。
 
+- 将带钱包支持的 Bitcoin Core `bitcoind` 加入 PATH。CI 固定使用 29.0。测试会自行启动临时节点，无需配置或启动自己的节点。
 - Rust 工具链、SDL2 开发库、`arm-none-eabi-gcc`、`flip-link`、Clang 和 `llvm-ar`。用 `rustup target add thumbv6m-none-eabi wasm32-unknown-unknown` 添加交叉编译目标。
 - Node.js 22、npm、pnpm 9、`zbarimg`、Chromium 及与 `Cargo.lock` 匹配的 `wasm-bindgen-cli`。脚本会按锁文件安装网页依赖。浏览器路径见下方测试边界。
 - JDK 17 或 21、Android SDK Platform 35。通过 `ANDROID_HOME` 或 `pico-android-helper/local.properties` 中的 `sdk.dir` 指定 SDK。
@@ -96,6 +107,9 @@
 ```bash
 # 包含 WASM 的宿主机测试、CLI 和无头模拟器
 cargo test --workspace --locked
+
+# 普通 cargo test 将 regtest 标为 ignored。全量脚本和 CI 另行强制执行以下命令
+cargo test --locked --test regtest_consensus -- --include-ignored
 
 # 单独统计行覆盖率，使用上面安装的 llvm-tools-preview
 PATH="$(rustc --print target-libdir)/../bin:$PATH" python3 scripts/coverage.py
@@ -118,9 +132,11 @@ cargo run -p pico-sim -- --config crates/pico-sim/demos/demo-config.json --scrip
 
 ### 测试边界
 
-- `scripts/coverage.py` 使用 Rust 插桩和 LLVM 统计根工作区 `src/` 与 `crates/*/src/` 的生产代码行，排除文件末尾的内联测试模块。可用 `LLVM_PROFDATA` 和 `LLVM_COV` 指定工具路径。独立固件、Android、Vue 及浏览器中的 WASM 执行不计入这个百分比。
+- `scripts/coverage.py` 使用 Rust 插桩和 LLVM 统计根工作区 `src/` 与 `crates/*/src/` 的生产代码行，排除 tests 目录和文件末尾的内联测试模块。可用 `LLVM_PROFDATA` 和 `LLVM_COV` 指定工具路径。独立固件、Android、Vue 及浏览器中的 WASM 执行不计入这个百分比。
 - 无头模拟器测试通过按键、莫尔斯及红外事件驱动共享状态机，覆盖丢包、坏帧、补发、签名和自动锁定。46 张界面截图检查是否能生成不同的 PNG，不检查每个像素的视觉正确性。Flash 另用模拟 NOR 注入断电和数据损坏。
-- [浏览器测试](web/tests/e2e.mjs)需要 SDL2、`zbarimg`、Chromium、Rust 的 `wasm32-unknown-unknown` 目标及与 Cargo.lock 对应的 wasm-bindgen CLI。可设置 `CHROMIUM_PATH`，或在 web 目录执行 `pnpm exec playwright install chromium`。测试使用公开演示密钥，浏览器仅访问本机服务。测试最多启动三个独立的 Pico 模拟器签名，由 `zbarimg` 从 OLED 截图逐页解码 `BTC1` 或 `BTCP1`。组装后回填网页，不广播交易。
+- [Pico 回显测试](crates/btcsigner-pico-app/src/app/tests/display.rs)用固定的模拟采样和按键时序核对 12 个助记词的屏幕像素，保存、模拟重启、解锁后比对预期地址。另用公开样例在双网逐屏检查收款地址、金额、归属标签、P2A、数据预览和手续费，再解码签名结果核对 TXID 和输出。测试复用底层字形绘制，不测物理屏幕或真实熵质量。
+- [Bitcoin Core 测试](tests/regtest_consensus.rs)在临时 regtest 节点上创建 UTXO，覆盖 15 组场景。部分场景检查内存池接受或拒绝，其他场景还会挖块并检查确认数。节点验证交易规则，收款意图仍需本人核对。
+- [浏览器测试](web/tests/e2e.mjs)需要 SDL2、`zbarimg`、Chromium、Rust 的 `wasm32-unknown-unknown` 目标及与 Cargo.lock 对应的 wasm-bindgen CLI。可设置 `CHROMIUM_PATH`，或在 web 目录执行 `pnpm exec playwright install chromium`。测试使用公开演示密钥，浏览器仅访问本机服务。测试最多启动三个独立的 Pico 模拟器签名，由 `zbarimg` 从 OLED 截图逐页解码 `BTC1` 或 `BTCP1`。组装后回填网页，广播测试仅访问本机模拟服务。
 - 真机验收需要在无资金的测试设备检查红外收发、按键去抖、OLED 扫码、ROSC/ADC 健康状态与断电重启。Android 单元测试只覆盖协议，不驱动相机或红外硬件。
 
 ### 网页与 Pico 联动测试

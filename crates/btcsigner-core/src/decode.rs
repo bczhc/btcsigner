@@ -75,7 +75,8 @@ pub fn decode_tx_hex(tx_hex: &str, network: Network) -> Result<DecodedTx> {
     let total_out = tx
         .output
         .iter()
-        .fold(0u64, |acc, o| acc.saturating_add(o.value.to_sat()));
+        .try_fold(0u64, |acc, o| acc.checked_add(o.value.to_sat()))
+        .ok_or_else(|| Error::msg("out amount overflow"))?;
 
     let inputs = tx
         .input

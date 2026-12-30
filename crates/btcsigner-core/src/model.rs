@@ -78,9 +78,32 @@ pub struct TxOutJson {
 }
 
 impl TxJson {
+    /// Sum known inputs and all outputs in sats. The last flag is false when
+    /// the input subtotal is incomplete and cannot be used to display a fee.
+    pub fn checked_totals(&self) -> Result<(u64, u64, bool)> {
+        let mut total_in = 0u64;
+        let mut complete = true;
+        for input in &self.input {
+            if let Some(amount) = input.prev_amount {
+                total_in = total_in
+                    .checked_add(amount)
+                    .ok_or_else(|| Error::msg("in amount overflow"))?;
+            } else {
+                complete = false;
+            }
+        }
+        let total_out = self
+            .out
+            .iter()
+            .try_fold(0u64, |sum, o| sum.checked_add(o.amount))
+            .ok_or_else(|| Error::msg("out amount overflow"))?;
+        Ok((total_in, total_out, complete))
+    }
+
     /// Convert into a `bitcoin::Transaction`, preserving existing `scriptSig` / `witness`.
     /// Any `@sig:...` placeholders are validated and represented as temporary empty slots until signed.
     pub fn to_transaction(&self) -> Result<Transaction> {
+        self.checked_totals()?;
         let mut input = Vec::with_capacity(self.input.len());
         for (idx, x) in self.input.iter().enumerate() {
             let txid = Txid::from_str(x.outpoint_tx_id.trim())

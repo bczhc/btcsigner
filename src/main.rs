@@ -102,7 +102,7 @@ fn run() -> Result<()> {
 
     let forced_sighash = args.sighash;
 
-    let sum = summary::build(&tx_json, &tx, &keys, forced_sighash);
+    let sum = summary::build(&tx_json, &tx, &keys, forced_sighash)?;
     print!("{}", sum.render());
 
     if let summary::FeeInfo::Negative(deficit) = sum.fee {

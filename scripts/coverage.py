@@ -52,7 +52,7 @@ def report(data):
         if not source.is_relative_to(ROOT):
             continue
         path = source.relative_to(ROOT).as_posix()
-        if not re.match(r"(crates/[^/]+/)?src/.*\.rs$", path):
+        if "/tests/" in path or not re.match(r"(crates/[^/]+/)?src/.*\.rs$", path):
             continue
         # In this workspace inline tests live in a trailing mod tests.
         code = source.read_text()

@@ -65,6 +65,17 @@ fn cli_warns_about_raw_burn_signs_and_rejects_negative_fees() {
 }
 
 #[test]
+fn cli_rejects_overflow_before_confirmation_or_signing() {
+    let mut draft: btcsigner_core::model::TxJson =
+        serde_json::from_str(include_str!("../crates/pico-sim/demos/01_basic.json")).unwrap();
+    draft.out[0].amount = u64::MAX;
+    let out = sign(&draft.to_minified_json().unwrap(), &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out amount overflow"));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn cli_partial_leaves_cosigner_slot_open() {
     let draft = include_str!("../crates/pico-sim/demos/03_multisig_partial.json");
     let out = sign(draft, &["--partial"]);
@@ -91,6 +102,17 @@ fn recover_demo_wallet_from_entropy_and_compare_all_three_scripts() {
     let generated = run(env!("CARGO_BIN_EXE_bip39"), &["new", "--entropy", entropy]);
     let phrase = generated.split("mnemonic: ").nth(1).unwrap().trim();
     assert!(run(env!("CARGO_BIN_EXE_bip39"), &["check", phrase]).contains(entropy));
+    // The same literal passphrase as the Pico Morse test, including two trailing spaces.
+    for (net, address) in [
+        ("mainnet", "bc1qxum5ktenxjljtm5h48yd90kww5gdsj5d3ttrfe"),
+        ("testnet4", "tb1qxum5ktenxjljtm5h48yd90kww5gdsj5dmdssj2"),
+    ] {
+        let recovered = run(
+            env!("CARGO_BIN_EXE_seed2addr"),
+            &[phrase, "--passphrase", "e T  ", "--network", net],
+        );
+        assert!(recovered.lines().any(|l| l == format!("P2WPKH:  {address}")));
+    }
     let wallet = run(env!("CARGO_BIN_EXE_seed2addr"), &[phrase]);
     let wif = wallet
         .lines()
