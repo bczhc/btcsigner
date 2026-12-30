@@ -3241,7 +3241,7 @@ impl App {
                 6 => ("Auto Lock", lock_s.as_str()),
                 7 => ("About", "info"),
                 8 => ("Lock & Wipe", "reboot"),
-                _ => ("Arcade", "9 toys"),
+                _ => ("Arcade", "10 toys"),
             };
             ui::draw_menu_row(display, y, left, right, selected);
         }

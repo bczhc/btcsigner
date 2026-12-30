@@ -2,9 +2,10 @@
 //!
 //! Uses genuine Bitcoin miner **SHA-256 Midstate caching** (pre-hashing the first
 //! 64 bytes of the 80-byte block header once, cutting per-nonce compressions from
-//! 3 down to 2 for a +50% speedup) plus **adaptive real-time slice budgeting** so
-//! both RP2040 hardware and the desktop simulator run near full single-core CPU
-//! throughput without stalling button polling or OLED refreshes.
+//! 3 down to 2 for a +50% speedup).
+//! - Defaults to **ECO** (throttled ~480 H/s) so the device stays cool and chill.
+//! - Press **`OK`** to toggle **MAX** (adaptive full-throttle CPU saturation).
+//! - Tap **Morse key** anytime to **SWING** the pickaxe for an instant burst + sparks!
 //! (`no_std`, zero alloc).
 
 use core::fmt::Write as _;
@@ -21,9 +22,13 @@ use sha2::{Digest, Sha256};
 
 use crate::arcade::{draw_bitmap, draw_pixel, GameStep, SCREEN_W};
 
-/// Redraw OLED every 120 ms (~8.3 FPS) so ~85% of RP2040 CPU stays in SHA-256d.
-const REDRAW_INTERVAL_US: u64 = 120_000;
-/// Adaptive slice bounds (hashes computed per `tick()` call).
+/// ECO mode: fixed chill cadence (24 hashes every 50 ms ≈ 480 H/s).
+const ECO_TICK_US: u64 = 50_000;
+const ECO_HASHES_PER_TICK: u32 = 24;
+
+/// MAX mode: redraw OLED every 120 ms (~8.3 FPS) so ~85% of RP2040 CPU stays in SHA-256d.
+const MAX_REDRAW_INTERVAL_US: u64 = 120_000;
+/// Adaptive slice bounds (hashes computed per `tick()` call in MAX mode).
 const MIN_SLICE: u32 = 16;
 const MAX_SLICE: u32 = 65_536;
 /// Target loop-slice wall time (`8..14 ms`) keeps buttons responsive (~100 Hz) while saturating CPU.
@@ -44,7 +49,9 @@ pub struct TinyMiner {
     best_bits: u32,
     best_hash: [u8; 32],
     best_nonce: u32,
-    /// Adaptive hashes per `tick()` call.
+    /// `false` = ECO throttled (default), `true` = MAX full-throttle CPU saturation.
+    full_throttle: bool,
+    /// Adaptive hashes per `tick()` call in MAX mode.
     slice_hashes: u32,
     /// Smoothed hashes-per-second measurement.
     rate_hps: u64,
@@ -70,6 +77,7 @@ impl TinyMiner {
             best_bits: 0,
             best_hash: [0u8; 32],
             best_nonce: 0,
+            full_throttle: false,
             slice_hashes: 32,
             rate_hps: 0,
             window_hashes: 0,
@@ -86,6 +94,10 @@ impl TinyMiner {
         m
     }
 
+    pub fn is_full_throttle(&self) -> bool {
+        self.full_throttle
+    }
+
     pub fn best_bits(&self) -> u32 {
         self.best_bits
     }
@@ -99,9 +111,7 @@ impl TinyMiner {
     }
 
     fn seed_header(&mut self, entropy: &[u8; 32], now_us: u64) {
-        // Version = 0x20000000 (BIP9)
         self.header[0..4].copy_from_slice(&0x2000_0000u32.to_le_bytes());
-        // Prev block hash + merkle root seeded from hardware entropy + timestamp
         self.header[4..36].copy_from_slice(entropy);
         let mut h = Sha256::new();
         h.update(b"btcsigner-tiny-miner");
@@ -109,7 +119,6 @@ impl TinyMiner {
         h.update(now_us.to_le_bytes());
         let merkle = h.finalize();
         self.header[36..68].copy_from_slice(&merkle);
-        // Timestamp & compact bits
         self.header[68..72].copy_from_slice(&((now_us / 1_000_000) as u32).to_le_bytes());
         self.header[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
         self.nonce = 0;
@@ -139,7 +148,6 @@ impl TinyMiner {
         let mut last = self.last_hash;
         for _ in 0..count {
             let hash = self.hash_one_midstate(self.nonce);
-            // Bitcoin displays block hashes in reverse byte order (MSB is hash[31])
             let zbits = leading_zero_bits_be_rev(&hash);
             if zbits > self.best_bits {
                 self.best_bits = zbits;
@@ -151,7 +159,6 @@ impl TinyMiner {
             last = hash;
             self.nonce = self.nonce.wrapping_add(1);
             if self.nonce == 0 {
-                // Nonce wrapped 2^32: bump header timestamp and refresh midstate tail
                 let ts = u32::from_le_bytes([
                     self.tail[4],
                     self.tail[5],
@@ -169,10 +176,29 @@ impl TinyMiner {
         new_record
     }
 
-    /// Manual pickaxe swing (`OK` / Morse key): instant extra burst + sparks!
+    /// `OK` press: toggle between ECO (throttled) and MAX (full-throttle CPU).
+    pub fn on_toggle_throttle(&mut self) -> GameStep {
+        self.full_throttle = !self.full_throttle;
+        self.slice_hashes = 32;
+        self.window_hashes = 0;
+        self.window_start_us = None;
+        self.last_tick_us = None;
+        self.last_redraw_us = None;
+        self.just_redrew = true;
+        GameStep {
+            redraw: true,
+            exit: false,
+        }
+    }
+
+    /// Manual pickaxe swing (Morse key): instant extra burst + sparks!
     pub fn on_boost(&mut self) -> GameStep {
         self.swing_ttl = 5;
-        let burst = self.slice_hashes.clamp(64, 4_096);
+        let burst = if self.full_throttle {
+            self.slice_hashes.clamp(64, 4_096)
+        } else {
+            72
+        };
         self.mine_batch(burst);
         GameStep {
             redraw: true,
@@ -189,9 +215,9 @@ impl TinyMiner {
         self.record_flash = 0;
         self.rate_hps = 0;
         self.window_hashes = 0;
-        self.window_start_us = Some(now_us);
-        self.last_tick_us = Some(now_us);
-        self.last_redraw_us = Some(now_us);
+        self.window_start_us = None;
+        self.last_tick_us = None;
+        self.last_redraw_us = None;
         self.just_redrew = true;
         self.mine_batch(4);
         GameStep {
@@ -207,14 +233,34 @@ impl TinyMiner {
             self.window_start_us = Some(now_us);
             return GameStep::default();
         };
+
+        if !self.full_throttle {
+            // ECO mode: fixed chill 20 FPS cadence (24 hashes/frame ≈ 480 H/s)
+            if now_us.saturating_sub(last) < ECO_TICK_US {
+                return GameStep::default();
+            }
+            self.last_tick_us = Some(now_us);
+            self.anim_frame = self.anim_frame.wrapping_add(1);
+            if self.swing_ttl > 0 {
+                self.swing_ttl -= 1;
+            }
+            if self.record_flash > 0 {
+                self.record_flash -= 1;
+            }
+            self.mine_batch(ECO_HASHES_PER_TICK);
+            self.update_rate(now_us);
+            return GameStep {
+                redraw: true,
+                exit: false,
+            };
+        }
+
+        // MAX mode: adaptive full-throttle CPU saturation
         let dt = now_us.saturating_sub(last);
         self.last_tick_us = Some(now_us);
 
-        // Adapt slice size to saturate CPU within an 8..14 ms budget per tick.
-        // Skip the single tick right after an OLED flush so I2C transfer time doesn't skew sizing.
         if !self.just_redrew && dt > 0 {
             if dt < TARGET_SLICE_LO_US {
-                // Ramp quickly when way below budget, gently when close
                 let next = if dt < TARGET_SLICE_LO_US / 2 {
                     self.slice_hashes.saturating_mul(2)
                 } else {
@@ -233,19 +279,11 @@ impl TinyMiner {
         self.just_redrew = false;
 
         let new_record = self.mine_batch(self.slice_hashes);
-
-        if let Some(ws) = self.window_start_us {
-            let wdt = now_us.saturating_sub(ws);
-            if wdt >= RATE_WINDOW_US {
-                self.rate_hps = self.window_hashes.saturating_mul(1_000_000) / wdt;
-                self.window_hashes = 0;
-                self.window_start_us = Some(now_us);
-            }
-        }
+        self.update_rate(now_us);
 
         let due_redraw = self
             .last_redraw_us
-            .is_none_or(|r| now_us.saturating_sub(r) >= REDRAW_INTERVAL_US);
+            .is_none_or(|r| now_us.saturating_sub(r) >= MAX_REDRAW_INTERVAL_US);
 
         if due_redraw || new_record {
             self.last_redraw_us = Some(now_us);
@@ -266,6 +304,17 @@ impl TinyMiner {
         GameStep::default()
     }
 
+    fn update_rate(&mut self, now_us: u64) {
+        if let Some(ws) = self.window_start_us {
+            let wdt = now_us.saturating_sub(ws);
+            if wdt >= RATE_WINDOW_US {
+                self.rate_hps = self.window_hashes.saturating_mul(1_000_000) / wdt;
+                self.window_hashes = 0;
+                self.window_start_us = Some(now_us);
+            }
+        }
+    }
+
     pub fn render<D: DrawTarget<Color = BinaryColor>>(&self, display: &mut D) {
         let _ = display.clear(BinaryColor::Off);
         let small = MonoTextStyle::new(&FONT_5X8, BinaryColor::On);
@@ -283,26 +332,34 @@ impl TinyMiner {
             .alignment(Alignment::Right)
             .build();
 
-        // Top inverted header with adaptive H/s / kH/s / MH/s readout
+        // Top inverted header with ECO/MAX badge + adaptive H/s / kH/s / MH/s readout
         let _ = Rectangle::new(Point::new(0, 0), Size::new(SCREEN_W as u32, 11))
             .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
             .draw(display);
-        let _ = Text::with_text_style("TINY MINER", Point::new(2, 2), inv_small, left_ts)
-            .draw(display);
+        let title = if self.full_throttle {
+            "MINER [MAX]"
+        } else {
+            "MINER [ECO]"
+        };
+        let _ = Text::with_text_style(title, Point::new(2, 2), inv_small, left_ts).draw(display);
         let mut hps = String::<14>::new();
         format_rate(&mut hps, self.rate_hps);
         let _ = Text::with_text_style(hps.as_str(), Point::new(SCREEN_W - 2, 2), inv_small, right_ts)
             .draw(display);
 
         // Left side: Animated pixel pickaxe striking a Bitcoin ore block!
-        let strike = self.swing_ttl > 0 || (self.anim_frame % 2) == 1;
+        let strike = if self.full_throttle {
+            self.swing_ttl > 0 || (self.anim_frame % 2) == 1
+        } else {
+            self.swing_ttl > 0 || (self.anim_frame / 5) % 2 == 1
+        };
         if strike {
             draw_bitmap(display, 5, 16, 13, &SPRITE_PICK_DN, BinaryColor::On);
         } else {
             draw_bitmap(display, 5, 14, 13, &SPRITE_PICK_UP, BinaryColor::On);
         }
         draw_bitmap(display, 14, 29, 13, &SPRITE_ORE_BLOCK, BinaryColor::On);
-        if self.swing_ttl > 0 || self.record_flash > 0 {
+        if self.swing_ttl > 0 || self.record_flash > 0 || (self.full_throttle && strike) {
             draw_pixel(display, 13, 27, BinaryColor::On);
             draw_pixel(display, 18, 25, BinaryColor::On);
             draw_pixel(display, 23, 27, BinaryColor::On);
@@ -347,8 +404,8 @@ impl TinyMiner {
             .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
             .draw(display);
         let _ = Text::with_text_style("<BACK", Point::new(1, 56), small, left_ts).draw(display);
-        let _ = Text::with_text_style("KEY:SWING", Point::new(64, 56), small, center_ts)
-            .draw(display);
+        let mid = if self.full_throttle { "OK:ECO" } else { "OK:MAX" };
+        let _ = Text::with_text_style(mid, Point::new(64, 56), small, center_ts).draw(display);
         let _ = Text::with_text_style("NEW>", Point::new(SCREEN_W - 1, 56), small, right_ts)
             .draw(display);
     }
@@ -465,14 +522,29 @@ mod tests {
     }
 
     #[test]
-    fn tiny_miner_adapts_slice_and_resets_cleanly() {
+    fn miner_defaults_to_eco_and_ok_toggles_full_throttle() {
         let ent = [0x42u8; 32];
         let mut m = TinyMiner::new(&ent, 0);
+        assert!(!m.is_full_throttle(), "should default to ECO throttled");
         assert_eq!(m.total_hashes(), 4);
-        let init_slice = m.slice_hashes;
 
-        // Fast ticks (2 ms apart) should ramp up slice_hashes automatically
+        // In ECO mode, short 2 ms ticks do not mine until 50 ms passes
         let mut t = 100_000u64;
+        m.tick(t);
+        t += 2_000;
+        assert!(!m.tick(t).redraw);
+        assert_eq!(m.total_hashes(), 4);
+        t += ECO_TICK_US;
+        assert!(m.tick(t).redraw);
+        assert_eq!(m.total_hashes(), 4 + u64::from(ECO_HASHES_PER_TICK));
+
+        // OK toggles MAX full-throttle mode -> fast ticks ramp slice_hashes automatically
+        m.on_toggle_throttle();
+        assert!(m.is_full_throttle());
+        let init_slice = m.slice_hashes;
+        t += 2_000;
+        m.tick(t); // initializes clock after toggle
+        t += 2_000;
         m.tick(t);
         t += 2_000;
         m.tick(t);
@@ -480,9 +552,9 @@ mod tests {
         m.tick(t);
         assert!(m.slice_hashes > init_slice);
 
-        m.on_boost();
-        assert!(m.best_bits() >= 1);
-        assert_eq!(leading_zero_bits_be_rev(&[0u8; 32]), 256);
+        // OK toggles back to ECO
+        m.on_toggle_throttle();
+        assert!(!m.is_full_throttle());
 
         // Resetting clears best_bits & total_hashes cleanly
         m.best_bits = 99;

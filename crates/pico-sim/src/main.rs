@@ -783,19 +783,38 @@ fn dump_all_screens(dir: &Path, settings: &OutputSettings) {
     save_screen(&app, &mut display, settings, dir, "60_oracle_iching.png");
     app.handle_back(); // -> Arcade (7)
 
-    // 8. Tiny Miner
+    // 8. Tiny Miner (ECO default + OK toggles MAX)
     app.handle_next(&mut store);
     app.handle_ok(&mut store);
     for _ in 0..12 {
         dt += 55_000;
         app.tick_idle(dt);
     }
-    app.handle_ok(&mut store); // swing pickaxe boost
-    save_screen(&app, &mut display, settings, dir, "61_tiny_miner.png");
+    save_screen(&app, &mut display, settings, dir, "61_tiny_miner_eco.png");
+    app.handle_ok(&mut store); // toggle MAX full-throttle!
+    for _ in 0..10 {
+        dt += 15_000;
+        app.tick_idle(dt);
+    }
+    save_screen(&app, &mut display, settings, dir, "62_tiny_miner_max.png");
     app.handle_back(); // -> Arcade (8)
 
-    // Exit Arcade (8 -> 0 -> Tools) -> Idle
-    for _ in 0..9 {
+    // 9. 3D StarRun (first-person 3D wireframe trench shooter)
+    app.handle_next(&mut store);
+    app.handle_ok(&mut store);
+    app.handle_ok(&mut store); // start
+    for _ in 0..18 {
+        dt += 33_333;
+        app.tick_idle(dt);
+    }
+    app.tick_morse(true, dt + 10_000); // fire twin converging lasers!
+    save_screen(&app, &mut display, settings, dir, "63_3d_starrun.png");
+    app.tick_morse(false, dt + 25_000);
+    app.handle_ok(&mut store); // pause
+    app.handle_back(); // -> Arcade (9)
+
+    // Exit Arcade (9 -> 0 -> Tools) -> Idle
+    for _ in 0..10 {
         app.handle_back();
     }
     // High-fee warning & Confirm with !HIGH FEE! badge

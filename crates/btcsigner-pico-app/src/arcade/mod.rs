@@ -13,6 +13,7 @@ pub mod miner;
 pub mod morse_invaders;
 pub mod oracle;
 pub mod snake;
+pub mod starrun;
 
 use alloc::boxed::Box;
 use core::fmt::Write as _;
@@ -25,7 +26,7 @@ use heapless::String;
 use crate::ui;
 
 /// Number of playable games & hardware toys inside `TOOLS -> Arcade`.
-pub const ARCADE_ITEMS: usize = 9;
+pub const ARCADE_ITEMS: usize = 10;
 
 pub const SCREEN_W: i32 = 128;
 pub const SCREEN_H: i32 = 64;
@@ -139,6 +140,7 @@ pub enum ArcadeGame {
     Donut(donut::Toybox3D),
     Oracle(oracle::EntropyOracle),
     Miner(miner::TinyMiner),
+    StarRun(starrun::StarRun3D),
 }
 
 /// Top-level Arcade menu & active game container stored inside `App`.
@@ -217,7 +219,8 @@ impl Arcade {
             5 => ArcadeGame::Life(life::LifeLab::new(seed)),
             6 => ArcadeGame::Donut(donut::Toybox3D::new(seed)),
             7 => ArcadeGame::Oracle(oracle::EntropyOracle::new(seed, entropy)),
-            _ => ArcadeGame::Miner(miner::TinyMiner::new(entropy, now_us)),
+            8 => ArcadeGame::Miner(miner::TinyMiner::new(entropy, now_us)),
+            _ => ArcadeGame::StarRun(starrun::StarRun3D::new(seed, best)),
         };
         self.active = Some(Box::new(game));
     }
@@ -244,6 +247,7 @@ impl Arcade {
             ArcadeGame::Flappy(g) => g.high_score(),
             ArcadeGame::Breakout(g) => g.high_score(),
             ArcadeGame::Snake(g) => g.high_score(),
+            ArcadeGame::StarRun(g) => g.high_score(),
             ArcadeGame::Life(_)
             | ArcadeGame::Donut(_)
             | ArcadeGame::Oracle(_)
@@ -261,6 +265,7 @@ impl Arcade {
         let step = match game {
             ArcadeGame::Breakout(g) => g.on_back_press(),
             ArcadeGame::Snake(g) => g.on_back_press(),
+            ArcadeGame::StarRun(g) => g.on_back_press(),
             _ => GameStep { redraw: true, exit: true },
         };
         if step.exit {
@@ -282,7 +287,8 @@ impl Arcade {
             ArcadeGame::Life(g) => g.on_ok_press(),
             ArcadeGame::Donut(g) => g.on_ok_press(),
             ArcadeGame::Oracle(g) => g.on_trigger(now_us, entropy),
-            ArcadeGame::Miner(g) => g.on_boost(),
+            ArcadeGame::Miner(g) => g.on_toggle_throttle(),
+            ArcadeGame::StarRun(g) => g.on_ok_press(),
         };
         self.sync_high_score();
         step
@@ -302,6 +308,7 @@ impl Arcade {
             ArcadeGame::Donut(g) => g.on_next_press(),
             ArcadeGame::Oracle(g) => g.on_next_press(),
             ArcadeGame::Miner(g) => g.on_reset_block(entropy, now_us),
+            ArcadeGame::StarRun(_) => GameStep::default(),
         };
         self.sync_high_score();
         step
@@ -331,6 +338,10 @@ impl Arcade {
             }
             ArcadeGame::Snake(g) => {
                 g.set_turbo(self.morse_down);
+                GameStep::default()
+            }
+            ArcadeGame::StarRun(g) => {
+                g.set_steer(back, next);
                 GameStep::default()
             }
             _ => GameStep::default(),
@@ -419,6 +430,13 @@ impl Arcade {
                         GameStep::default()
                     }
                 }
+                ArcadeGame::StarRun(g) => {
+                    if pressed {
+                        g.on_fire()
+                    } else {
+                        GameStep::default()
+                    }
+                }
                 ArcadeGame::MorseInvaders(_) => GameStep::default(),
             };
             self.sync_high_score();
@@ -443,6 +461,7 @@ impl Arcade {
             ArcadeGame::Donut(g) => g.tick(now_us),
             ArcadeGame::Oracle(g) => g.tick(now_us, entropy),
             ArcadeGame::Miner(g) => g.tick(now_us),
+            ArcadeGame::StarRun(g) => g.tick(now_us),
         };
         self.sync_high_score();
         step
@@ -516,9 +535,17 @@ impl Arcade {
                     let _ = right.push_str("dice+64");
                     "Entropy Oracle"
                 }
-                _ => {
+                8 => {
                     let _ = right.push_str("sha256");
                     "Tiny Miner"
+                }
+                _ => {
+                    if hi > 0 {
+                        let _ = write!(&mut right, "HI {hi}");
+                    } else {
+                        let _ = right.push_str("3d fly");
+                    }
+                    "3D StarRun"
                 }
             };
             ui::draw_menu_row(display, y, left, right.as_str(), selected);
@@ -548,6 +575,7 @@ impl Arcade {
             ArcadeGame::Donut(g) => g.render(display),
             ArcadeGame::Oracle(g) => g.render(display),
             ArcadeGame::Miner(g) => g.render(display),
+            ArcadeGame::StarRun(g) => g.render(display),
         }
     }
 }
