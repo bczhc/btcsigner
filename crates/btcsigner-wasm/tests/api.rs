@@ -25,7 +25,7 @@ fn estimate_sign_decode_audit_and_extract_prevout() {
     assert_eq!(estimate["inputs"].as_array().unwrap().len(), 3);
     let dry = json(inspect_wifs_and_tx(draft, &keys, net).unwrap());
     assert_eq!(dry["inputs"].as_array().unwrap().len(), 3);
-    let result = json(sign_tx_json(draft, &keys, net, "[]", false).unwrap());
+    let result = json(sign_tx_json(draft, &keys, net, false).unwrap());
     let hex = result["signedHex"].as_str().unwrap();
     assert_eq!(audit_signed_tx(draft, hex).unwrap(), "[]");
     assert_eq!(
@@ -36,7 +36,7 @@ fn estimate_sign_decode_audit_and_extract_prevout() {
     assert_eq!(out["txid"], result["txid"]);
     assert_eq!(out["amount"], 7_500_000);
     let multi = include_str!("../../pico-sim/demos/03_multisig_partial.json");
-    let partial = json(sign_partial_tx_json(multi, &keys, net, "[]").unwrap());
+    let partial = json(sign_partial_tx_json(multi, &keys, net).unwrap());
     assert_eq!(partial["remainingSlots"], 1);
     assert_eq!(partial["signedSlots"], 1);
 }
@@ -127,7 +127,7 @@ fn script_builder_p2sh_p2wsh_qr_and_patch_wasm_api() {
         .encode_text()
         .unwrap();
 
-    let m1 = json(apply_sig_patch_to_tx_json(multi, &patch_b, "mainnet").unwrap());
+    let m1 = json(apply_sig_patch_to_tx_json(multi, &patch_b).unwrap());
     assert_eq!(m1["complete"], false);
     assert_eq!(m1["appliedEntries"], 1);
     let partial_str = m1["txJson"].to_string();
@@ -136,23 +136,18 @@ fn script_builder_p2sh_p2wsh_qr_and_patch_wasm_api() {
     verify_saved_partial(multi, &partial_str).unwrap();
 
     // Replay of patch_b is a no-op (appliedEntries == 0).
-    let replay = json(apply_sig_patch_to_tx_json(&partial_str, &patch_b, "mainnet").unwrap());
+    let replay = json(apply_sig_patch_to_tx_json(&partial_str, &patch_b).unwrap());
     assert_eq!(replay["appliedEntries"], 0);
     assert_eq!(replay["complete"], false);
 
     // Applying patch_a completes the transaction and matches audit.
-    let m2 = json(apply_sig_patch_to_tx_json(&partial_str, &patch_a, "mainnet").unwrap());
+    let m2 = json(apply_sig_patch_to_tx_json(&partial_str, &patch_a).unwrap());
     assert_eq!(m2["complete"], true);
     let hex = m2["signedHex"].as_str().unwrap();
     assert_eq!(audit_signed_tx(multi, hex).unwrap(), "[]");
 
     // Partial sign_tx_json with allow_partial=true leaves unmatched inputs reported.
     let only_a = serde_json::to_string(&[wifs[0]]).unwrap();
-    let partial_raw = json(sign_tx_json(multi, &only_a, "mainnet", "[]", true).unwrap());
+    let partial_raw = json(sign_tx_json(multi, &only_a, "mainnet", true).unwrap());
     assert_eq!(partial_raw["outcome"]["unrecognized"], serde_json::json!([0]));
-
-    // Explicit sighash override codes via sign_tx_json.
-    let basic = include_str!("../../pico-sim/demos/01_basic.json");
-    let custom_sh = json(sign_tx_json(basic, &only_a, "mainnet", "[129]", false).unwrap());
-    assert_eq!(custom_sh["outcome"]["signed"][0]["sighashType"], 129);
 }

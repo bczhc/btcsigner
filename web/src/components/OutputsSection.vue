@@ -215,7 +215,7 @@ function commitAmountExpr(o: UiOutput) {
         Outputs 输出
         <span class="badge">{{ outputs.length }}</span>
       </h2>
-      <div class="row section-actions outputs-actions">
+      <div class="row outputs-actions">
         <button class="btn btn-sm btn-primary" @click="addOutput('address')">+ 收款地址</button>
         <button class="btn btn-sm" @click="addOutput('op_return')">+ OP_RETURN</button>
         <button class="btn btn-sm" @click="addOutput('script')">+ 原始脚本</button>

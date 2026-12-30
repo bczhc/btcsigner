@@ -47,7 +47,7 @@ impl LoadedKey {
             return Err(Error::owned(format!(
                 "WIF key is a {} key, but selected network is {}",
                 kind_name(private.network),
-                network_name(network)
+                crate::network_name(network)
             )));
         }
         Self::from_private(private, network)
@@ -175,16 +175,6 @@ fn kind_name(kind: NetworkKind) -> &'static str {
     match kind {
         NetworkKind::Main => "mainnet",
         NetworkKind::Test => "testnet",
-    }
-}
-
-fn network_name(network: Network) -> &'static str {
-    match network {
-        Network::Bitcoin => "mainnet",
-        Network::Testnet => "testnet",
-        Network::Testnet4 => "testnet4",
-        Network::Signet => "signet",
-        Network::Regtest => "regtest",
     }
 }
 

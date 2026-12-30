@@ -49,7 +49,6 @@
 
     <style name="Widget.PicoHelper.ChunkChip" parent="Widget.Material3.Chip.Assist">
         <item name="chipMinHeight">30dp</item>
-        <item name="chipMinTouchTargetSize">32dp</item>
         <item name="ensureMinTouchTargetSize">false</item>
         <item name="chipStartPadding">8dp</item>
         <item name="chipEndPadding">8dp</item>

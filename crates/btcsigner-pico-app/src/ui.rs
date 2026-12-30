@@ -14,20 +14,6 @@ use embedded_graphics::primitives::{Line, PrimitiveStyle, Rectangle};
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 
 pub const WIDTH: i32 = 128;
-pub const HEIGHT: i32 = 64;
-
-/// Legacy plain-text helper (kept for `ir-rx` / `morse` test bins and simple fallbacks).
-pub fn draw_lines<D>(display: &mut D, lines: &[&str])
-where
-    D: DrawTarget<Color = BinaryColor>,
-{
-    let _ = display.clear(BinaryColor::Off);
-    let style = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
-    for (i, line) in lines.iter().enumerate() {
-        let t = Text::new(line, Point::new(0, (i * 11 + 7) as i32), style);
-        let _ = t.draw(display);
-    }
-}
 
 /// Clear screen and draw an inverted 11px top header bar with left title and optional right badge.
 pub fn begin_frame<D>(display: &mut D, title: &str, right_badge: &str)

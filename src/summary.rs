@@ -217,7 +217,7 @@ pub fn build(
 impl Summary {
     pub fn render(&self) -> String {
         let mut s = String::new();
-        let _ = writeln!(s, "Network: {}", network_name(self.network));
+        let _ = writeln!(s, "Network: {}", crate::network_name(self.network));
         if self.lock_time != 0 {
             let kind = if self.lock_time < 500_000_000 {
                 "block height"
@@ -234,13 +234,6 @@ impl Summary {
                         s,
                         "  #{:<2} {} (P2WPKH) / {} (P2TR) / {} (P2PKH)  [pub: {}]",
                         k.index, w, tr, k.p2pkh, k.pubkey_hex
-                    );
-                }
-                (Some(w), None) => {
-                    let _ = writeln!(
-                        s,
-                        "  #{:<2} {} (P2WPKH) / {} (P2PKH)  [pub: {}]",
-                        k.index, w, k.p2pkh, k.pubkey_hex
                     );
                 }
                 _ => {
@@ -280,10 +273,10 @@ impl Summary {
                 Status::Sign(t) if !i.slots.is_empty() => {
                     format!("SIGN {} ({} @sig slot(s))", t.name(), i.slots.len())
                 }
-                Status::Sign(t) => match i.key_index {
-                    Some(ki) => format!("SIGN {} (key #{ki}){sh_note}", t.name()),
-                    None => format!("SIGN {}{sh_note}", t.name()),
-                },
+                Status::Sign(t) => {
+                    let ki = i.key_index.expect("standard signable input has key_index");
+                    format!("SIGN {} (key #{ki}){sh_note}", t.name())
+                }
                 Status::Partial(t) => {
                     let matched = i.slots.iter().filter(|sl| sl.key_index.is_some()).count();
                     format!("PARTIAL {} ({matched}/{} @sig matched)", t.name(), i.slots.len())
@@ -411,15 +404,5 @@ impl Summary {
             }
         }
         s
-    }
-}
-
-fn network_name(n: Network) -> &'static str {
-    match n {
-        Network::Bitcoin => "mainnet",
-        Network::Testnet => "testnet",
-        Network::Signet => "signet",
-        Network::Regtest => "regtest",
-        Network::Testnet4 => "testnet4",
     }
 }

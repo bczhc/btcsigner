@@ -93,7 +93,6 @@ export function signTxJson(
   txJson: TxJson,
   wifs: string[],
   network: NetworkId,
-  sighashCodes: number[],
   allowPartial: boolean,
 ): HotSignResult {
   return JSON.parse(
@@ -101,7 +100,6 @@ export function signTxJson(
       JSON.stringify(txJson),
       JSON.stringify(wifs),
       network,
-      JSON.stringify(sighashCodes),
       allowPartial,
     ),
   )
@@ -111,14 +109,12 @@ export function signPartialTxJson(
   txJson: TxJson,
   wifs: string[],
   network: NetworkId,
-  sighashCodes: number[],
 ): PartialSignResult {
   return JSON.parse(
     sign_partial_tx_json(
       JSON.stringify(txJson),
       JSON.stringify(wifs),
       network,
-      JSON.stringify(sighashCodes),
     ),
   )
 }
@@ -126,9 +122,8 @@ export function signPartialTxJson(
 export function applySigPatchToTxJson(
   txJson: TxJson,
   patchText: string,
-  network: NetworkId,
 ): ApplyPatchResult {
-  return JSON.parse(apply_sig_patch_to_tx_json(JSON.stringify(txJson), patchText, network))
+  return JSON.parse(apply_sig_patch_to_tx_json(JSON.stringify(txJson), patchText))
 }
 
 export function verifySavedPartial(original: TxJson, saved: TxJson) {

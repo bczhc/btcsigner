@@ -15,9 +15,8 @@ use btcsigner_core::script::{
     inspect_script, script_to_p2sh, script_to_p2wsh, ScriptKind,
 };
 use btcsigner_core::sign::{
-    collect_non_all_sighashes, default_sighash_for_kind, inspect_inputs, parse_sighash_code,
-    sign_all, sign_all_with_sighash_codes, sign_partial_json, validate_tx_sighashes,
-    InputInspection, InputMatchStatus, SignOutcome,
+    collect_non_all_sighashes, default_sighash_for_kind, inspect_inputs, sign_all,
+    sign_partial_json, validate_tx_sighashes, InputInspection, InputMatchStatus, SignOutcome,
 };
 use btcsigner_core::{encode_hex, parse_hex, parse_network, sha256_hex};
 use qrcode::render::svg;
@@ -499,7 +498,6 @@ struct HotSignResult {
     txid: String,
     wtxid: String,
     outcome: SignOutcome,
-    decoded: DecodedTx,
 }
 
 #[wasm_bindgen]
@@ -507,13 +505,11 @@ pub fn sign_tx_json(
     tx_json_str: &str,
     wifs_json: &str,
     network: &str,
-    sighash_codes_json: &str,
     allow_partial: bool,
 ) -> Result<String, JsValue> {
     let net = parse_network(network).map_err(err_js)?;
     let tx_json: TxJson = serde_json::from_str(tx_json_str).map_err(err_js)?;
     let wif_lines: Vec<String> = serde_json::from_str(wifs_json).map_err(err_js)?;
-    let sighash_codes: Vec<u32> = serde_json::from_str(sighash_codes_json).map_err(err_js)?;
 
     let mut keys: Vec<LoadedKey> = Vec::new();
     for (idx, raw) in wif_lines.iter().enumerate() {
@@ -527,16 +523,7 @@ pub fn sign_tx_json(
     }
 
     let mut tx = tx_json.to_transaction().map_err(err_js)?;
-    let outcome = if sighash_codes.is_empty() {
-        sign_all(&tx_json, &mut tx, &keys, EcdsaSighashType::All).map_err(err_js)?
-    } else {
-        let codes: Vec<u32> = sighash_codes
-            .into_iter()
-            .map(parse_sighash_code)
-            .collect::<btcsigner_core::Result<_>>()
-            .map_err(err_js)?;
-        sign_all_with_sighash_codes(&tx_json, &mut tx, &keys, &codes).map_err(err_js)?
-    };
+    let outcome = sign_all(&tx_json, &mut tx, &keys, EcdsaSighashType::All).map_err(err_js)?;
 
     if !allow_partial && !outcome.unrecognized.is_empty() {
         return Err(err_js(format!(
@@ -546,14 +533,11 @@ pub fn sign_tx_json(
     }
 
     let signed_hex = encode_hex(&serialize(&tx));
-    let decoded = decode_tx_hex(&signed_hex, net).map_err(err_js)?;
-
     to_json(&HotSignResult {
         signed_hex,
-        txid: decoded.txid.clone(),
-        wtxid: decoded.wtxid.clone(),
+        txid: tx.compute_txid().to_string(),
+        wtxid: tx.compute_wtxid().to_string(),
         outcome,
-        decoded,
     })
 }
 
@@ -575,12 +559,10 @@ pub fn sign_partial_tx_json(
     tx_json_str: &str,
     wifs_json: &str,
     network: &str,
-    sighash_codes_json: &str,
 ) -> Result<String, JsValue> {
     let net = parse_network(network).map_err(err_js)?;
     let tx_json: TxJson = serde_json::from_str(tx_json_str).map_err(err_js)?;
     let wif_lines: Vec<String> = serde_json::from_str(wifs_json).map_err(err_js)?;
-    let sighash_codes: Vec<u32> = serde_json::from_str(sighash_codes_json).map_err(err_js)?;
 
     let mut keys: Vec<LoadedKey> = Vec::new();
     for (idx, raw) in wif_lines.iter().enumerate() {
@@ -593,12 +575,7 @@ pub fn sign_partial_tx_json(
         keys.push(k);
     }
 
-    let codes: Vec<u32> = sighash_codes
-        .into_iter()
-        .map(parse_sighash_code)
-        .collect::<btcsigner_core::Result<_>>()
-        .map_err(err_js)?;
-    let res = sign_partial_json(&tx_json, &keys, &codes).map_err(err_js)?;
+    let res = sign_partial_json(&tx_json, &keys, &[]).map_err(err_js)?;
     let minified_json = res.tx_json.to_minified_json().map_err(err_js)?;
     let pretty_json = res.tx_json.to_pretty_json().map_err(err_js)?;
     to_json(&PartialSignResult {
@@ -623,23 +600,13 @@ struct ApplyPatchWasmResult {
     complete: bool,
     signed_hex: Option<String>,
     txid: Option<String>,
-    decoded: Option<DecodedTx>,
 }
 
 #[wasm_bindgen]
-pub fn apply_sig_patch_to_tx_json(
-    tx_json_str: &str,
-    patch_text: &str,
-    network: &str,
-) -> Result<String, JsValue> {
-    let net = parse_network(network).map_err(err_js)?;
+pub fn apply_sig_patch_to_tx_json(tx_json_str: &str, patch_text: &str) -> Result<String, JsValue> {
     let tx_json: TxJson = serde_json::from_str(tx_json_str).map_err(err_js)?;
     let patch = SigPatch::decode_text(patch_text).map_err(err_js)?;
     let res = apply_sig_patch(&tx_json, &patch).map_err(err_js)?;
-    let decoded = match &res.signed_hex {
-        Some(hex) => Some(decode_tx_hex(hex, net).map_err(err_js)?),
-        None => None,
-    };
     to_json(&ApplyPatchWasmResult {
         tx_json: res.tx_json,
         applied_entries: res.applied_entries,
@@ -648,7 +615,6 @@ pub fn apply_sig_patch_to_tx_json(
         complete: res.complete,
         signed_hex: res.signed_hex,
         txid: res.txid,
-        decoded,
     })
 }
 

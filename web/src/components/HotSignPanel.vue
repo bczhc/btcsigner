@@ -93,7 +93,6 @@ watch(
           keyIndex: k.keyIndex,
           pubkeyHex: k.pubkeyHex,
           compressedPubkeyHex: k.compressedPubkeyHex,
-          compressed: Boolean(k.compressed),
         })
       }
     }
@@ -180,7 +179,6 @@ function runHotSign() {
       props.txJson,
       wifLines.value,
       props.network,
-      [],
       allowPartial.value,
     )
     const parts = [
@@ -206,7 +204,7 @@ function runPartialSignJson() {
   partialResult.value = null
   if (!props.txJson) return
   try {
-    const res = signPartialTxJson(props.txJson, wifLines.value, props.network, [])
+    const res = signPartialTxJson(props.txJson, wifLines.value, props.network)
     partialResult.value = res
     emit(
       'notify',

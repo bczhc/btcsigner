@@ -2,7 +2,6 @@
 import { ref } from 'vue'
 import type {
   EsploraUtxo,
-  InputMode,
   LoadedPubkeyOption,
   NetworkId,
   ScriptInspectResult,
@@ -106,12 +105,12 @@ function toggleGlobalRbf() {
   emit('update:inputs', updated)
 }
 
-function addManualInput(mode: InputMode = 'sign') {
+function addManualInput() {
   emit('update:inputs', [
     ...props.inputs,
     {
       id: newId(),
-      mode,
+      mode: 'sign',
       outpointTxId: '',
       outpointIndex: '0',
       sequence: defaultSequence(),
@@ -475,7 +474,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
           <span>RBF</span>
         </label>
       </div>
-      <div class="row section-actions inputs-actions">
+      <div class="row inputs-actions">
         <button
           class="btn btn-sm btn-primary"
           :disabled="offlineMode"
@@ -484,7 +483,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
         >
           按地址查 UTXO
         </button>
-        <button class="btn btn-sm" @click="addManualInput('sign')">+ 手动输入</button>
+        <button class="btn btn-sm" @click="addManualInput()">+ 手动输入</button>
         <button
           class="btn btn-sm inputs-batch-btn"
           :disabled="offlineMode"
@@ -794,7 +793,7 @@ function inspectPrevScript(spkHex: string): { info: ScriptInspectResult | null; 
                       </option>
                     </select>
                     <button
-                      class="btn btn-sm btn-danger sig-slot-del"
+                      class="btn btn-sm btn-danger"
                       @click="removeScriptSigItem(inp.id, si)"
                     >
                       ×

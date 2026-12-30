@@ -5,7 +5,7 @@ use bitcoin::{EcdsaSighashType, Network};
 
 use btcsigner::key::LoadedKey;
 use btcsigner::model::TxJson;
-use btcsigner::{anyhow, encode_hex, sign, summary, Result};
+use btcsigner::{anyhow, encode_hex, parse_network, sign, summary, Result};
 
 fn main() {
     if let Err(e) = run() {
@@ -100,10 +100,7 @@ fn run() -> Result<()> {
     sign::validate_tx_sighashes(&tx_json)?;
     let mut tx = tx_json.to_transaction()?;
 
-    let forced_sighash = match args.sighash {
-        Some(code) => Some(sign::parse_sighash_code(code)?),
-        None => None,
-    };
+    let forced_sighash = args.sighash;
 
     let sum = summary::build(&tx_json, &tx, &keys, forced_sighash);
     print!("{}", sum.render());
@@ -214,16 +211,6 @@ fn read_input(path: &str) -> Result<String> {
         Ok(s)
     } else {
         Ok(std::fs::read_to_string(path)?)
-    }
-}
-
-fn parse_network(s: &str) -> Result<Network> {
-    match s {
-        "mainnet" => Ok(Network::Bitcoin),
-        "testnet4" => Ok(Network::Testnet4),
-        other => Err(anyhow!(
-            "unsupported network \"{other}\" (supported: mainnet, testnet4)"
-        )),
     }
 }
 

@@ -53,8 +53,6 @@ class QrScannerOverlayView @JvmOverloads constructor(
     private val bracketPath = Path()
     private val arcRect = RectF()
 
-    var onScanRectChanged: ((RectF) -> Unit)? = null
-
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
@@ -68,7 +66,6 @@ class QrScannerOverlayView @JvmOverloads constructor(
 
         scanRect.set(left, top, left + side, top + side)
         rebuildPaths(w.toFloat(), h.toFloat())
-        onScanRectChanged?.invoke(RectF(scanRect))
     }
 
     private fun rebuildPaths(viewWidth: Float, viewHeight: Float) {

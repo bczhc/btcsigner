@@ -72,7 +72,6 @@ pub struct SignPatchOutcome {
     pub updated_tx_json: TxJson,
     pub signed_slots: usize,
     pub remaining_slots: usize,
-    pub signed_inputs: usize,
     pub remaining_inputs: usize,
     pub complete: bool,
 }
@@ -356,7 +355,6 @@ pub fn sign_to_patch(
         updated_tx_json: partial.tx_json,
         signed_slots: partial.signed_slots,
         remaining_slots: partial.remaining_slots,
-        signed_inputs: partial.signed_inputs,
         remaining_inputs: partial.remaining_inputs,
         complete: partial.complete,
     })

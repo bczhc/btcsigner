@@ -62,12 +62,12 @@ function submitHexToVerify() {
   }
 }
 
-function submitHexToEditor(append: boolean) {
+function submitHexToEditor() {
   error.value = ''
   const clean = text.value.replace(/\s+/g, '')
   try {
     const res = decodeRawTxHex(clean, props.network)
-    emit('importJson', { txJson: res.txJson, append })
+    emit('importJson', { txJson: res.txJson, append: false })
     text.value = ''
     emit('close')
   } catch (e: unknown) {
@@ -197,7 +197,7 @@ async function submitTxidToEditor() {
           </button>
         </template>
         <template v-else-if="tab === 'hex'">
-          <button class="btn" :disabled="!text.trim()" @click="submitHexToEditor(false)">
+          <button class="btn" :disabled="!text.trim()" @click="submitHexToEditor()">
             载入编辑器
           </button>
           <button class="btn btn-primary" :disabled="!text.trim()" @click="submitHexToVerify">

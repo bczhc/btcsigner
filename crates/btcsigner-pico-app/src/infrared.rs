@@ -14,7 +14,6 @@ enum State {
     BitPeriod {
         high_start_at: u64,
         low_start_at: u64,
-        low_end_at: u64,
         state: BitPeriodState,
     },
 }
@@ -77,7 +76,6 @@ impl IrDecoder {
                     self.state = State::BitPeriod {
                         high_start_at: now,
                         low_start_at: 0,
-                        low_end_at: 0,
                         state: BitPeriodState::HighStart,
                     };
                 }
@@ -85,7 +83,6 @@ impl IrDecoder {
             State::BitPeriod {
                 ref mut high_start_at,
                 ref mut low_start_at,
-                ref mut low_end_at,
                 state: ref mut period_state,
             } => {
                 match period_state {
@@ -110,11 +107,8 @@ impl IrDecoder {
                         // decode the old period and start a new period
                         if signal {
                             *period_state = BitPeriodState::HighStart;
-                            *low_end_at = now;
 
-                            let low_duration = *low_end_at - *low_start_at;
-                            let _high_duration = *low_start_at - *high_start_at;
-                            // let ratio = low_duration as f64 / high_duration as f64;
+                            let low_duration = now - *low_start_at;
                             let ratio = low_duration as f64 / 562.5;
                             if (0.5..=2.0).contains(&ratio) {
                                 // logical bit 0

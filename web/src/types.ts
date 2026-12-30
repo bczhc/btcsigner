@@ -223,7 +223,6 @@ export interface LoadedPubkeyOption {
   keyIndex: number
   pubkeyHex: string
   compressedPubkeyHex: string
-  compressed: boolean
 }
 
 export type SignableInputType =
@@ -299,7 +298,6 @@ export interface ApplyPatchResult {
   complete: boolean
   signedHex: string | null
   txid: string | null
-  decoded: DecodedTx | null
 }
 
 export interface DecodedInput {
@@ -367,7 +365,6 @@ export interface HotSignResult {
   txid: string
   wtxid: string
   outcome: SignOutcome
-  decoded: DecodedTx
 }
 
 export interface PartialSignResult {

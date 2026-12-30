@@ -60,17 +60,6 @@ pub fn sha16(data: &[u8]) -> String<16> {
     s
 }
 
-/// Build the printable payload for chunk `index` (0-based) into `out` using `QR_MAGIC` (`BTC1`).
-pub fn build_payload(
-    data: &[u8],
-    index: usize,
-    total: usize,
-    sha: &str,
-    out: &mut String<256>,
-) {
-    build_payload_with_magic(QR_MAGIC, data, index, total, sha, out);
-}
-
 /// Build the printable payload for chunk `index` (0-based) into `out` with an explicit magic
 /// (`BTC1` for full raw transactions, `BTCP1` for compact signature patches).
 pub fn build_payload_with_magic(
@@ -90,15 +79,6 @@ pub fn build_payload_with_magic(
     for &b in &data[start..end] {
         write!(out, "{:02X}", b).unwrap();
     }
-}
-
-/// Encode `payload` and render it on the left 64x64 area (ECC Medium), with
-/// `label` drawn in the top-right.
-pub fn render<D>(display: &mut D, payload: &str, label: &str) -> Result<()>
-where
-    D: DrawTarget<Color = BinaryColor>,
-{
-    render_lines_ecc(display, payload, &[label], QrCodeEcc::Medium)
 }
 
 /// Encode `payload` and render it on the left 64x64 area (ECC Medium), with up

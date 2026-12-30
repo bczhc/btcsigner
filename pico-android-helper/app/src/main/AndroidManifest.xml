@@ -3,7 +3,6 @@
 
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.TRANSMIT_IR" />
-    <uses-permission android:name="android.permission.TRANSMIT_INFRARED" />
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
@@ -11,7 +10,7 @@
         android:name="android.hardware.camera.flash"
         android:required="false" />
     <uses-feature
-        android:name="android.hardware.ConsumerIrManager"
+        android:name="android.hardware.consumerir"
         android:required="false" />
 
     <application

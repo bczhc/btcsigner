@@ -8,7 +8,7 @@
 use bitcoin::Network;
 
 use btcsigner::key::LoadedKey;
-use btcsigner::{anyhow, encode_hex, Result};
+use btcsigner::{anyhow, encode_hex, network_name, parse_network, Result};
 
 fn main() {
     if let Err(e) = run() {
@@ -38,15 +38,7 @@ fn parse_args() -> Result<Args> {
                 .push(it.next().ok_or_else(|| anyhow!("--key-file needs a value"))?),
             "--network" => {
                 let v = it.next().ok_or_else(|| anyhow!("--network needs a value"))?;
-                a.network = match v.as_str() {
-                    "mainnet" => Network::Bitcoin,
-                    "testnet4" => Network::Testnet4,
-                    other => {
-                        return Err(anyhow!(
-                            "unsupported network \"{other}\" (supported: mainnet, testnet4)"
-                        ))
-                    }
-                };
+                a.network = parse_network(&v)?;
             }
             "-h" | "--help" => {
                 print_help();
@@ -113,16 +105,6 @@ fn print_key(i: usize, key: &LoadedKey) {
     }
     println!("    P2PKH:   {}", key.p2pkh_address());
     println!("    P2PKH spk:  {}", encode_hex(key.p2pkh_script().as_bytes()));
-}
-
-fn network_name(n: Network) -> &'static str {
-    match n {
-        Network::Bitcoin => "mainnet",
-        Network::Testnet => "testnet",
-        Network::Signet => "signet",
-        Network::Regtest => "regtest",
-        Network::Testnet4 => "testnet4",
-    }
 }
 
 fn print_help() {

@@ -49,20 +49,6 @@ pub fn ecdsa_sighash_symbol(sh: EcdsaSighashType) -> &'static str {
     }
 }
 
-/// Canonical symbolic name for a consensus sighash code (`0x00`..`0x83`).
-pub fn sighash_code_symbol(code: u32) -> &'static str {
-    match code {
-        0x00 => "default",
-        0x01 => "all",
-        0x02 => "none",
-        0x03 => "single",
-        0x81 => "allacp",
-        0x82 => "noneacp",
-        0x83 => "singleacp",
-        _ => "?",
-    }
-}
-
 /// Parse a symbolic ECDSA sighash name (case-insensitive).
 ///
 /// Canonical forms: `all`, `none`, `single`, `allacp`, `noneacp`, `singleacp`.

@@ -77,11 +77,6 @@ pub fn parse_tap_sighash(code: u32) -> Result<TapSighashType> {
     }
 }
 
-/// Concise human-readable label for a standard ECDSA sighash type.
-pub fn sighash_short_name(sh: EcdsaSighashType) -> &'static str {
-    sighash_code_short_name(sh.to_u32())
-}
-
 /// Concise human-readable label for any standard ECDSA or Taproot sighash code.
 pub fn sighash_code_short_name(code: u32) -> &'static str {
     match code {
@@ -130,17 +125,6 @@ pub fn resolve_input_sighash_code(input: &TxInJson, forced_default: Option<u32>)
         ));
     }
     Ok(code)
-}
-
-/// Resolve an input's effective ECDSA sighash type (`input.sighash` if set, otherwise `default`).
-pub fn resolve_input_sighash(
-    input: &TxInJson,
-    default: EcdsaSighashType,
-) -> Result<EcdsaSighashType> {
-    match input.sighash {
-        Some(code) => parse_sighash(code),
-        None => Ok(default),
-    }
 }
 
 /// Validate all optional `sighash` fields and any `@sig:` template inputs in `tx_json`.
@@ -916,17 +900,6 @@ pub fn sign_all(
         let codes = vec![default_sighash.to_u32(); tx_json.input.len()];
         sign_all_with_sighash_codes(tx_json, tx, keys, &codes)
     }
-}
-
-/// Sign every signable input in place with an explicit `EcdsaSighashType` override per input.
-pub fn sign_all_with_sighashes(
-    tx_json: &TxJson,
-    tx: &mut Transaction,
-    keys: &[LoadedKey],
-    sighash_types: &[EcdsaSighashType],
-) -> Result<SignOutcome> {
-    let codes: Vec<u32> = sighash_types.iter().map(|s| s.to_u32()).collect();
-    sign_all_with_sighash_codes(tx_json, tx, keys, &codes)
 }
 
 struct PendingInputWrite {

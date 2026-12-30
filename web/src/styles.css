@@ -12,7 +12,6 @@
   --primary-soft: #eff6ff;
   --mainnet: #c2410c;
   --mainnet-bg: #fff7ed;
-  --mainnet-border: #fdba74;
   --testnet: #0369a1;
   --testnet-bg: #f0f9ff;
   --testnet-border: #7dd3fc;
@@ -755,7 +754,6 @@ select {
   border-radius: 8px;
 }
 
-.qr-box :deep(svg),
 .qr-box svg {
   max-width: 240px;
   width: 100%;

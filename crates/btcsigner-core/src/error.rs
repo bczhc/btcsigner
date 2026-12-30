@@ -30,15 +30,3 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<&'static str> for Error {
-    fn from(s: &'static str) -> Self {
-        Error::msg(s)
-    }
-}
-
-impl From<String> for Error {
-    fn from(s: String) -> Self {
-        Error::owned(s)
-    }
-}

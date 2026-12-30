@@ -32,7 +32,7 @@ use crate::debouncer::{Action, Debouncer};
 use crate::error::{Error, Result};
 use crate::frame_rx::{FrameRx, Verify};
 use crate::key::LoadedKey;
-use crate::keyer::{KeyEvent, Keyer, KeyerMode};
+use crate::keyer::{KeyEvent, Keyer};
 use crate::model::TxJson;
 use crate::morse;
 use crate::qr;
@@ -66,8 +66,6 @@ pub const HIGH_FEE_PCT_NUM: u64 = 10;
 /// RP2040 ROSC + 5-channel ADC thermal/analog noise). Each press & release = 1 event.
 pub const KEYGEN_MIN_EVENTS: u8 = 32;
 pub const KEYGEN_TARGET_EVENTS: u8 = 128;
-/// Ambient OLED refresh interval (~8 FPS) for live KeyGen entropy visualization.
-pub const KEYGEN_VIS_INTERVAL_MICROS: u64 = 120_000;
 /// Maximum number of ADC channels tracked individually for stuck-at health checks.
 const ADC_HEALTH_CHANNELS: usize = 5;
 /// Number of scrolling timing-jitter bars shown in the KeyGen oscilloscope.
@@ -477,7 +475,7 @@ impl App {
             txid: String::new(),
             qr_total: 0,
             qr_index: 0,
-            morse_keyer: Keyer::new(WPM, KeyerMode::Straight),
+            morse_keyer: Keyer::new(WPM),
             settings: Settings::default(),
             pending_gap: Settings::default().morse_gap_units,
             pending_brightness: Settings::default().oled_brightness,
@@ -1442,7 +1440,7 @@ impl App {
     }
 
     fn reset_morse_decoder(&mut self) {
-        self.morse_keyer = Keyer::new(WPM, KeyerMode::Straight);
+        self.morse_keyer = Keyer::new(WPM);
         // Both space events finish a character. NEXT alone advances a mnemonic word.
         let gap = u64::from(self.settings.morse_gap_units);
         self.morse_keyer.char_space_units = gap;
@@ -2389,8 +2387,8 @@ impl App {
         let mut redraw = false;
         if let Some(action) = self.morse_deb.poll(now, pressed) {
             match action {
-                Action::Down => self.morse_keyer.set_dit(true, now),
-                Action::Up => self.morse_keyer.set_dit(false, now),
+                Action::Down => self.morse_keyer.set_pressed(true, now),
+                Action::Up => self.morse_keyer.set_pressed(false, now),
             }
         }
         for ev in self.morse_keyer.tick(now) {
@@ -2442,7 +2440,6 @@ impl App {
                     self.seq_overflow = false;
                     redraw = true;
                 }
-                KeyEvent::KeyOn | KeyEvent::KeyOff => {}
             }
         }
         StepResult {
@@ -2473,8 +2470,8 @@ impl App {
         let mut redraw = false;
         if let Some(action) = self.morse_deb.poll(now, pressed) {
             match action {
-                Action::Down => self.morse_keyer.set_dit(true, now),
-                Action::Up => self.morse_keyer.set_dit(false, now),
+                Action::Down => self.morse_keyer.set_pressed(true, now),
+                Action::Up => self.morse_keyer.set_pressed(false, now),
             }
         }
         for ev in self.morse_keyer.tick(now) {
@@ -2495,7 +2492,6 @@ impl App {
                     self.finish_text_char();
                     redraw = true;
                 }
-                KeyEvent::KeyOn | KeyEvent::KeyOff => {}
             }
         }
         StepResult {

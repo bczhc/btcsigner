@@ -12,7 +12,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::{anyhow, Result};
 
-const WORDS: &str = include_str!("english.txt");
+const WORDS: &str = include_str!("../crates/btcsigner-pico-app/src/english.txt");
 
 fn word_to_index() -> &'static HashMap<&'static str, u16> {
     static MAP: OnceLock<HashMap<&'static str, u16>> = OnceLock::new();

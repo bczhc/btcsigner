@@ -32,7 +32,7 @@ async function fetchText(url: string, init?: RequestInit): Promise<string> {
 export async function verifyApiNetwork(
   baseUrl: string,
   expected: NetworkId,
-): Promise<{ ok: boolean; actualHash: string; detectedNetwork: NetworkId | 'unknown' }> {
+): Promise<{ ok: boolean; detectedNetwork: NetworkId | 'unknown' }> {
   const base = normalizeBaseUrl(baseUrl)
   const hash = (await fetchText(`${base}/block-height/0`)).toLowerCase()
   let detectedNetwork: NetworkId | 'unknown' = 'unknown'
@@ -40,7 +40,6 @@ export async function verifyApiNetwork(
   else if (hash === GENESIS_HASHES.testnet4) detectedNetwork = 'testnet4'
   return {
     ok: hash === GENESIS_HASHES[expected],
-    actualHash: hash,
     detectedNetwork,
   }
 }

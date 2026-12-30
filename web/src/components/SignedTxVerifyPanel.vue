@@ -73,7 +73,7 @@ function onApplySigPatch() {
     return
   }
   try {
-    const res = applySigPatchToTxJson(props.draftTxJson, props.modelValue.trim(), props.network)
+    const res = applySigPatchToTxJson(props.draftTxJson, props.modelValue.trim())
     if (res.appliedEntries === 0) {
       emit('notify', '补丁内容已存在，草稿未修改')
       return

@@ -9,7 +9,7 @@ use bitcoin::secp256k1::SecretKey;
 use bitcoin::{Network, PrivateKey};
 
 use btcsigner::key::LoadedKey;
-use btcsigner::{anyhow, bip39, encode_hex, Result};
+use btcsigner::{anyhow, bip39, encode_hex, network_name, parse_network, Result};
 
 fn main() {
     if let Err(e) = run() {
@@ -37,15 +37,7 @@ fn parse_args() -> Result<Args> {
             }
             "--network" => {
                 let v = it.next().ok_or_else(|| anyhow!("--network needs a value"))?;
-                network = match v.as_str() {
-                    "mainnet" => Network::Bitcoin,
-                    "testnet4" => Network::Testnet4,
-                    other => {
-                        return Err(anyhow!(
-                            "unsupported network \"{other}\" (supported: mainnet, testnet4)"
-                        ))
-                    }
-                };
+                network = parse_network(&v)?;
             }
             "-h" | "--help" => {
                 print_help();
@@ -98,16 +90,6 @@ fn run() -> Result<()> {
     println!("P2TR:    {}", key.p2tr_address().expect("compressed key"));
     println!("P2PKH:   {}", key.p2pkh_address());
     Ok(())
-}
-
-fn network_name(n: Network) -> &'static str {
-    match n {
-        Network::Bitcoin => "mainnet",
-        Network::Testnet => "testnet",
-        Network::Signet => "signet",
-        Network::Regtest => "regtest",
-        Network::Testnet4 => "testnet4",
-    }
 }
 
 fn print_help() {

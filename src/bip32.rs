@@ -89,12 +89,12 @@ fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode_hex;
+    use crate::{encode_hex, parse_hex};
 
     #[test]
     fn master_key_test_vector_1() {
         // BIP32 test vector 1: seed 000102...0f -> master key e8f32e72...
-        let seed = hex::decode("000102030405060708090a0b0c0d0e0f").unwrap();
+        let seed = parse_hex("000102030405060708090a0b0c0d0e0f").unwrap();
         let key = master_key(&seed).unwrap();
         assert_eq!(
             encode_hex(&key.secret_bytes()),
