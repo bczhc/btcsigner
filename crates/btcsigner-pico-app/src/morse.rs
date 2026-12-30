@@ -29,3 +29,13 @@ pub fn lookup(seq: &str) -> Option<char> {
     }
     None
 }
+
+pub fn encode(ch: char) -> Option<&'static str> {
+    let lower = ch.to_ascii_lowercase();
+    for &(pat, c) in MORSE {
+        if c == lower {
+            return Some(pat);
+        }
+    }
+    None
+}

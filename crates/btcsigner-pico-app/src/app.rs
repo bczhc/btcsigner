@@ -27,6 +27,7 @@ use embedded_graphics::prelude::DrawTarget;
 use heapless::{String, Vec};
 use sha2::{Digest, Sha256};
 
+use crate::arcade::{Arcade, ARCADE_ITEMS};
 use crate::bip39::{self, zeroize_bytes};
 use crate::debouncer::{Action, Debouncer};
 use crate::error::{Error, Result};
@@ -78,7 +79,7 @@ const P2A_WARN_SATS: u64 = 1_000;
 const KEY_MENU_ITEMS: usize = 6; // P2WPKH, P2TR, P2PKH, PubKey, rekey, options
 const KEY_OPTIONS: [&str; 4] = ["Edit memo", "Clear memo", "Show words 1+2", "Delete key"];
 const MEMO_WINDOW: usize = 12;
-const TOOLS_MENU_ITEMS: usize = 9; // Network, Key Generator, Morse Gap, Brightness, OLED Refresh, Screen Off, Auto Lock, About, Lock & Wipe
+const TOOLS_MENU_ITEMS: usize = 10; // Network, Key Generator, Morse Gap, Brightness, OLED Refresh, Screen Off, Auto Lock, About, Lock & Wipe, Arcade
 const KEYGEN_SAVE_ITEMS: u8 = 3; // Save to Flash, RAM only, Discard
 
 pub use crate::journal::KeyStore;
@@ -145,6 +146,8 @@ pub enum Ui {
     AutoLockTimeout,
     ConfirmSwitch,
     About,
+    Arcade,
+    ArcadeGame,
     KeyGenEntropy,
     KeyGenShow,
     KeyGenVerify,
@@ -402,6 +405,7 @@ pub struct App {
     screen_off: bool,
     wake_swallow: bool,
     morse_wake_swallow: bool,
+    arcade: Arcade,
 }
 
 impl App {
@@ -518,6 +522,7 @@ impl App {
             screen_off: false,
             wake_swallow: false,
             morse_wake_swallow: false,
+            arcade: Arcade::new(),
         }
     }
 
@@ -573,9 +578,10 @@ impl App {
         Some(s)
     }
 
-    /// Returns `true` when the offline Key Generator is actively collecting entropy.
+    /// Returns `true` when the offline Key Generator or Entropy Oracle wants live HW noise.
     pub fn needs_entropy(&self) -> bool {
         self.ui == Ui::KeyGenEntropy
+            || (self.ui == Ui::ArcadeGame && self.arcade.wants_entropy())
     }
 
     /// Returns `(rosc_healthy, adc_healthy)` status from hardware entropy health checks.
@@ -751,6 +757,13 @@ impl App {
             self.ui = Ui::KeyOptions;
             res.redraw = true;
         }
+        if self.ui == Ui::ArcadeGame && !self.screen_off {
+            let gs = self.arcade.tick(now_us, &self.entropy_pool);
+            if gs.exit {
+                self.ui = Ui::Arcade;
+            }
+            res.redraw |= gs.redraw;
+        }
         let Some(last) = self.last_activity_us else {
             self.last_activity_us = Some(now_us);
             return res;
@@ -792,6 +805,7 @@ impl App {
                 self.wipe_secrets();
                 self.rx.reset();
                 self.rx_errors = None;
+                self.arcade.close_active();
                 self.ui = Ui::Idle;
                 res.redraw = true;
             }
@@ -930,6 +944,21 @@ impl App {
             Ui::AddingKey => self.tick_morse_adding(pressed, now_us),
             Ui::UnlockKey | Ui::EditMemo => self.tick_morse_text(pressed, now_us),
             Ui::KeyGenEntropy => self.tick_morse_keygen(pressed, now_us),
+            Ui::ArcadeGame => {
+                let gs = self.arcade.on_morse(
+                    pressed,
+                    now_us,
+                    self.settings.morse_gap_units,
+                    &self.entropy_pool,
+                );
+                if gs.exit {
+                    self.ui = Ui::Arcade;
+                }
+                StepResult {
+                    redraw: gs.redraw,
+                    ..Default::default()
+                }
+            }
             _ => StepResult::default(),
         }
     }
@@ -1102,12 +1131,21 @@ impl App {
             self.btns.next_short_fired = false;
         }
 
+        if self.ui == Ui::ArcadeGame {
+            let gs = self.arcade.on_buttons_state(back, ok, next);
+            if gs.exit {
+                self.ui = Ui::Arcade;
+            }
+            res.redraw |= gs.redraw;
+        }
+
         res
     }
 
     fn can_repeat_back(&self) -> bool {
         match self.ui {
             Ui::Tools => self.tools_cursor > 0,
+            Ui::Arcade => self.arcade.cursor > 0,
             Ui::Keys => self.key_cursor > 0,
             Ui::KeyOptions => self.option_cursor > 0,
             Ui::KeyDetail => {
@@ -1128,6 +1166,7 @@ impl App {
     fn can_repeat_next(&self) -> bool {
         match self.ui {
             Ui::Tools => self.tools_cursor + 1 < TOOLS_MENU_ITEMS,
+            Ui::Arcade => self.arcade.cursor + 1 < ARCADE_ITEMS,
             Ui::Keys => self.key_cursor < self.keys.len(),
             Ui::KeyOptions => self.option_cursor + 1 < KEY_OPTIONS.len(),
             Ui::KeyDetail => {
@@ -1602,8 +1641,26 @@ impl App {
                         res.redraw = true;
                         res.request_reset = true;
                     }
+                    9 => {
+                        self.ui = Ui::Arcade;
+                        res.redraw = true;
+                    }
                     _ => {}
                 }
+            }
+            Ui::Arcade => {
+                let now = self.last_activity_us.unwrap_or(0);
+                self.arcade.open_selected(&self.entropy_pool, now);
+                self.ui = Ui::ArcadeGame;
+                res.redraw = true;
+            }
+            Ui::ArcadeGame => {
+                let now = self.last_activity_us.unwrap_or(0);
+                let gs = self.arcade.on_ok_press(now, &self.entropy_pool);
+                if gs.exit {
+                    self.ui = Ui::Arcade;
+                }
+                res.redraw |= gs.redraw;
             }
             Ui::MorseGap => {
                 let mut settings = self.settings;
@@ -2016,6 +2073,21 @@ impl App {
                 self.ui = Ui::Tools;
                 res.redraw = true;
             }
+            Ui::Arcade => {
+                if self.arcade.cursor > 0 {
+                    self.arcade.cursor -= 1;
+                } else {
+                    self.ui = Ui::Tools;
+                }
+                res.redraw = true;
+            }
+            Ui::ArcadeGame => {
+                let gs = self.arcade.on_back_press();
+                if gs.exit {
+                    self.ui = Ui::Arcade;
+                }
+                res.redraw |= gs.redraw;
+            }
             Ui::KeyGenEntropy => {
                 self.clear_keygen_buffers();
                 self.ui = Ui::Tools;
@@ -2201,6 +2273,20 @@ impl App {
                     self.tools_cursor += 1;
                     res.redraw = true;
                 }
+            }
+            Ui::Arcade => {
+                if self.arcade.cursor + 1 < ARCADE_ITEMS {
+                    self.arcade.cursor += 1;
+                    res.redraw = true;
+                }
+            }
+            Ui::ArcadeGame => {
+                let now = self.last_activity_us.unwrap_or(0);
+                let gs = self.arcade.on_next_press(&self.entropy_pool, now);
+                if gs.exit {
+                    self.ui = Ui::Arcade;
+                }
+                res.redraw |= gs.redraw;
             }
             Ui::MorseGap => {
                 self.pending_gap = (self.pending_gap + 1).min(Settings::MAX_GAP);
@@ -2587,6 +2673,8 @@ impl App {
                 ui::draw_footer(display, "<CANCEL", "", "SWITCH>");
             }
             Ui::About => self.render_about(display),
+            Ui::Arcade => self.arcade.render_menu(display),
+            Ui::ArcadeGame => self.arcade.render_active(display),
             Ui::KeyGenEntropy => self.render_keygen_entropy(display),
             Ui::KeyGenShow => self.render_keygen_show(display),
             Ui::KeyGenVerify => self.render_keygen_verify(display),
@@ -3152,7 +3240,8 @@ impl App {
                 5 => ("Screen Off", sleep_s.as_str()),
                 6 => ("Auto Lock", lock_s.as_str()),
                 7 => ("About", "info"),
-                _ => ("Lock & Wipe", "reboot"),
+                8 => ("Lock & Wipe", "reboot"),
+                _ => ("Arcade", "9 toys"),
             };
             ui::draw_menu_row(display, y, left, right, selected);
         }
@@ -5443,5 +5532,76 @@ mod tests {
         assert_eq!(app.ui(), Ui::LockTimeWarn);
         app.handle_back();
         assert_eq!(app.ui(), Ui::Summary);
+    }
+
+    #[test]
+    fn arcade_submenu_launches_all_games_and_respects_auto_lock() {
+        let mut store = MemStore::new();
+        let mut app = App::new(&[]);
+        app.feed_entropy(b"arcade-test-entropy-seed-bytes-01");
+
+        // Enter Tools via long-press BACK on Idle
+        app.poll_buttons(true, false, false, 100_000, &mut store);
+        app.poll_buttons(true, false, false, 950_000, &mut store);
+        app.poll_buttons(false, false, false, 1_000_000, &mut store);
+        assert_eq!(app.ui(), Ui::Tools);
+
+        // Navigate to Arcade (index 9) and open submenu
+        for _ in 0..9 {
+            app.handle_next(&mut store);
+        }
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::Arcade);
+
+        // Open and exit every single game/toy in Arcade (0..ARCADE_ITEMS)
+        let mut t = 1_100_000u64;
+        for idx in 0..ARCADE_ITEMS {
+            assert_eq!(app.arcade.cursor, idx);
+            app.handle_ok(&mut store);
+            assert_eq!(app.ui(), Ui::ArcadeGame);
+            // Trigger an action + advance a couple ticks to verify zero panics
+            app.tick_idle(t);
+            t += 60_000;
+            app.tick_idle(t);
+            // Exit cleanly back to Arcade (Ready screen BACK always exits)
+            app.handle_back();
+            assert_eq!(app.ui(), Ui::Arcade, "game #{idx} failed to exit on BACK");
+            if idx + 1 < ARCADE_ITEMS {
+                app.handle_next(&mut store);
+            }
+        }
+
+        // Open Dino Run (#0), start with Morse key, advance, verify score & auto-lock
+        for _ in 0..(ARCADE_ITEMS - 1) {
+            app.handle_back();
+        }
+        assert_eq!(app.arcade.cursor, 0);
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::ArcadeGame);
+        assert!(app.tick_morse(true, t + 50_000).redraw);
+        app.tick_morse(false, t + 100_000);
+        t += 100_000;
+        app.tick_idle(t);
+        for _ in 0..10 {
+            t += crate::dino::FRAME_MICROS;
+            assert!(app.tick_idle(t).redraw);
+        }
+        // Exit back to Arcade -> session high score is recorded!
+        app.handle_back();
+        assert_eq!(app.ui(), Ui::Arcade);
+        assert!(app.arcade.high_score(0) > 0);
+
+        // Re-enter Entropy Oracle (#7) -> needs_entropy() is true, and auto-lock still fires!
+        for _ in 0..7 {
+            app.handle_next(&mut store);
+        }
+        app.handle_ok(&mut store);
+        assert_eq!(app.ui(), Ui::ArcadeGame);
+        assert!(app.needs_entropy());
+        let lock_res = app.tick_idle(t + AUTO_LOCK_MICROS + 100_000);
+        assert_eq!(app.ui(), Ui::Idle);
+        assert!(app.is_screen_off());
+        assert_eq!(lock_res.display_power, Some(false));
+        assert!(app.arcade.active_game().is_none());
     }
 }
