@@ -15,7 +15,7 @@ Raspberry Pi Pico（RP2040）上的无网 Bitcoin 冷钱包：`no_std` Rust + `e
   - 通过 GP9 直键按莫尔斯（20 WPM）录入 12 词 BIP39 助记词（录入完成校验 4-bit BIP39 checksum，输错可按 BACK 保留已输词回改）。
   - 长按 BACK 进入 `TOOLS` 可调整并持久化保存设备设置到独立的 8 KiB 设置区（主网与 Testnet4 共用）：`Morse Gap`（字符停顿间隔 180~1200 ms，默认 480 ms）、`Brightness`（OLED 5 档亮度，默认 `NORMAL`）、`OLED Refresh`（OLED 面板扫描刷新率 ~70/~105/~125/~150 Hz，默认 ~105 Hz）、`Screen Off`（闲置息屏 1~30 min，默认 2m）、`Auto Lock`（闲置自动上锁 1~60 min，默认 5m）。
   - Flash 末尾 16 KiB 分给主网和 Testnet4，每网各有两个 4 KiB 扇区轮换保存最多 8 组助记词及路径，使用 SHA-256 校验。切网会重新上锁。口令及派生私钥仅在内存中使用。
-  - 每个槽位支持 BIP84、BIP86 和 BIP44。账户、分支和索引默认全 0，在 `Derivation` 中修改。**旧版地址不会自动迁移，首次持久保存会替换当前网络的旧列表**。升级前请备份并阅读 [FLASH.md](FLASH.md)。
+  - 每个槽位支持 BIP84、BIP86 和 BIP44。账户、分支和索引默认全 0，可在 `Derivation` 中修改。请备份完整路径及对应地址。存储和恢复详见 [FLASH.md](FLASH.md)。
   - 解锁后选地址类型，再选地址、公钥或路径。按 OK 切换文字与二维码。删除时从 `Key options` 选择 `Delete key`，再连按 3 次 NEXT 确认。
 - **签**：支持 P2WPKH、P2PKH、P2TR key path 和 P2SH / P2WSH 系列 `@sig` 模板。签名和透传规则见[架构说明](../ARCH.md)。
 - **出（QR）**：签名结果以 **QR 分片**轮播输出（配合 `../pico-android-helper/` 扫码重组），不开启 USB 数据枚举。
