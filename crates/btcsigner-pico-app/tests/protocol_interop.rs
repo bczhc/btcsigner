@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use bitcoin::Network;
 use btcsigner_core::{encode_hex, parse_hex};
 use btcsigner_pico_app::app::{App, Ui};
-use btcsigner_pico_app::frame_rx::{CHUNK, FrameRx, Verify};
+use btcsigner_pico_app::frame_rx::{CHUNK, FrameDecoder, FrameRx, Verify};
 use btcsigner_pico_app::infrared::{Event, IrDecoder};
 use btcsigner_pico_app::journal::{Journal, PAGE, SECTOR_SIZE, STORAGE_SIZE, Sectors};
 use btcsigner_pico_app::qr;
@@ -75,6 +75,23 @@ fn feed_nec_pattern(rx: &mut FrameRx, pattern: &[u64], now_us: &mut u64) -> bool
     completed
 }
 
+/// Same wake sources as the GPIO task: only edges and decoder deadlines.
+fn receive_edges(decoder: &mut FrameDecoder, rx: &mut FrameRx, pulses: &[u64], time: &mut u64) {
+    for (i, &duration) in pulses.iter().enumerate() {
+        let carrier = i % 2 == 0;
+        assert!(decoder.tick(carrier, *time).is_none());
+        *time += duration;
+        if let Some(t) = decoder.deadline().filter(|&t| t <= *time) {
+            assert!(decoder.tick(carrier, t).is_none());
+        }
+    }
+    let end = decoder.deadline().expect("missing frame timeout");
+    assert_eq!(end, *time - pulses.last().unwrap() + 6_001);
+    rx.accept(decoder.tick(false, end).expect("frame not emitted"));
+    assert_eq!(decoder.deadline(), None);
+    *time = end + 20_000;
+}
+
 fn encode_nec_pulses(frame_bytes: &[u8]) -> Vec<u64> {
     let mut out = vec![9_000, 4_500];
     for &byte in frame_bytes {
@@ -110,6 +127,9 @@ fn shared_android_pico_ir_and_qr_golden_vectors() {
 
                 let mut rx = FrameRx::new();
                 let mut now = 10_000u64;
+                let mut gpio = FrameDecoder::default();
+                let mut queued = FrameRx::new();
+                let mut gpio_time = now;
                 for idx in 0..=chunks {
                     let expected_frame = parse_hex(&sec.fields[&format!("frame_{idx}")]).unwrap();
                     let pulses: Vec<u64> = if let Some(raw_nec) = sec.fields.get(&format!("nec_{idx}")) {
@@ -122,6 +142,7 @@ fn shared_android_pico_ir_and_qr_golden_vectors() {
                     } else {
                         encode_nec_pulses(&expected_frame)
                     };
+                    receive_edges(&mut gpio, &mut queued, &pulses, &mut gpio_time);
                     assert!(
                         feed_nec_pattern(&mut rx, &pulses, &mut now),
                         "IR vector {} frame {idx} did not complete",
@@ -129,6 +150,8 @@ fn shared_android_pico_ir_and_qr_golden_vectors() {
                     );
                 }
 
+                assert!(matches!(queued.verify(), Verify::Ok { .. }));
+                assert_eq!(queued.message(), payload.as_slice(), "{}", sec.name);
                 match rx.verify() {
                     Verify::Ok { total_len } => {
                         assert_eq!(total_len, payload.len(), "{}", sec.name);
@@ -176,6 +199,28 @@ fn frame_with_checksum(seq: u8, data: &[u8]) -> Vec<u8> {
     let h = Sha256::digest(&f);
     f.extend_from_slice(&h[..4]);
     f
+}
+
+#[test]
+fn edge_receiver_restarts_on_a_long_mark_and_checks_each_packet() {
+    let mut decoder = FrameDecoder::default();
+    let mut rx = FrameRx::new();
+    let mut now = 0;
+    // Interrupt an unfinished byte with a preamble.
+    for (carrier, dt) in [(true, 9_000), (false, 4_500), (true, 560), (false, 560)] {
+        assert!(decoder.tick(carrier, now).is_none());
+        now += dt;
+    }
+    let header = encode_nec_pulses(&frame_with_checksum(0, &[1]));
+    receive_edges(&mut decoder, &mut rx, &header, &mut now);
+    let mut data = frame_with_checksum(1, b"test");
+    data[2] ^= 1;
+    receive_edges(&mut decoder, &mut rx, &encode_nec_pulses(&data), &mut now);
+    assert!(matches!(rx.verify(), Verify::Errors { bad, .. } if bad.as_slice() == [1]));
+    data[2] ^= 1;
+    receive_edges(&mut decoder, &mut rx, &encode_nec_pulses(&data), &mut now);
+    assert!(matches!(rx.verify(), Verify::Ok { total_len: 4 }));
+    assert_eq!(rx.message(), b"test");
 }
 
 #[test]

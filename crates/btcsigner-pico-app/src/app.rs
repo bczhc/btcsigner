@@ -177,6 +177,7 @@ pub enum Ui {
     Restarting,
 }
 
+mod deadlines;
 mod derived;
 mod paths;
 use btcsigner_core::derivation::{Coordinates, Purpose};
@@ -918,26 +919,43 @@ impl App {
         Ok(())
     }
 
+    pub fn listens_for_ir(&self) -> bool {
+        matches!(self.ui, Ui::Idle | Ui::Receiving)
+    }
+
     /// Feed one IR receiver sample (`signal` = carrier present, `now_us` in micros).
     pub fn tick_ir(&mut self, signal: bool, now_us: u64) -> StepResult {
-        if !matches!(self.ui, Ui::Idle | Ui::Receiving) {
+        if !self.listens_for_ir() {
             return StepResult::default();
         }
         if self.rx.tick(signal, now_us) {
-            self.last_activity_us = Some(now_us);
-            self.rx_errors = None;
-            self.ui = Ui::Receiving;
-            let mut res = StepResult {
-                redraw: true,
-                ..Default::default()
-            };
-            if self.screen_off {
-                self.screen_off = false;
-                res.display_power = Some(true);
-            }
-            return res;
+            return self.ir_received(now_us);
         }
         StepResult::default()
+    }
+
+    /// Accept a complete, still unverified frame captured by the GPIO task.
+    pub fn receive_ir_frame(&mut self, frame: crate::frame_rx::WireFrame, now_us: u64) -> StepResult {
+        if !self.listens_for_ir() {
+            return StepResult::default();
+        }
+        self.rx.accept(frame);
+        self.ir_received(now_us)
+    }
+
+    fn ir_received(&mut self, now_us: u64) -> StepResult {
+        self.last_activity_us = Some(now_us);
+        self.rx_errors = None;
+        self.ui = Ui::Receiving;
+        let mut res = StepResult {
+            redraw: true,
+            ..Default::default()
+        };
+        if self.screen_off {
+            self.screen_off = false;
+            res.display_power = Some(true);
+        }
+        res
     }
 
     /// Feed one Morse key sample (`pressed` = key down, `now_us` in micros).
@@ -4448,6 +4466,7 @@ fn zeroize_string<const N: usize>(s: &mut String<N>) {
 
 #[cfg(test)]
 mod tests {
+    mod deadlines;
     mod display;
     mod hd;
 

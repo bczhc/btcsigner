@@ -20,12 +20,62 @@ pub enum Verify {
     Errors { bad: Vec<u8, 32>, missing: Vec<u8, 32> },
 }
 
-pub struct FrameRx {
+/// One wire frame, including the checksum. Only FrameRx can accept its contents.
+#[derive(Default)]
+pub struct WireFrame {
+    bytes: Vec<u8, 40>,
+    overflow: bool,
+}
+
+impl WireFrame {
+    fn push(&mut self, byte: u8) {
+        self.overflow |= self.bytes.push(byte).is_err();
+    }
+}
+
+/// Small GPIO-side decoder. Message storage and verification stay with the app.
+#[derive(Default)]
+pub struct FrameDecoder {
     decoder: IrDecoder,
     bit_count: u32,
     cur_byte: u8,
-    frame: Vec<u8, 40>,
-    frame_overflow: bool,
+    frame: WireFrame,
+}
+
+impl FrameDecoder {
+    pub fn deadline(&self) -> Option<u64> {
+        self.decoder.deadline()
+    }
+
+    pub fn tick(&mut self, signal: bool, now: u64) -> Option<WireFrame> {
+        match self.decoder.tick(signal, now)? {
+            Event::NewFrameReady => {
+                self.bit_count = 0;
+                self.cur_byte = 0;
+                self.frame = WireFrame::default();
+            }
+            Event::DecodedBit(b) => {
+                self.cur_byte |= (b as u8) << self.bit_count;
+                self.bit_count += 1;
+                if self.bit_count == 8 {
+                    self.frame.push(self.cur_byte);
+                    self.cur_byte = 0;
+                    self.bit_count = 0;
+                }
+            }
+            Event::DataFragReady => {
+                self.bit_count = 0;
+                self.cur_byte = 0;
+                return Some(core::mem::take(&mut self.frame));
+            }
+            Event::DecodedUnknown => {}
+        }
+        None
+    }
+}
+
+pub struct FrameRx {
+    decoder: FrameDecoder,
     pub buf: Box<[u8; MAX_MSG]>,
     data_len: Box<[u8; MAX_SEQ]>,
     status: Box<[u8; MAX_SEQ]>,
@@ -42,11 +92,7 @@ impl Default for FrameRx {
 impl FrameRx {
     pub fn new() -> Self {
         Self {
-            decoder: IrDecoder::new(),
-            bit_count: 0,
-            cur_byte: 0,
-            frame: Vec::new(),
-            frame_overflow: false,
+            decoder: FrameDecoder::default(),
             buf: Box::new([0u8; MAX_MSG]),
             data_len: Box::new([0u8; MAX_SEQ]),
             status: Box::new([0u8; MAX_SEQ]),
@@ -58,38 +104,11 @@ impl FrameRx {
     /// Feed one IR sample (`signal` = carrier present, `now` in micros).
     /// Returns true when a full frame just completed.
     pub fn tick(&mut self, signal: bool, now: u64) -> bool {
-        let mut done = false;
-        if let Some(ev) = self.decoder.tick(signal, now) {
-            match ev {
-                Event::NewFrameReady => {
-                    self.bit_count = 0;
-                    self.cur_byte = 0;
-                    self.frame.clear();
-                    self.frame_overflow = false;
-                }
-                Event::DecodedBit(b) => {
-                    self.cur_byte |= (b as u8) << self.bit_count;
-                    self.bit_count += 1;
-                    if self.bit_count == 8 {
-                        if self.frame.push(self.cur_byte).is_err() {
-                            self.frame_overflow = true;
-                        }
-                        self.cur_byte = 0;
-                        self.bit_count = 0;
-                    }
-                }
-                Event::DataFragReady => {
-                    self.process_frame();
-                    self.frame.clear();
-                    self.frame_overflow = false;
-                    self.bit_count = 0;
-                    self.cur_byte = 0;
-                    done = true;
-                }
-                Event::DecodedUnknown => {}
-            }
-        }
-        done
+        let Some(frame) = self.decoder.tick(signal, now) else {
+            return false;
+        };
+        self.accept(frame);
+        true
     }
 
     /// Directly feed a complete message (chunked into `CHUNK`-byte frames with
@@ -113,34 +132,26 @@ impl FrameRx {
     }
 
     /// Feed one pre-framed packet `[seq][data][sha256(seq+data)[..4]]` directly
-    /// through the same `process_frame()` validation path as hardware IR.
+    /// through the same `accept()` validation path as hardware IR.
     pub fn feed_raw_frame(&mut self, seq: u8, data: &[u8]) {
-        self.frame.clear();
-        self.frame_overflow = false;
-        if self.frame.push(seq).is_err() {
-            self.frame_overflow = true;
-        }
+        let mut frame = WireFrame::default();
+        frame.push(seq);
         for &b in data {
-            if self.frame.push(b).is_err() {
-                self.frame_overflow = true;
-            }
+            frame.push(b);
         }
-        if !self.frame_overflow {
-            let h = Sha256::digest(&self.frame);
+        if !frame.overflow {
+            let h = Sha256::digest(&frame.bytes);
             for &b in &h[..4] {
-                if self.frame.push(b).is_err() {
-                    self.frame_overflow = true;
-                }
+                frame.push(b);
             }
         }
-        self.process_frame();
-        self.frame.clear();
-        self.frame_overflow = false;
+        self.accept(frame);
     }
 
-    fn process_frame(&mut self) {
-        let frame = &self.frame;
-        if self.frame_overflow {
+    /// Verify the checksum and record the frame or mark its sequence as bad.
+    pub fn accept(&mut self, packet: WireFrame) {
+        let frame = &packet.bytes;
+        if packet.overflow {
             if let Some(&seq) = frame.first() {
                 self.status[seq as usize] = 2;
             }
@@ -187,11 +198,7 @@ impl FrameRx {
     }
 
     pub fn reset(&mut self) {
-        self.decoder.reset();
-        self.frame.clear();
-        self.frame_overflow = false;
-        self.bit_count = 0;
-        self.cur_byte = 0;
+        self.decoder = FrameDecoder::default();
         self.total_frames = None;
         self.received = 0;
         for x in self.buf.iter_mut() {

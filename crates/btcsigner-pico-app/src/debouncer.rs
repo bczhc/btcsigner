@@ -89,6 +89,13 @@ impl Debouncer {
         }
     }
 
+    pub(crate) fn deadline(&self) -> Option<u64> {
+        match self.state {
+            State::Debouncing { deadline, .. } => Some(deadline),
+            _ => None,
+        }
+    }
+
     /// Call every tick with the current physical pin state.
     ///
     /// `now` is the current time in **microseconds** (`u64`).  On a PC use

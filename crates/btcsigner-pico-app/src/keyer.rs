@@ -52,6 +52,10 @@ impl Keyer {
         }
     }
 
+    pub(crate) fn deadline(&self) -> Option<u64> {
+        self.char_deadline.into_iter().chain(self.word_deadline).min()
+    }
+
     pub fn is_key_on(&self) -> bool {
         self.pressed
     }

@@ -22,6 +22,7 @@ use core::cell::Cell;
 use defmt::info;
 use embassy_executor::Spawner;
 use embassy_futures::poll_once;
+use embassy_futures::select::{select, select4};
 use embassy_rp::adc::{self, Adc, Blocking, Channel};
 use embassy_rp::bind_interrupts;
 use embassy_rp::clocks::RoscRng;
@@ -35,10 +36,9 @@ use ssd1306_async::i2c_interface::I2CDisplayInterface;
 use ssd1306_async::prelude::*;
 use {defmt_rtt as _, panic_probe as _};
 
-use btcsigner_pico::app::{App, StepResult};
-use btcsigner_pico::display::{
-    I2cBus, SignerDisplayInterface, SignerOled, brightness_from_level,
-};
+use btcsigner_pico::app::{App, StepResult, Ui};
+use btcsigner_pico::display::{I2cBus, SignerDisplayInterface, SignerOled, brightness_from_level};
+use btcsigner_pico::input;
 use btcsigner_pico::storage;
 
 #[global_allocator]
@@ -49,16 +49,18 @@ bind_interrupts!(struct Irqs {
 });
 
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) {
+async fn main(spawner: Spawner) {
     init_heap();
     let p = embassy_rp::init(Default::default());
 
     let ir_pin = Input::new(p.PIN_5, Pull::Up);
     let morse_pin = Input::new(p.PIN_9, Pull::Up);
-    let mut btn_back = Input::new(p.PIN_1, Pull::Up);
-    let btn_ok = Input::new(p.PIN_2, Pull::Up);
-    let mut btn_next = Input::new(p.PIN_3, Pull::Up);
-    let btn_bootsel = Input::new(p.PIN_4, Pull::Up);
+    let mut buttons = input::Buttons {
+        back: Input::new(p.PIN_1, Pull::Up),
+        ok: Input::new(p.PIN_2, Pull::Up),
+        next: Input::new(p.PIN_3, Pull::Up),
+        bootsel: Input::new(p.PIN_4, Pull::Up),
+    };
 
     let mut i2c_config = i2c::Config::default();
     i2c_config.frequency = 400_000;
@@ -88,13 +90,17 @@ async fn main(_spawner: Spawner) {
         }
         let _ = display.flush().await;
         if !mainnet {
-            wait_for_reboot(&btn_ok, &btn_bootsel).await;
+            wait_for_reboot(&mut buttons.ok, &mut buttons.bootsel).await;
         }
-        embassy_futures::select::select(wait_for_reboot(&btn_ok, &btn_bootsel), async {
-            btn_next.wait_for_high().await;
-            btn_next.wait_for_low().await;
-            btn_next.wait_for_high().await;
-        }).await;
+        select(
+            wait_for_reboot(&mut buttons.ok, &mut buttons.bootsel),
+            async {
+                buttons.next.wait_for_high().await;
+                buttons.next.wait_for_low().await;
+                buttons.next.wait_for_high().await;
+            },
+        )
+        .await;
         network = bitcoin::Network::Testnet4;
     };
 
@@ -129,21 +135,23 @@ async fn main(_spawner: Spawner) {
     app.render(&mut display);
     let _ = display.flush().await;
 
+    spawner.spawn(input::infrared(ir_pin).unwrap());
+    let mut morse = input::Morse::start(spawner, morse_pin);
+    input::listen(app.listens_for_ir());
+
     let mut cat = btcsigner_pico::ui::cat::Animation::default();
     cat.reset(Instant::now().as_micros());
     let mut last_carrier = 0;
-
+    let mut morse_down = false;
     loop {
-        if !btn_bootsel.is_high() {
+        if buttons.bootsel.is_low() {
             app.wipe_secrets();
             enter_bootsel();
         }
 
         let now = Instant::now().as_micros();
         let mut step = StepResult::default();
-
-        // Continuously mix interleaved RP2040 ROSC + 5-channel ADC noise while in KeyGen,
-        // and throttle ambient OLED visualization redraws to ~8 FPS (~120 ms).
+        let listening = app.listens_for_ir();
         if app.needs_entropy() {
             sample_hw_entropy_round(&mut adc, &mut adc_chs, &mut app);
             step.merge(app.tick_keygen_vis(now));
@@ -151,24 +159,24 @@ async fn main(_spawner: Spawner) {
             sample_arcade_entropy_round(&mut adc, &mut adc_chs, &mut app);
         }
 
-        // IR polling for the unsigned tx.
-        let carrier = ir_pin.is_low();
-        if carrier {
-            last_carrier = now;
+        if let Some(t) = input::LAST_CARRIER.try_take() {
+            last_carrier = t;
         }
-        step.merge(app.tick_ir(carrier, now));
-
-        // Morse polling for mnemonic / passphrase entry.
-        step.merge(app.tick_morse(!morse_pin.is_high(), now));
-
-        // 3-button polling (non-blocking debounce, wake-swallow, + long presses).
-        step.merge(app.poll_buttons(
-            !btn_back.is_high(),
-            !btn_ok.is_high(),
-            !btn_next.is_high(),
-            now,
-            &mut flash,
-        ));
+        while let Ok(frame) = input::FRAMES.try_receive() {
+            step.merge(app.receive_ir_frame(frame, now));
+        }
+        let receiving = app.ui() == Ui::Receiving;
+        // Retain the actual edge times, including presses during an I2C transfer.
+        while let Some((down, at)) = morse.take() {
+            // Dispatch any expired silence before a new mark clears it.
+            step.merge(app.tick_morse(morse_down, at));
+            morse_down = down;
+            step.merge(app.tick_morse(down, at));
+        }
+        step.merge(app.tick_morse(morse_down, now));
+        let levels = buttons.levels();
+        let [back, ok, next] = levels;
+        step.merge(app.poll_buttons(back, ok, next, now, &mut flash));
 
         // A failed write may already have committed. Never sign with stale RAM state.
         if flash.needs_reopen() {
@@ -176,99 +184,96 @@ async fn main(_spawner: Spawner) {
             app.flash_error();
             app.render(&mut display);
             let _ = display.flush().await;
-            wait_for_reboot(&btn_ok, &btn_bootsel).await;
+            wait_for_reboot(&mut buttons.ok, &mut buttons.bootsel).await;
         }
-
-        // Auto screen-off (2 min) and auto-lock / wipe (5 min).
         step.merge(app.tick_idle(now));
-
-        if !step.redraw
-            && !app.is_screen_off()
-            && now.saturating_sub(last_carrier) > 20_000
-            && cat.tick(&mut display, app.ui(), now)
-        {
-            // A new IR preamble may begin during the I2C transfer. Keep sampling
-            // until flush finishes, then defer further animation while IR is busy.
-            embassy_futures::select::select(display.flush(), async {
-                loop {
-                    let t = Instant::now().as_micros();
-                    let carrier = ir_pin.is_low();
-                    if carrier {
-                        last_carrier = t;
-                    }
-                    step.merge(app.tick_ir(carrier, t));
-                    Timer::after_micros(80).await;
-                }
-            })
-            .await;
+        let cancelled_rx = receiving && app.ui() == Ui::Idle;
+        if listening != app.listens_for_ir() || cancelled_rx {
+            input::listen(app.listens_for_ir());
         }
 
         if let Some((hex, txid)) = step.signed_log {
             info!("signed: {}", hex.as_str());
             info!("txid: {}", txid.as_str());
         }
-
         if let Some(clock_div) = step.display_clock_div {
             pending_clock_div.set(Some(clock_div));
         }
-
         if let Some(level) = step.display_brightness {
             let _ = display.set_brightness(brightness_from_level(level)).await;
         }
 
-        // Arm GP1 before the first progress frame. The GPIO interrupt remembers
-        // even a tap released during a synchronous batch or OLED transfer.
-        let mut back = core::pin::pin!(btn_back.wait_for_low());
-        let pressed = step.pending_work && poll_once(back.as_mut()).is_ready();
-        if step.redraw && !app.is_screen_off() {
-            cat.reset(now);
-            app.render(&mut display);
-            let _ = display.flush().await;
+        if step.pending_work {
+            unlock(&mut app, &mut display, &mut buttons.back).await;
+            // Input typed during unlock cannot become a new passphrase.
+            while morse.take().is_some() {}
+            morse_down = false;
         }
-
-        if let Some(on) = step.display_power {
-            let _ = display.set_display_on(on).await;
-        }
-
-        let mut pending = step.pending_work;
-        while pending {
-            let work = app.run_pending_work_with_cancel(|| {
-                pressed || poll_once(back.as_mut()).is_ready()
-            });
-            pending = work.pending_work;
-            if work.redraw {
+        if !app.is_screen_off() {
+            if step.redraw {
+                cat.reset(now);
                 app.render(&mut display);
+                let _ = display.flush().await;
+            } else if now >= last_carrier + 20_000 && cat.tick(&mut display, app.ui(), now) {
                 let _ = display.flush().await;
             }
         }
-
+        if let Some(on) = step.display_power {
+            let _ = display.set_display_on(on).await;
+        }
         if step.request_reset {
             Timer::after_millis(150).await;
             cortex_m::peripheral::SCB::sys_reset();
         }
 
-        Timer::after_secs(0).await;
-    }
-}
-
-async fn wait_for_reboot(ok: &Input<'_>, bootsel: &Input<'_>) -> ! {
-    let mut released = false;
-    loop {
-        if bootsel.is_low() { enter_bootsel(); }
-        if ok.is_high() {
-            released = true;
-        } else if released {
-            cortex_m::peripheral::SCB::sys_reset();
+        // Only active entropy collection needs continuous samples. Otherwise
+        // suspend until an input arrives or the earliest UI deadline expires.
+        if step.pending_work || app.needs_entropy() || app.needs_arcade_entropy() {
+            embassy_futures::yield_now().await;
+            continue;
         }
-        Timer::after_millis(50).await;
+        let animation = cat
+            .deadline(app.ui())
+            .filter(|_| !app.is_screen_off())
+            .map(|t| t.max(last_carrier + 20_000));
+        let wake = app.next_deadline(now).into_iter().chain(animation).min();
+        select4(
+            buttons.wait(levels),
+            input::FRAMES.ready_to_receive(),
+            morse.wait(),
+            input::deadline(wake),
+        )
+        .await;
     }
 }
 
-fn sample_hw_entropy_round(
-    adc: &mut Adc<'_, Blocking>,
-    chs: &mut [Channel<'_>; 5],
-    app: &mut App,
-) {
+async fn unlock(app: &mut App, display: &mut SignerOled<'_>, back_pin: &mut Input<'_>) {
+    // Keep GP1 armed across synchronous batches, including final derivation.
+    let mut back = core::pin::pin!(back_pin.wait_for_low());
+    let pressed = poll_once(back.as_mut()).is_ready();
+    loop {
+        app.render(display);
+        let _ = display.flush().await;
+        embassy_futures::yield_now().await;
+        let work =
+            app.run_pending_work_with_cancel(|| pressed || poll_once(back.as_mut()).is_ready());
+        if !work.pending_work {
+            return;
+        }
+    }
+}
+
+async fn wait_for_reboot(ok: &mut Input<'_>, bootsel: &mut Input<'_>) -> ! {
+    select(bootsel.wait_for_low(), async {
+        ok.wait_for_high().await;
+        ok.wait_for_low().await;
+        cortex_m::peripheral::SCB::sys_reset();
+    })
+    .await;
+    enter_bootsel()
+}
+
+fn sample_hw_entropy_round(adc: &mut Adc<'_, Blocking>, chs: &mut [Channel<'_>; 5], app: &mut App) {
     let mut adc_vals = [0u16; 5];
     let mut rosc_vals = [0u8; 5];
     for i in 0..5 {

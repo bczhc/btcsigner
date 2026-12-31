@@ -18,6 +18,8 @@ embassy-rp = { version = "0.10.0", features = ["rp2040", "defmt", "time-driver",
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 embassy-time = "0.5.1"
 embassy-futures = "0.1.2"
+embassy-sync = "0.8.0"
+zeroize = { version = "1.9", default-features = false }
 
 # shared no_std Pico app state machine / UI
 btcsigner-pico-app = { path = "../crates/btcsigner-pico-app" }

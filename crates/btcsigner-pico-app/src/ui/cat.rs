@@ -334,6 +334,10 @@ impl Animation {
         self.last = None;
     }
 
+    pub fn deadline(&self, page: Ui) -> Option<u64> {
+        matches!(page, Ui::Idle | Ui::Signed).then_some(self.next)
+    }
+
     pub fn tick(
         &mut self,
         display: &mut impl DrawTarget<Color = BinaryColor>,

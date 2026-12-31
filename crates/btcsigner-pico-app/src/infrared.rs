@@ -22,11 +22,35 @@ pub struct IrDecoder {
     state: State,
 }
 
+impl Default for IrDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const LONG_MARK_US: u64 = 8_001;
+const FRAME_GAP_US: u64 = 6_001;
+
 impl IrDecoder {
-    pub fn new() -> Self {
-        Self {
-            state: State::Idle,
+    /// Next instant at which a sustained level alone changes the decoder state.
+    pub(crate) fn deadline(&self) -> Option<u64> {
+        match self.state {
+            State::BitPeriod {
+                high_start_at,
+                state: BitPeriodState::HighStart,
+                ..
+            } => Some(high_start_at + LONG_MARK_US),
+            State::BitPeriod {
+                low_start_at,
+                state: BitPeriodState::LowStart,
+                ..
+            } => Some(low_start_at + FRAME_GAP_US),
+            _ => None,
         }
+    }
+
+    pub fn new() -> Self {
+        Self { state: State::Idle }
     }
 
     pub fn reset(&mut self) {
@@ -93,9 +117,7 @@ impl IrDecoder {
                         } else {
                             // if the high state goes so long (> 8ms) then it's probably a preamble;
                             // then force terminate it and go to MaybePreamble
-                            if now - *high_start_at > 8_000
-                            /* 8ms */
-                            {
+                            if now - *high_start_at >= LONG_MARK_US {
                                 self.state = State::MaybePreamble {
                                     start_high_at: *high_start_at,
                                 };
@@ -124,9 +146,7 @@ impl IrDecoder {
                             *high_start_at = now;
                         } else {
                             // if the low state keeps too long then it indicates the end; reset to ready
-                            if now - *low_start_at > 6_000
-                            /* 6ms */
-                            {
+                            if now - *low_start_at >= FRAME_GAP_US {
                                 self.state = State::ReadyAfterPreamble;
                                 result = Some(Event::DataFragReady);
                             }
@@ -138,4 +158,3 @@ impl IrDecoder {
         result
     }
 }
-
