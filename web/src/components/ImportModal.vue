@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import type { NetworkId, TxJson } from '../types'
-import { decodeRawTxHex, validateTxJson } from '../wasmClient'
+import { decodeRawTxHex, importPsbt, validateTxJson } from '../wasmClient'
 import { fetchVerifiedTx, fetchVerifiedPrevouts } from '../mempoolApi'
 
 const props = defineProps<{
@@ -17,12 +17,68 @@ const emit = defineEmits<{
   (e: 'importSignedHexForVerify', hex: string): void
 }>()
 
-const tab = ref<'json' | 'hex' | 'txid'>('json')
+const tab = ref<'json' | 'hex' | 'txid' | 'psbt'>('json')
 const text = ref('')
+const psbtText = ref('')
+const psbtFile = ref<File | null>(null)
+const maxPsbtBytes = 4 * 1024 * 1024
 const txidInput = ref('')
 const fetchPrevouts = ref(true)
 const loading = ref(false)
 const error = ref('')
+
+watch(() => props.open, (open) => {
+  if (!open) {
+    psbtFile.value = null
+    psbtText.value = ''
+    error.value = ''
+  }
+})
+
+function selectPsbt(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  psbtFile.value = input.files?.[0] ?? null
+  input.value = ''
+  error.value = ''
+}
+
+function decodeBase64(text: string) {
+  const clean = text.replace(/\s+/g, '')
+  if (clean.length > Math.ceil(maxPsbtBytes / 3) * 4) throw new Error('PSBT 超过 4 MiB')
+  try {
+    return Uint8Array.from(atob(clean), c => c.charCodeAt(0))
+  } catch {
+    throw new Error('Base64 格式无效')
+  }
+}
+
+async function readPsbtFile(file: File) {
+  if (file.size > maxPsbtBytes) throw new Error('PSBT 文件超过 4 MiB')
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  // Some wallets save the same Base64 text they put on the clipboard.
+  if (bytes[0] === 0x70 && bytes[1] === 0x73 && bytes[2] === 0x62 && bytes[3] === 0x74) return bytes
+  return decodeBase64(new TextDecoder().decode(bytes))
+}
+
+async function submitPsbt() {
+  if (loading.value) return
+  error.value = ''
+  const file = psbtFile.value
+  const network = props.network
+  const current = () => props.open && tab.value === 'psbt' && psbtFile.value === file && network === props.network
+  loading.value = true
+  try {
+    const bytes = file ? await readPsbtFile(file) : decodeBase64(psbtText.value)
+    if (!current()) return
+    if (bytes.length > maxPsbtBytes) throw new Error('PSBT 超过 4 MiB')
+    emit('importJson', { txJson: importPsbt(bytes), append: false })
+    emit('close')
+  } catch (e: unknown) {
+    if (current()) error.value = 'PSBT 导入失败：' + (e instanceof Error ? e.message : String(e))
+  } finally {
+    loading.value = false
+  }
+}
 
 function onFileUpload(ev: Event) {
   const input = ev.target as HTMLInputElement
@@ -137,9 +193,31 @@ async function submitTxid(toEditor: boolean) {
         <button :class="{ active: tab === 'txid' }" @click="tab = 'txid'; error = ''">
           从 TXID 拉取
         </button>
+        <button :class="{ active: tab === 'psbt' }" @click="tab = 'psbt'; error = ''">
+          PSBT
+        </button>
       </div>
       <div class="modal-body">
-        <template v-if="tab !== 'txid'">
+        <template v-if="tab === 'psbt'">
+          <div class="row" style="justify-content: space-between">
+            <span class="field-label">未签名的 PSBT v0</span>
+            <label class="btn btn-sm" style="cursor: pointer">
+              选择文件
+              <input type="file" hidden :disabled="loading" @change="selectPsbt" />
+            </label>
+          </div>
+          <div v-if="psbtFile" class="row">
+            <span class="mono" style="overflow-wrap: anywhere">{{ psbtFile.name }} · {{ psbtFile.size }} B</span>
+            <button class="btn btn-sm" :disabled="loading" @click="psbtFile = null; error = ''">移除</button>
+          </div>
+          <textarea v-else v-model="psbtText" class="textarea mono" rows="6" spellcheck="false"
+            placeholder="粘贴 Base64，或选择 .psbt 文件" @input="error = ''" />
+          <div class="muted">
+            支持 P2PKH、P2WPKH 和 P2TR 密钥路径输入。载入后将替换 {{ network }} 草稿。
+            请在 Pico 上选择派生路径。本页不导出 PSBT。
+          </div>
+        </template>
+        <template v-else-if="tab !== 'txid'">
           <div class="row" style="justify-content: flex-end">
             <label class="btn btn-sm" style="cursor: pointer">
               选择文件
@@ -168,7 +246,9 @@ async function submitTxid(toEditor: boolean) {
       </div>
       <div class="modal-footer">
         <button class="btn" @click="emit('close')">取消</button>
-        <template v-if="tab === 'json'">
+        <button v-if="tab === 'psbt'" class="btn btn-primary" :disabled="loading || (!psbtFile && !psbtText.trim())"
+          @click="submitPsbt">载入编辑器</button>
+        <template v-else-if="tab === 'json'">
           <button class="btn" :disabled="!text.trim()" @click="submitJson(true)">
             追加到当前
           </button>

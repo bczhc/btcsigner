@@ -839,6 +839,100 @@ test('Esplora single fetch, txid mismatch guard, batch dedup and address UTXO lo
   await button('默认').click()
 })
 
+// Independently serialize a small BIP174 fixture from the public mixed-input demo.
+// All compact sizes here are one byte. The P2PKH input requires a full parent.
+function mixedPsbt() {
+  const tx = fixture('04_multi_in')
+  const le = (n, size) => Buffer.from(n.toString(16).padStart(size * 2, '0'), 'hex').reverse().toString('hex')
+  function sized(hex) {
+    assert.ok(hex.length / 2 < 253)
+    return le(hex.length / 2, 1) + hex
+  }
+  const output = (amount, script) => le(amount, 8) + sized(script)
+  const prev = tx.in.map(i => output(i.prevAmount, i.prevScriptPubKey))
+  const parent = '0200000001' + '11'.repeat(32) + '0000000000ffffffff03' + prev.join('') + '00000000'
+  const digest = hash('sha256', hash('sha256', parent))
+  for (const i of tx.in) i.outpointTxId = Buffer.from(digest, 'hex').reverse().toString('hex')
+  tx.in[0].sighash = 0x81
+  tx.in[1].sighash = 1 // Explicit Taproot ALL must not become DEFAULT.
+  tx.in[1].sequence = 0xffffffff
+  tx.out.push({ amount: 0, scriptPubKey: '6a4c0141' })
+  const unsigned = '0200000003' + tx.in.map(i =>
+    digest + le(i.outpointIndex, 4) + '00' + le(i.sequence, 4)).join('') +
+    '03' + tx.out.map(o => output(o.amount, o.scriptPubKey)).join('') + '00000000'
+  const bytes = Buffer.from('70736274ff0100' + sized(unsigned) + '00' +
+    '0100' + sized(parent) + '0101' + sized(prev[0]) + '0103048100000000' +
+    '0101' + sized(prev[1]) + '0103040100000000' +
+    '0100' + sized(parent) + '00' + '000000', 'hex')
+  return { tx, bytes }
+}
+
+test('PSBT v0 Base64 → mixed inputs → Pico IR and QR → verified signed transaction', async () => {
+  const { tx, bytes } = mixedPsbt()
+  await load(fixture('01_basic'))
+  await button('导入').click()
+  await button('PSBT').click()
+  const text = bytes.toString('base64')
+  await page.locator('.modal-card textarea').fill(text.slice(0, 50) + '\n' + text.slice(50))
+  await button('载入编辑器').click()
+  const imported = await exported()
+  assert.deepEqual(imported, tx)
+  assert.ok(!await page.evaluate(s => JSON.stringify(localStorage).includes(s), text))
+  const expected = cliHex(tx)
+  const hex = signOnPico(scratch, imported, { mode: 'full', pages: Math.ceil(expected.length / 200), sighashWarn: true })
+  await raw().fill(hex)
+  await checkFinal(expected)
+})
+
+test('invalid PSBT leaves draft intact and binary .psbt replaces it on Testnet4', async () => {
+  const { tx, bytes } = mixedPsbt()
+  const original = await load(fixture('01_basic'), 'Testnet4')
+  await button('导入').click()
+  await button('PSBT').click()
+  const modal = page.locator('.modal-card')
+  // Add final scriptSig to the last input before its terminator and three empty output maps.
+  const finalized = Buffer.concat([bytes.subarray(0, -4), Buffer.from('01070151', 'hex'), bytes.subarray(-4)])
+  for (const [bad, reason] of [
+    ['%!', 'Base64'],
+    [bytes.subarray(0, -1).toString('base64'), 'PSBT v0'],
+    [Buffer.concat([bytes, Buffer.of(0)]).toString('base64'), '多余数据'],
+    [finalized.toString('base64'), '最终解锁'],
+  ]) {
+    await modal.locator('textarea').fill(bad)
+    await button('载入编辑器').click()
+    await modal.locator('.alert-danger').filter({ hasText: reason }).waitFor()
+    assert.deepEqual(await exported(), original)
+  }
+  await modal.locator('input[type=file]').setInputFiles({
+    name: 'mixed.psbt', mimeType: 'application/octet-stream', buffer: bytes,
+  })
+  await button('载入编辑器').click()
+  await modal.waitFor({ state: 'hidden' })
+  assert.deepEqual(await exported(), tx)
+  await page.reload()
+  await button('Testnet4').click()
+  assert.deepEqual(await exported(), tx)
+})
+
+test('an extensionless Base64 PSBT file can be imported offline', async () => {
+  const { tx, bytes } = mixedPsbt()
+  await page.goto(origin)
+  await button('Mainnet').click()
+  const before = mockEsplora.requestCount
+  await button('离线模式').click()
+  await button('导入').click()
+  await button('PSBT').click()
+  const modal = page.locator('.modal-card')
+  await modal.locator('input[type=file]').setInputFiles({
+    name: 'tx', mimeType: 'text/plain', buffer: Buffer.from(bytes.toString('base64') + '\n'),
+  })
+  await button('载入编辑器').click()
+  await modal.waitFor({ state: 'hidden' })
+  assert.deepEqual(await exported(), tx)
+  assert.equal(mockEsplora.requestCount, before)
+  await button('离线模式 ✓').click()
+})
+
 test('ImportModal supports raw hex and TXID fetch with or without prevouts for RBF', async () => {
   const baseTx = fixture('01_basic')
   baseTx.in[0].outpointTxId = parentTxid

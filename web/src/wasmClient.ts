@@ -9,6 +9,7 @@ import init, {
   estimate_tx_json,
   extract_prevout_from_tx_hex,
   format_script_steps,
+  import_psbt,
   inspect_script_hex,
   inspect_wifs_and_tx,
   list_script_opcodes,
@@ -140,6 +141,10 @@ export function decodeRawTxHex(txHex: string, network: NetworkId): DecodedWithJs
 
 export function validateTxJson(rawJson: string): TxJson {
   return JSON.parse(validate_tx_json(rawJson))
+}
+
+export function importPsbt(bytes: Uint8Array): TxJson {
+  return JSON.parse(import_psbt(bytes))
 }
 
 export function renderQrSvg(payload: string): string {

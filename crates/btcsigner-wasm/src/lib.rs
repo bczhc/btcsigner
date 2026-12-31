@@ -1,5 +1,6 @@
 //! WASM bindings for `btcsigner-core`, powering the static Web hot wallet & tx builder.
 
+mod psbt;
 mod script_builder;
 
 use bitcoin::consensus::{deserialize, encode::serialize};
@@ -647,6 +648,11 @@ pub fn decode_raw_tx_hex(tx_hex: &str, network: &str) -> Result<String, JsValue>
     let tx: Transaction = deserialize(&bytes).map_err(err_js)?;
     let tx_json = TxJson::from_transaction(&tx);
     to_json(&DecodedWithJson { decoded, tx_json })
+}
+
+#[wasm_bindgen]
+pub fn import_psbt(bytes: &[u8]) -> Result<String, JsValue> {
+    to_json(&psbt::import(bytes).map_err(err_js)?)
 }
 
 #[wasm_bindgen]
