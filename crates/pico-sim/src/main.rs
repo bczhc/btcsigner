@@ -19,7 +19,7 @@ use btcsigner_core::hex_util::encode_hex;
 use btcsigner_core::key::LoadedKey;
 use btcsigner_core::model::{TxInJson, TxJson, TxOutJson};
 use btcsigner_core::script::{build_op_return, P2A_SCRIPT_BYTES};
-use btcsigner_pico_app::app::{App, StepResult, MNEMONIC_WORDS, SCREEN_OFF_MICROS};
+use btcsigner_pico_app::app::{App, StepResult, Ui, MNEMONIC_WORDS, SCREEN_OFF_MICROS};
 use btcsigner_pico_app::journal::Journal;
 use btcsigner_pico_app::bip39;
 use btcsigner_pico_app::wordlist;
@@ -1239,7 +1239,12 @@ fn main() {
                     keycode, repeat, ..
                 } => match keycode {
                     Keycode::Escape | Keycode::Q => break 'main,
-                    Keycode::Left | Keycode::Backspace | Keycode::A => btn_back = true,
+                    Keycode::Left | Keycode::Backspace | Keycode::A => {
+                        btn_back = true;
+                        if app.ui() == Ui::ComputingUnlock {
+                            step.merge(app.handle_back());
+                        }
+                    }
                     Keycode::Down | Keycode::Return | Keycode::KpEnter | Keycode::S => {
                         btn_ok = true
                     }
@@ -1338,6 +1343,10 @@ fn main() {
         step.merge(app.poll_buttons(btn_back, btn_ok, btn_next, now_us, &mut store));
         check_flash(&store);
         step.merge(app.tick_idle(now_us));
+        // Show the initial frame, then process SDL events between unlock batches.
+        if app.ui() == Ui::ComputingUnlock && !step.pending_work {
+            step.merge(app.run_pending_work());
+        }
 
         if let Some((hex, txid)) = step.signed_log {
             println!("\n[sim] signed txid: {txid}");
@@ -1366,16 +1375,6 @@ fn main() {
         }
         window.update(&display);
 
-        let mut pending = step.pending_work;
-        while pending {
-            let work_res = app.run_pending_work();
-            pending = work_res.pending_work;
-            if work_res.redraw {
-                app.render(&mut display);
-                window.update(&display);
-            }
-        }
-
         if step.request_reset {
             thread::sleep(Duration::from_millis(200));
             reset_device(&mut app, &mut store);
@@ -1389,7 +1388,7 @@ fn main() {
             window.update(&display);
         }
 
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(if step.pending_work { 40 } else { 5 }));
     }
 }
 

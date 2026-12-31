@@ -1370,8 +1370,19 @@ impl App {
     /// Run a batch between display flushes. Finish key construction after
     /// the caller has shown the completed PBKDF2 counter.
     pub fn run_pending_work(&mut self) -> StepResult {
+        self.run_pending_work_with_cancel(|| false)
+    }
+
+    /// Check the latched BACK press between batches and before installing the keys.
+    pub fn run_pending_work_with_cancel(
+        &mut self,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> StepResult {
         if self.ui != Ui::ComputingUnlock {
             return StepResult::default();
+        }
+        if cancelled() {
+            return self.handle_back();
         }
         if self.unlock.is_none() {
             let mut mn = String::<128>::new();
@@ -1387,12 +1398,18 @@ impl App {
         };
         if work.rounds < bip39::ROUNDS {
             work.advance();
+            if cancelled() {
+                return self.handle_back();
+            }
             return StepResult { redraw: true, pending_work: true, ..Default::default() };
+        }
+        let res = DerivedKey::derive(work.seed(), self.network, self.keys[self.key_cursor].path);
+        self.unlock = None;
+        if cancelled() {
+            return self.handle_back();
         }
         let key = &mut self.keys[self.key_cursor];
         key.clear_derived();
-        let res = DerivedKey::derive(work.seed(), self.network, key.path);
-        self.unlock = None;
         match res {
             Ok(derived) => {
                 key.derived = Some(derived);
@@ -2251,6 +2268,15 @@ impl App {
             }
             Ui::KeyInfo => {
                 self.ui = Ui::KeyFields;
+                res.redraw = true;
+            }
+            Ui::ComputingUnlock => {
+                self.unlock = None;
+                self.reset_passphrase();
+                // A press caught during computation must not also exit the input screen.
+                self.btns = ButtonTracker::default();
+                self.wake_swallow = true;
+                self.ui = Ui::UnlockKey;
                 res.redraw = true;
             }
             Ui::UnlockKey => {

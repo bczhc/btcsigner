@@ -6,6 +6,60 @@ fn standard(a: u32, c: bool, i: u32) -> Coordinates {
 }
 
 #[test]
+fn cancelling_unlock_clears_work_and_allows_a_clean_retry() {
+    let mut store = MemStore::new();
+    let mut app = App::new(&[abandon_indices()]);
+    app.ui = Ui::KeyDetail;
+    app.handle_ok(&mut store);
+    for already_pressed in [true, false] {
+        app.passphrase.push_str("discard").unwrap();
+        assert!(app.handle_ok(&mut store).pending_work);
+        let mut pressed = already_pressed;
+        let step = app.run_pending_work_with_cancel(|| core::mem::replace(&mut pressed, true));
+        assert!(step.redraw && !step.pending_work);
+        assert!(app.passphrase.is_empty() && app.unlock.is_none());
+        assert!(!app.run_pending_work().pending_work);
+        assert_eq!(app.unlocked_count(), 0);
+        app.poll_buttons(true, false, false, 0, &mut store);
+        app.poll_buttons(true, false, false, 900_000, &mut store);
+        app.poll_buttons(false, false, false, 950_000, &mut store);
+        assert_eq!(app.ui(), Ui::UnlockKey);
+    }
+    app.poll_buttons(false, true, false, 1_000_000, &mut store);
+    assert!(app
+        .poll_buttons(false, true, false, 1_050_000, &mut store)
+        .pending_work);
+    while app.run_pending_work().pending_work {}
+    assert_eq!(app.ui(), Ui::KeyDetail);
+    assert_eq!(
+        app.keys[0].derived.as_ref().unwrap().addresses[0].as_str(),
+        "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+    );
+}
+
+#[test]
+fn back_during_final_derivation_does_not_replace_the_active_key() {
+    let mut store = MemStore::new();
+    let mut app = App::new(&[abandon_indices()]);
+    app.unlock_key_direct(0, "").unwrap();
+    let original = app.keys[0].derived.as_ref().unwrap().addresses.clone();
+    app.ui = Ui::KeyDetail;
+    app.key_menu_cursor = 4;
+    app.handle_ok(&mut store);
+    app.passphrase.push_str("replacement").unwrap();
+    assert!(app.handle_ok(&mut store).pending_work);
+    while app.unlock.as_ref().is_none_or(|w| w.rounds < bip39::ROUNDS) {
+        assert!(app.run_pending_work().pending_work);
+    }
+    let mut pressed = false;
+    let step = app.run_pending_work_with_cancel(|| core::mem::replace(&mut pressed, true));
+    assert!(step.redraw && !step.pending_work);
+    assert_eq!(app.ui(), Ui::UnlockKey);
+    assert!(app.unlock.is_none());
+    assert_eq!(app.keys[0].derived.as_ref().unwrap().addresses, original);
+}
+
+#[test]
 fn published_mainnet_vectors_and_script_binding() {
     let mut app = App::new(&[abandon_indices()]);
     app.unlock_key_direct(0, "").unwrap();

@@ -201,6 +201,8 @@ TOOLS*     LOCK*     KEYS>   ← 带 * 表示长按 0.8s 触发
 3. 选中地址类型后，用左右键选字段，按中键查看。字段包括 `Address`、`Public Key` 和 `Derivation Path`。P2WPKH 和 P2PKH 各有自己的 66 位十六进制压缩公钥，可用于多签或 `@sig:`。P2TR 仅支持 key-path，`Public Key` 是内部公钥，`Tweaked Public Key` 是地址对应的输出公钥，两者都显示为 64 位十六进制 x-only 公钥。
 4. 查看字段时，按 `OK` 切换文字和二维码，`NEXT` 轮换同一类型的字段，`BACK` 回到字段列表。列表第一项再按左键返回。字段列表和 `Derivation` 菜单都支持长按左右键快速移动，到首尾自动停下。
 
+在 `UNLOCKING` 页按左键 **`BACK`** 可取消解锁，回到空白的 `PASS` 页。取消 `Rekey` 会保留原先已解锁的密钥。
+
 ### 3. 选择派生路径
 
 默认无需设置。主网 P2WPKH 为 `m/84'/0'/0'/0/0`，P2TR 和 P2PKH 分别以 `86'` 和 `44'` 开头。Testnet4 的第二段改为 `1'`。后三段由同一槽位的三种类型共用。

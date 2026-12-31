@@ -21,6 +21,7 @@ extern crate alloc;
 use core::cell::Cell;
 use defmt::info;
 use embassy_executor::Spawner;
+use embassy_futures::poll_once;
 use embassy_rp::adc::{self, Adc, Blocking, Channel};
 use embassy_rp::bind_interrupts;
 use embassy_rp::clocks::RoscRng;
@@ -54,7 +55,7 @@ async fn main(_spawner: Spawner) {
 
     let ir_pin = Input::new(p.PIN_5, Pull::Up);
     let morse_pin = Input::new(p.PIN_9, Pull::Up);
-    let btn_back = Input::new(p.PIN_1, Pull::Up);
+    let mut btn_back = Input::new(p.PIN_1, Pull::Up);
     let btn_ok = Input::new(p.PIN_2, Pull::Up);
     let mut btn_next = Input::new(p.PIN_3, Pull::Up);
     let btn_bootsel = Input::new(p.PIN_4, Pull::Up);
@@ -215,6 +216,10 @@ async fn main(_spawner: Spawner) {
             let _ = display.set_brightness(brightness_from_level(level)).await;
         }
 
+        // Arm GP1 before the first progress frame. The GPIO interrupt remembers
+        // even a tap released during a synchronous batch or OLED transfer.
+        let mut back = core::pin::pin!(btn_back.wait_for_low());
+        let pressed = step.pending_work && poll_once(back.as_mut()).is_ready();
         if step.redraw && !app.is_screen_off() {
             cat.reset(now);
             app.render(&mut display);
@@ -227,7 +232,9 @@ async fn main(_spawner: Spawner) {
 
         let mut pending = step.pending_work;
         while pending {
-            let work = app.run_pending_work();
+            let work = app.run_pending_work_with_cancel(|| {
+                pressed || poll_once(back.as_mut()).is_ready()
+            });
             pending = work.pending_work;
             if work.redraw {
                 app.render(&mut display);
