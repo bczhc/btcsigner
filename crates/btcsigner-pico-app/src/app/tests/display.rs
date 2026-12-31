@@ -24,6 +24,36 @@ fn expect_display(app: &App, title: &str, badge: &str, body: impl FnOnce(&mut Ol
 }
 
 #[test]
+fn ir_progress_counts_verified_batches_while_duplicates_move_the_cat() {
+    let mut app = App::new(&[]);
+    app.ui = Ui::Receiving;
+    let check = |app: &App, count: u32, badge: &str, label: &str, activity: bool| {
+        expect_display(app, "IR RECEIVE", badge, |fb| {
+            ui::draw_progress_bar(fb, 3, 19, 84, 10, count, 10);
+            ui::text_body(fb, label, 4, 35);
+            ui::cat::listening(fb, activity);
+        });
+    };
+    app.rx.feed_raw_frame(0, &[10]);
+    for seq in 1..=8 {
+        app.rx.feed_raw_frame(seq, &[seq; crate::frame_rx::CHUNK]);
+    }
+    check(&app, 8, "8/10", "8 verified", true);
+    app.rx.feed_raw_frame(0, &[10]);
+    check(&app, 8, "8/10", "8 verified", false);
+    for seq in 1..=8 {
+        app.rx.feed_raw_frame(seq, &[seq; crate::frame_rx::CHUNK]);
+        check(&app, 8, "8/10", "8 verified", seq % 2 != 0);
+    }
+    app.rx.feed_raw_frame(9, &[9; crate::frame_rx::CHUNK]);
+    check(&app, 9, "9/10", "9 verified", true);
+    app.rx.feed_raw_frame(10, b"end");
+    check(&app, 10, "10/10", "10 verified", false);
+    app.rx.feed_raw_frame(10, b"end");
+    check(&app, 10, "10/10", "10 verified", true);
+}
+
+#[test]
 fn path_review_aligns_types_and_preserves_the_full_shared_suffix() {
     let mut store = MemStore::new();
     let mut app = App::new(&[abandon_indices()]);

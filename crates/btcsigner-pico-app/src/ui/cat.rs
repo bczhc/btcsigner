@@ -360,11 +360,12 @@ impl Animation {
 }
 
 // IR updates are tied to complete frames, never to a free-running timer.
-pub(crate) fn listening(d: &mut impl DrawTarget<Color = BinaryColor>, frame: u16) {
+pub(crate) fn listening(d: &mut impl DrawTarget<Color = BinaryColor>, activity: bool) {
     stamp(d, 99, 34, &BODY, On);
-    face(d, 96, 16, false);
-    stamp(d, 91, 18, &art(["#...#", ".#..#", "..#.#"]), On);
-    if frame % 2 == 0 {
+    face(d, 96, 16 + i32::from(activity), false);
+    if activity {
+        stamp(d, 91, 18, &art(["#...#", ".#..#", "..#.#"]), On);
+    } else {
         stamp(d, 119, 18, &art(["#...#", "#..#.", "#.#.."]), On);
     }
 }
@@ -484,8 +485,8 @@ mod tests {
             draw(&mut area, pose(Ui::Idle, tick));
             draw(&mut area, pose(Ui::Signed, tick));
         }
-        listening(&mut area, 1);
-        listening(&mut area, 2);
+        listening(&mut area, true);
+        listening(&mut area, false);
         area.0 = Rectangle::new(Point::new(104, 37), Size::new(24, 16));
         startled(&mut area);
         area.0 = Rectangle::new(Point::new(0, 13), Size::new(128, 24));

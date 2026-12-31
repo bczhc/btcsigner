@@ -216,11 +216,38 @@ fn edge_receiver_restarts_on_a_long_mark_and_checks_each_packet() {
     let mut data = frame_with_checksum(1, b"test");
     data[2] ^= 1;
     receive_edges(&mut decoder, &mut rx, &encode_nec_pulses(&data), &mut now);
+    assert_eq!(rx.verified_count(), 0);
     assert!(matches!(rx.verify(), Verify::Errors { bad, .. } if bad.as_slice() == [1]));
     data[2] ^= 1;
     receive_edges(&mut decoder, &mut rx, &encode_nec_pulses(&data), &mut now);
+    assert_eq!(rx.verified_count(), 1);
+    // A noisy second transmission must leave the good copy intact.
+    data[2] ^= 1;
+    receive_edges(&mut decoder, &mut rx, &encode_nec_pulses(&data), &mut now);
+    assert_eq!(rx.verified_count(), 1);
     assert!(matches!(rx.verify(), Verify::Ok { total_len: 4 }));
     assert_eq!(rx.message(), b"test");
+}
+
+#[test]
+fn verified_progress_obeys_late_headers_lengths_and_reset() {
+    let mut rx = FrameRx::new();
+    rx.feed_raw_frame(1, b"short");
+    rx.feed_raw_frame(2, b"tail");
+    rx.feed_raw_frame(3, &[3; CHUNK]);
+    rx.feed_raw_frame(0, &[2]);
+    assert_eq!(rx.verified_count(), 1);
+    assert!(matches!(rx.verify(), Verify::Errors { bad, .. } if bad.as_slice() == [1]));
+    rx.feed_raw_frame(1, &[1; CHUNK]);
+    rx.feed_raw_frame(1, b"short");
+    rx.feed_raw_frame(2, &[2; CHUNK + 1]);
+    rx.feed_raw_frame(0, &[2]);
+    assert_eq!(rx.verified_count(), 2);
+    assert!(matches!(rx.verify(), Verify::Ok { total_len: 35 }));
+    assert_eq!(&rx.message()[CHUNK..], b"tail");
+    rx.reset();
+    assert_eq!(rx.verified_count(), 0);
+    assert!(rx.total_frames.is_none());
 }
 
 #[test]
@@ -314,6 +341,7 @@ fn ir_decoder_and_frame_rx_handle_jitter_noise_interruption_and_protocol_errors(
     assert!(!rx.inject_message(&[]));
     let max_msg = vec![0x5a; 255 * CHUNK];
     assert!(rx.inject_message(&max_msg));
+    assert_eq!(rx.verified_count(), 255);
     assert!(matches!(rx.verify(), Verify::Ok { total_len } if total_len == max_msg.len()));
     assert_eq!(rx.message(), max_msg.as_slice());
     let over_msg = vec![0x5a; 255 * CHUNK + 1];

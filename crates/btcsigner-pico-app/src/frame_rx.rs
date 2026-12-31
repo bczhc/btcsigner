@@ -80,7 +80,8 @@ pub struct FrameRx {
     data_len: Box<[u8; MAX_SEQ]>,
     status: Box<[u8; MAX_SEQ]>,
     pub total_frames: Option<u8>,
-    pub received: u16,
+    /// Toggle on every packet, independently of the number of usable batches.
+    pub(crate) activity: bool,
 }
 
 impl Default for FrameRx {
@@ -97,7 +98,7 @@ impl FrameRx {
             data_len: Box::new([0u8; MAX_SEQ]),
             status: Box::new([0u8; MAX_SEQ]),
             total_frames: None,
-            received: 0,
+            activity: false,
         }
     }
 
@@ -148,59 +149,82 @@ impl FrameRx {
         self.accept(frame);
     }
 
+    fn valid_length(&self, seq: u8, len: usize) -> bool {
+        (1..=CHUNK).contains(&len)
+            && (len == CHUNK || self.total_frames.is_none_or(|n| seq >= n))
+    }
+
+    fn verified(&self, seq: u8) -> bool {
+        let i = seq as usize;
+        self.status[i] == 1 && self.valid_length(seq, self.data_len[i] as usize)
+    }
+
+    /// Count distinct usable data slots. A late header establishes the range
+    /// and which slot may be shorter than CHUNK.
+    pub fn verified_count(&self) -> u8 {
+        (1..=self.total_frames.unwrap_or(u8::MAX))
+            .filter(|&seq| self.verified(seq))
+            .count() as u8
+    }
+
+    fn mark_bad(&mut self, seq: u8) {
+        // A damaged retransmission must not invalidate an intact copy.
+        if self.status[seq as usize] != 1 {
+            self.status[seq as usize] = 2;
+        }
+    }
+
     /// Verify the checksum and record the frame or mark its sequence as bad.
     pub fn accept(&mut self, packet: WireFrame) {
+        self.activity = !self.activity;
         let frame = &packet.bytes;
         if packet.overflow {
             if let Some(&seq) = frame.first() {
-                self.status[seq as usize] = 2;
+                self.mark_bad(seq);
             }
             return;
         }
         if frame.len() < 6 {
             return;
         }
-        let seq = frame[0] as usize;
-        if seq >= MAX_SEQ {
-            return;
-        }
+        let seq = frame[0];
         let body = &frame[..frame.len() - 4];
         let checksum = &frame[frame.len() - 4..];
         let h = Sha256::digest(body);
         if &h[..4] != checksum {
-            self.status[seq] = 2;
+            self.mark_bad(seq);
             return;
         }
 
         if seq == 0 {
-            if frame.len() != 6 {
-                self.status[0] = 2;
+            if frame.len() != 6 || frame[1] == 0 {
+                self.mark_bad(0);
                 return;
             }
             self.status[0] = 1;
             self.total_frames = Some(frame[1]);
         } else {
             let data = &frame[1..frame.len() - 4];
-            if data.len() > CHUNK {
-                self.status[seq] = 2;
+            if !self.valid_length(seq, data.len()) {
+                self.mark_bad(seq);
                 return;
             }
-            let start = (seq - 1) * CHUNK;
+            let i = seq as usize;
+            let start = (i - 1) * CHUNK;
             if start + data.len() > self.buf.len() {
-                self.status[seq] = 2;
+                self.mark_bad(seq);
                 return;
             }
             self.buf[start..start + data.len()].copy_from_slice(data);
-            self.data_len[seq] = data.len() as u8;
-            self.status[seq] = 1;
-            self.received = self.received.saturating_add(1);
+            self.data_len[i] = data.len() as u8;
+            self.status[i] = 1;
         }
     }
 
     pub fn reset(&mut self) {
         self.decoder = FrameDecoder::default();
         self.total_frames = None;
-        self.received = 0;
+        self.activity = false;
         for x in self.buf.iter_mut() {
             *x = 0;
         }
@@ -220,18 +244,10 @@ impl FrameRx {
         let mut missing = Vec::new();
         let n = self.total_frames.unwrap_or(0);
         for s in 1..=n {
-            match self.status[s as usize] {
-                0 => {
-                    let _ = missing.push(s);
-                }
-                1 => {
-                    if s < n && self.data_len[s as usize] as usize != CHUNK {
-                        let _ = bad.push(s);
-                    }
-                }
-                _ => {
-                    let _ = bad.push(s);
-                }
+            if self.status[s as usize] == 0 {
+                let _ = missing.push(s);
+            } else if !self.verified(s) {
+                let _ = bad.push(s);
             }
         }
         if n != 0 && bad.is_empty() && missing.is_empty() {

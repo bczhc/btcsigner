@@ -4195,34 +4195,21 @@ fn key_menu_parts(idx: usize, d: &DerivedKey, path: Coordinates) -> (&'static st
 }
 
 fn render_receiving<D: DrawTarget<Color = BinaryColor>>(display: &mut D, rx: &FrameRx) {
-    let mut badge = String::<16>::new();
-    match rx.total_frames {
-        Some(n) => {
-            let _ = write!(&mut badge, "{}/{}", rx.received, n);
-        }
-        None => {
-            let _ = write!(&mut badge, "{}/?", rx.received);
-        }
+    let verified = rx.verified_count();
+    let mut badge = String::<8>::new();
+    let mut info = String::<16>::new();
+    if let Some(total) = rx.total_frames {
+        let _ = write!(&mut badge, "{verified}/{total}");
+        let _ = write!(&mut info, "{verified} verified");
+    } else {
+        let _ = write!(&mut badge, "{verified}/?");
+        let _ = info.push_str("Waiting header");
     }
     ui::begin_frame(display, "IR RECEIVE", badge.as_str());
-
-    let max = rx.total_frames.map(|n| n as u32).unwrap_or(0);
-    ui::draw_progress_bar(display, 3, 19, 84, 10, rx.received as u32, max);
-
-    let mut info = String::<28>::new();
-    match rx.total_frames {
-        Some(n) if rx.received as usize >= n as usize => {
-            let _ = write!(&mut info, "Got {} frames", n);
-        }
-        Some(n) => {
-            let _ = write!(&mut info, "RX: {} / {}", rx.received, n);
-        }
-        None => {
-            let _ = info.push_str("Waiting header");
-        }
-    }
-    ui::text_small(display, info.as_str(), 4, 36);
-    ui::cat::listening(display, rx.received);
+    let max = u32::from(rx.total_frames.unwrap_or(0));
+    ui::draw_progress_bar(display, 3, 19, 84, 10, u32::from(verified), max);
+    ui::text_body(display, info.as_str(), 4, 35);
+    ui::cat::listening(display, rx.activity);
 
     ui::draw_footer_cta(display, "<CANCEL", "VERIFY", "");
 }
